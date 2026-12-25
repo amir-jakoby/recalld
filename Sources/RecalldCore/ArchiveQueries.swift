@@ -91,6 +91,40 @@ extension SearchService {
         let snap = request.frozen
         var f = request.filter(time: "r.captured_at_ms", app: "a.bundle_id")
         f.clauses.append("r.id<=\(f.bind(snap.max_capture_id))")
+        let span = request.end.subtractingReportingOverflow(request.start)
+        if span.overflow || span.partialValue > 3_600_000 {
+            // Derive every sort key from eligible frames, even after clock jumps
+            // or trimming. For deep pages seek once per visit. On shallow pages
+            // stop the time scan when enough distinct visits have been found.
+            let visible = f.sql
+            let visit = "FROM frames r WHERE r.segment_id=s.id AND \(visible)"
+            let ordering: String
+            if snap.position >= 200 || request.scope.apps != nil || request.args["bundle_id"] != nil {
+                ordering = """
+                    SELECT s.id AS segment_id, (SELECT min(r.captured_at_ms) \(visit)) AS first_ms
+                    FROM segments s JOIN apps a ON a.id=s.app_id
+                    ORDER BY first_ms NULLS LAST,segment_id
+                    """
+            } else {
+                ordering = """
+                    SELECT r.segment_id,r.captured_at_ms AS first_ms FROM frames r INDEXED BY idx_frames_time_id
+                    JOIN segments s ON s.id=r.segment_id JOIN apps a ON a.id=s.app_id
+                    WHERE \(visible) AND r.id=(SELECT r.id \(visit) ORDER BY r.captured_at_ms,r.id LIMIT 1)
+                    ORDER BY first_ms,r.segment_id
+                    """
+            }
+            // Page needs one additional visit to detect continuation. Hydrate
+            // only those visits, with the same authorization and frozen cutoff.
+            let query = """
+                WITH page AS MATERIALIZED (\(ordering) LIMIT \(limit + 1) OFFSET \(snap.position))
+                SELECT s.id AS segment_id,a.name AS app_name,a.bundle_id,s.window_title,s.url,
+                  p.first_ms AS start,(SELECT max(r.captured_at_ms) \(visit)) AS end,
+                  (SELECT count(*) \(visit)) AS frame_count,(SELECT max(r.id) \(visit)) AS frame_id
+                FROM page p CROSS JOIN segments s ON s.id=p.segment_id CROSS JOIN apps a ON a.id=s.app_id
+                WHERE p.first_ms IS NOT NULL ORDER BY start,segment_id
+                """
+            return try Row.fetchCursor(db, sql: query, arguments: f.arguments)
+        }
         let sql = """
             SELECT s.id AS segment_id,a.name AS app_name,a.bundle_id,s.window_title,s.url,
               min(r.captured_at_ms) AS start,max(r.captured_at_ms) AS end,
