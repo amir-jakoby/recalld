@@ -229,21 +229,7 @@ private struct WelcomePage: View {
 
 private struct Emblem: View {
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        Image(systemName: "sparkle.magnifyingglass").font(.system(size: 28, weight: .medium)).foregroundStyle(.white)
-            .frame(width: 62, height: 62)
-            .background {
-                shape.fill(
-                    LinearGradient(
-                        colors: [Ink.indigo, Ink.accentFill], startPoint: .topLeading, endPoint: .bottomTrailing)
-                )
-                .shadow(color: Ink.accent.opacity(0.45), radius: 14, y: 4)
-            }
-            .overlay {
-                Rim(radius: 16).stroke(
-                    LinearGradient(colors: [.white.opacity(0.45), .clear], startPoint: .top, endPoint: .center))
-            }
-            .accessibilityHidden(true)
+        PrismEmblemView(size: 64, beamTint: Ink.accent, ambientTint: Ink.accent, livePulse: false)
     }
 }
 

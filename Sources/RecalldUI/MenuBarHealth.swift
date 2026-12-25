@@ -263,16 +263,17 @@ public struct MenuHealth: Equatable, Sendable {
 public struct StatusItemFace: Equatable, Sendable {
     public static let identifier = "recalld.status-item"
     public let symbol, label, title: String
+    private let badge: RecalldBrandMark.BadgeKind
 
     public init(health: MenuHealth, fixture: String?, production: Bool) {
         symbol = fixture == nil ? health.state.symbol : "theatermasks"
         label = "Recalld, \(fixture == nil ? health.state.title : "Demo Archive")"
         title = production ? "" : "Dev"
+        badge = RecalldBrandMark.badge(for: fixture == nil ? health.state : nil, demo: fixture != nil)
     }
 
     @MainActor public func apply(to button: NSButton) {
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(scale: .large))
+        button.image = RecalldBrandMark.menuBarImage(for: badge)
         button.title = title
         button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
         button.setAccessibilityLabel(label)
@@ -739,31 +740,48 @@ private struct IndexingProgressCard: View {
     }
 }
 
-/// The state of capture as a small light. The symbol inside names the state without color, and
-/// only live recording breathes.
+/// The B3b Space-Black Time-Slice Prism emblem tinted with the live capture state, paired with a
+/// crisp corner badge so status reads cleanly even without color.
 private struct StatusOrb: View {
     let symbol: String
     let tint: Color
     let live: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var bright = false
 
     var body: some View {
-        ZStack {
-            Circle().fill(
-                RadialGradient(
-                    colors: [tint.opacity(0.50), tint.opacity(0)], center: .center, startRadius: 8, endRadius: 21)
-            )
-            .frame(width: 42, height: 42).opacity(bright ? 1 : 0.65)
-            Circle().fill(tint.opacity(0.18)).frame(width: 28, height: 28)
-            Circle().inset(by: 0.5).stroke(tint.opacity(0.55)).frame(width: 28, height: 28)
-            Image(systemName: symbol).font(.system(size: 14, weight: .semibold)).foregroundStyle(tint)
+        ZStack(alignment: .bottomTrailing) {
+            PrismEmblemView(size: 36, beamTint: tint, ambientTint: tint, livePulse: live)
+            ZStack {
+                Circle()
+                    .fill(Color(red: 0.08, green: 0.09, blue: 0.12))
+                    .frame(width: 15, height: 15)
+                Circle()
+                    .fill(tint.opacity(0.22))
+                    .frame(width: 13.5, height: 13.5)
+                Circle()
+                    .stroke(tint.opacity(0.75), lineWidth: 0.9)
+                    .frame(width: 13.5, height: 13.5)
+                if live {
+                    Circle().fill(tint).frame(width: 5.5, height: 5.5)
+                } else {
+                    Image(systemName: compactBadgeSymbol)
+                        .font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(tint)
+                }
+            }
+            .offset(x: 3, y: 3)
         }
-        .frame(width: 34, height: 34)
+        .frame(width: 38, height: 38)
         .accessibilityHidden(true)
-        .onAppear {
-            guard live, !(HUDTheme.overrides?.reduceMotion ?? reduceMotion) else { return }
-            withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) { bright = true }
+    }
+
+    private var compactBadgeSymbol: String {
+        switch symbol {
+        case "pause.circle": "pause.fill"
+        case "lock.circle": "lock.fill"
+        case "hourglass.circle": "hourglass"
+        case "externaldrive.badge.exclamationmark": "externaldrive.fill"
+        case "exclamationmark.triangle": "exclamationmark"
+        default: symbol
         }
     }
 }
