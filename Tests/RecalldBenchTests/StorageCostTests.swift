@@ -7,7 +7,7 @@ import Testing
 @testable import RecalldCore
 
 /// Collect SQLite counters outside the timed pairs on dedicated synthetic connections.
-private struct QueryCost {
+struct QueryCost {
     var fullScans: Int32 = 0
     var sorts: Int32 = 0
     var steps: Int32 = 0

@@ -28,20 +28,58 @@ private func recent(_ db: Database, _ request: Request, baseline: Bool) throws -
             """, arguments: f.arguments)
 }
 
+private func recentFixture(_ db: Database, observations: Int) throws {
+    try PerfArchive.text(db, count: observations)
+    // One owner with a single old visit, one with a single recent visit.
+    let last = (observations - 1) / 90 + 1
+    try db.execute(
+        sql: """
+            INSERT INTO apps VALUES (21,'app.21','Old',0),(22,'app.22','Few',0);
+            UPDATE segments SET app_id=21 WHERE id=1;
+            UPDATE segments SET app_id=22 WHERE id=\(last);
+            UPDATE text_observations SET app_id=21,app_name='Old' WHERE segment_id=1;
+            UPDATE text_observations SET app_id=22,app_name='Few' WHERE segment_id=\(last);
+            """)
+}
+
 extension PerformanceTests {
-    @Test func recentContext() throws {
-        let archive = try PerfArchive.database { try PerfArchive.text($0) }
+    private func compareRecent(
+        observations: Int, scopes: [(String, [String]?)], seed: (Database, Int) throws -> Void
+    ) throws {
+        let archive = try PerfArchive.database { try seed($0, observations) }
+        let now = PerfArchive.epoch + Int64(observations) * 2000
         for statistics in [false, true] {
             if statistics { try archive.write { try $0.execute(sql: "ANALYZE") } }
             try archive.read { db in
                 for minutes: Int64 in [10, 60, 1440] {
-                    let request = try PerfArchive.request(db, .recentContext, args: ["minutes": .int(minutes)])
-                    try Bench.compare(
-                        "recent-\(minutes)-stats-\(statistics)",
-                        before: { try recent(db, request, baseline: true) },
-                        after: { try recent(db, request, baseline: false) })
+                    for (suffix, apps) in scopes {
+                        let request = try PerfArchive.request(
+                            db, .recentContext, args: ["minutes": .int(minutes)], scope: Scope(apps: apps), now: now)
+                        let name = "recent-\(minutes)-stats-\(statistics)\(suffix)"
+                        try Bench.compare(
+                            name, before: { try recent(db, request, baseline: true) },
+                            after: { try recent(db, request, baseline: false) })
+                        for baseline in [true, false] {
+                            let cost = try QueryCost.measure(db) { _ = try recent(db, request, baseline: baseline) }
+                            print(
+                                "SQLITE op=\(name) baseline=\(baseline) scans=\(cost.fullScans)"
+                                    + " sorts=\(cost.sorts) vm=\(cost.steps)")
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    @Test func recentContext() throws {
+        try compareRecent(observations: 30_000, scopes: [("", nil)], seed: PerfArchive.text)
+        if Bench.stress {
+            try compareRecent(
+                observations: 300_000,
+                scopes: [
+                    ("-t300", nil), ("-t300-active", ["app.1"]), ("-t300-old", ["app.21"]),
+                    ("-t300-few", ["app.21", "app.22"]), ("-t300-absent", ["missing.1", "missing.2"]),
+                ], seed: recentFixture)
         }
     }
 }
