@@ -537,7 +537,7 @@ final class DismissBackdropView: NSView {
 ///   - `Go to Time`: visual calendar + 24-hour monospace `HH:mm:ss` exact time + steppers + quick jumps + `Jump to Time ↩`
 final class TimeNavigationView: NSView, NSTextFieldDelegate {
     static let panelWidth: CGFloat = 532
-    static let panelHeight: CGFloat = 398
+    static let panelHeight: CGFloat = 424
     private static let leftColWidth: CGFloat = 158
 
     var onModeChange: ((HUDTimePanelMode) -> Void)?
@@ -1116,7 +1116,7 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
         // Left column: Quick ranges
         quickHeader.frame = CGRect(x: pad, y: bodyY + 10, width: leftW - 2 * pad, height: 13)
         let rowH: CGFloat = 24
-        let rowGap: CGFloat = 1
+        let rowGap: CGFloat = 2
         for (i, row) in quickRows.enumerated() {
             row.frame = CGRect(
                 x: 8, y: bodyY + 28 + CGFloat(i) * (rowH + rowGap), width: leftW - 16, height: rowH)
@@ -1174,10 +1174,10 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
                 width: pillW, height: 26)
         }
 
-        let statsY = midTop + calH + 4
+        let statsY = midTop + calH + 10
         rangeStatsLabel.frame = CGRect(x: pad, y: statsY, width: innerW, height: 15)
 
-        let btnY = statsY + 20
+        let btnY = statsY + 24
         resetRangeBtn.frame = CGRect(x: pad, y: btnY, width: 82, height: 28)
         applyRangeBtn.frame = CGRect(x: pad + 90, y: btnY, width: innerW - 90, height: 28)
     }
@@ -1211,10 +1211,10 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
                 width: qW, height: 24)
         }
 
-        let boundsY = max(calH + 14, 174)
+        let boundsY = max(calH + 18, 178)
         boundsHint.frame = CGRect(x: pad, y: boundsY, width: innerW, height: 14)
 
-        let submitY = boundsY + 24
+        let submitY = boundsY + 26
         jumpSubmitBtn.frame = CGRect(x: pad, y: submitY, width: innerW, height: 28)
     }
 }
