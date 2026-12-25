@@ -23,6 +23,7 @@ struct LiveRewindBuffer: Sendable {
     static let targetRate = 16_000
     private let maxSamples: Int
     private var samples: [Float] = []
+    private var next = 0
 
     init(maxSeconds: Int = 50) {
         self.maxSamples = max(1, maxSeconds) * Self.targetRate
@@ -31,35 +32,33 @@ struct LiveRewindBuffer: Sendable {
 
     mutating func append(samples incoming: [Float], sampleRate: Int) {
         guard !incoming.isEmpty, sampleRate >= 8_000 else { return }
-        let resampled: [Float]
-        if sampleRate == Self.targetRate {
-            resampled = incoming
-        } else {
-            let ratio = Double(sampleRate) / Double(Self.targetRate)
-            let outCount = max(1, Int((Double(incoming.count) / ratio).rounded(.down)))
-            var out = [Float]()
-            out.reserveCapacity(outCount)
-            for i in 0..<outCount {
-                let src = min(incoming.count - 1, Int((Double(i) * ratio).rounded(.down)))
-                out.append(incoming[src])
+        let ratio = Double(sampleRate) / Double(Self.targetRate)
+        let count = max(1, Int((Double(incoming.count) / ratio).rounded(.down)))
+        // Keep the existing per-packet resampling phase. Once full, overwrite only the oldest
+        // samples instead of moving the entire 50-second window on every IO packet.
+        for i in max(0, count - maxSamples)..<count {
+            let sample = incoming[min(incoming.count - 1, Int(Double(i) * ratio))]
+            if samples.count < maxSamples {
+                samples.append(sample)
+            } else {
+                samples[next] = sample
+                next += 1
+                if next == maxSamples { next = 0 }
             }
-            resampled = out
-        }
-        self.samples.append(contentsOf: resampled)
-        if self.samples.count > maxSamples {
-            let excess = self.samples.count - maxSamples
-            self.samples.removeFirst(excess)
         }
     }
 
     func snapshot(lastSeconds: Int) -> [Float] {
         let count = min(samples.count, max(1, lastSeconds) * Self.targetRate)
         guard count > 0 else { return [] }
-        return Array(samples.suffix(count))
+        if next == 0 { return Array(samples.suffix(count)) }
+        if next >= count { return Array(samples[(next - count)..<next]) }
+        return Array(samples.suffix(count - next) + samples.prefix(next))
     }
 
     mutating func clear() {
         samples.removeAll(keepingCapacity: false)
+        next = 0
     }
 
     /// Writes mono 16 kHz Float32 PCM to a temporary WAV file (`0o600`) for WhisperKit transcription.

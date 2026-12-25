@@ -393,6 +393,22 @@ struct CaptureCoordinatorTests {
         try await capture.stop()
     }
 
+    @Test func rewindWrapsWithoutChangingSampleOrderOrPacketPhase() {
+        var ring = LiveRewindBuffer(maxSeconds: 2)
+        var expected: [Float] = []
+        for (size, rate) in [(31_999, 16_000), (512, 48_000), (800, 44_100), (9_000, 8_000), (100_001, 48_000)] {
+            let samples = (0..<size).map { Float($0) }
+            let ratio = Double(rate) / 16_000
+            expected += (0..<Int(Double(size) / ratio)).map { samples[Int(Double($0) * ratio)] }
+            ring.append(samples: samples, sampleRate: rate)
+            #expect(ring.snapshot(lastSeconds: 2) == Array(expected.suffix(32_000)))
+            #expect(ring.snapshot(lastSeconds: 1) == Array(expected.suffix(16_000)))
+        }
+        ring.clear()
+        ring.append(samples: [3, 2, 1], sampleRate: 16_000)
+        #expect(ring.snapshot(lastSeconds: 1) == [3, 2, 1])
+    }
+
     @Test func liveRewindBufferMaintainsBoundedWindowAndResamplesCleanly() {
         var buffer = LiveRewindBuffer(maxSeconds: 2)
         // 48 kHz -> 16 kHz (3:1 decimation): 3 seconds of 48 kHz = 144,000 samples -> capped to 2s = 32,000 samples.
