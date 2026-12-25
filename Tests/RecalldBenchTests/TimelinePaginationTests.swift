@@ -65,19 +65,22 @@ struct TimelinePaginationParityTests {
                     """)
         }
         try archive.read { db in
-            for scope in [Scope(), Scope(since: PerfArchive.epoch + 6000, apps: ["app.2", "app.3"]), Scope(apps: [])] {
+            for scope in [
+                Scope(), Scope(since: PerfArchive.epoch + 6000, apps: ["app.2", "app.3"]),
+                Scope(apps: []), Scope(apps: ["app.1", "app.2"]), Scope(apps: ["missing"]),
+            ] {
                 for upper in [20_000, 7_200_000] {
                     for ceiling: Int64 in [10, 206, 301] {
                         var offset = 0
                         while true {
+                            var args: Object = [
+                                "start_iso": .string(Timestamp.iso(PerfArchive.epoch + 3_000)),
+                                "end_iso": .string(Timestamp.iso(PerfArchive.epoch + Int64(upper))),
+                                "limit": .int(4),
+                            ]
+                            if scope.apps?.first == "app.1" { args["bundle_id"] = .string("app.2") }
                             let request = try PerfArchive.request(
-                                db, .timeline,
-                                args: [
-                                    "start_iso": .string(Timestamp.iso(PerfArchive.epoch + 3_000)),
-                                    "end_iso": .string(Timestamp.iso(PerfArchive.epoch + Int64(upper))),
-                                    "limit": .int(4),
-                                ],
-                                scope: scope, ceiling: ceiling, position: offset)
+                                db, .timeline, args: args, scope: scope, ceiling: ceiling, position: offset)
                             let expected = try visits(db, request, baseline: true)
                             let actual = try visits(db, request, baseline: false)
                             #expect(actual == expected)

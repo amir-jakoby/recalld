@@ -100,9 +100,12 @@ extension SearchService {
             let visit = "FROM frames r WHERE r.segment_id=s.id AND \(visible)"
             let ordering: String
             if snap.position >= 200 || request.scope.apps != nil || request.args["bundle_id"] != nil {
+                // The application predicates are the first numbered bindings in
+                // the full filter. Apply them before seeking each visit's first frame.
+                let owners = request.appFilter("a.bundle_id")
                 ordering = """
                     SELECT s.id AS segment_id, (SELECT min(r.captured_at_ms) \(visit)) AS first_ms
-                    FROM segments s JOIN apps a ON a.id=s.app_id
+                    FROM segments s JOIN apps a ON a.id=s.app_id WHERE \(owners.sql)
                     ORDER BY first_ms NULLS LAST,segment_id
                     """
             } else {
