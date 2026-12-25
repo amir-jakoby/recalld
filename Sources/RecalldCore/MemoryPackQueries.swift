@@ -114,7 +114,7 @@ extension SearchService {
                 SELECT o.frame_id, o.captured_at_ms, o.source_code, o.body,
                        a.name AS app_name, a.bundle_id, s.window_title, s.url,
                        r.capture_kind, bc.kind AS bg_kind
-                FROM text_observations o
+                FROM text_observations o INDEXED BY idx_text_obs_time_id
                 JOIN frames r ON r.id = o.frame_id
                 JOIN segments s ON s.id = r.segment_id
                 JOIN apps a ON a.id = o.app_id
