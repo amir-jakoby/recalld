@@ -1414,8 +1414,9 @@ public final class HUDViewModel {
     }
 
     static func runs(_ file: URL, contentType: UTType?) -> Bool {
-        if let type = contentType, !type.isDynamic {
-            return type.conforms(to: .executable) || type.conforms(to: .shellScript)
+        if let type = contentType {
+            if type.conforms(to: .executable) || type.conforms(to: .shellScript) { return true }
+            if !type.isDynamic { return false }
         }
         // Launch Services may be unavailable. Preserve the reveal-only behavior
         // for app bundles, shell scripts and executable files even without a UTI.

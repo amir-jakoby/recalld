@@ -4,6 +4,7 @@ import RecalldCore
 import RecalldReplay
 import RecalldTestKit
 import Testing
+import UniformTypeIdentifiers
 
 @testable import RecalldUI
 
@@ -663,6 +664,13 @@ struct ViewModelTests {
             #expect(model.handle(.right))
             #expect(model.currentMoment?.id == 6)
         }
+    }
+
+    @Test func dynamicScriptTypeStillRevealsAnUnfamiliarExtension() throws {
+        let file = RecalldPaths.testScratch().appending(path: "tool.recalld-unregistered-script")
+        let type = try #require(UTType(filenameExtension: file.pathExtension, conformingTo: .shellScript))
+        #expect(type.conforms(to: .shellScript))
+        #expect(HUDViewModel.runs(file, contentType: type))
     }
 
     @Test func missingContentTypeStillRevealsScriptsAndExecutables() throws {
