@@ -209,6 +209,7 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
                 config.maxSide = 960
                 config.maxWidth = 256
                 config.batchSize = 1
+                config.recognitionCacheBytes = 8 << 20
                 config.concurrentBatches = min(3, max(2, ProcessInfo.processInfo.activeProcessorCount / 5))
                 engine = try RivokOCR(
                     runtime: OrtRuntime(intraOpThreads: 1), modelsDirectory: models.rivok.path, configuration: config)

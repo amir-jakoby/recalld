@@ -78,7 +78,7 @@ private struct Output: Equatable {
     }
 }
 
-private func recognizer() throws -> RivokOCR {
+private func recognizer(bytes: Int) throws -> RivokOCR {
     var config = RivokOCRConfiguration.word
     config.ctc = "server-svtrv2/ctc.int8.onnx"
     config.nrtrHebrewOnlyGate = true
@@ -87,6 +87,7 @@ private func recognizer() throws -> RivokOCR {
     config.maxSide = 960
     config.maxWidth = 256
     config.batchSize = 1
+    config.recognitionCacheBytes = bytes
     config.concurrentBatches = min(3, max(2, ProcessInfo.processInfo.activeProcessorCount / 5))
     return try RivokOCR(
         runtime: OrtRuntime(intraOpThreads: 1), modelsDirectory: models.rivok.path, configuration: config)
@@ -96,13 +97,17 @@ extension PerformanceTests {
     @Test(.enabled(if: models.rivokReady, "Set RECALLD_PERF_MODELS to the locally provisioned models directory"))
     func rivokReuse() throws {
         let screen = try SyntheticScreen()
-        let old = try recognizer()
-        let new = try recognizer()
+        let old = try recognizer(bytes: 0)
         for reused in [0, 50, 90, 98] {
+            // Screens in different scenarios share some pixels. Isolate their
+            // caches so the measured reuse rate comes only from this workload.
+            let new = try recognizer(bytes: 8 << 20)
+            var initial = 0
             var before = Bench.Times()
             var after = Bench.Times()
             for i in 0..<24 {
                 if i == 3 {
+                    initial = new.recognitionCache.inferredBatches
                     before = Bench.Times()
                     after = Bench.Times()
                 }
@@ -123,7 +128,19 @@ extension PerformanceTests {
                 try #require(
                     lhs.lines.contains { $0.text.unicodeScalars.contains(where: HebrewPostProcessor.isHebrewBlock) })
             }
+            let calls = new.recognitionCache.inferredBatches - initial
+            try #require(calls == (100 - reused) * 21)
+            try #require(new.recognitionCache.payloadBytes <= 8 << 20)
+            print("CTC reuse=\(reused) before=2100 after=\(calls) payload_bytes=\(new.recognitionCache.payloadBytes)")
             print("BENCH rivok-\(reused) n=21 before \(before.summary) after \(after.summary)")
+        }
+        // Probe and continuation order are recomputed on each frame, even for hits.
+        let new = try recognizer(bytes: 8 << 20)
+        let moved = screen.detection(reused: 98, round: 177)
+        for forceFull in [false, true, false] {
+            let left = try old.read(moved, latinRegions: [], forceFull: forceFull)
+            let right = try new.read(moved, latinRegions: [], forceFull: forceFull)
+            try #require(try Output(left, image: moved.image) == Output(right, image: moved.image))
         }
     }
 }
