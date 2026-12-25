@@ -155,15 +155,27 @@ public struct TimelineLayout: Equatable, Sendable {
     /// between two low-battery or paused gaps) and any bands within 2 pt horizontally, so each
     /// continuous capture-off stretch draws a single centered `"Capture off"` label.
     public func mergedGapBands(_ gaps: [TimelineGap], segments: [TimelineSegment], nowMS: Int64) -> [Band] {
-        let sorted = gaps.sorted { $0.startMS < $1.startMS }
+        guard gaps.count > 1 else { return bands(gaps, nowMS: nowMS) }
+        // HUDArchive orders both streams by start. Other callers can supply
+        // shuffled data, including overlapping segments with nonmonotonic ends.
+        let sorted =
+            zip(gaps, gaps.dropFirst()).allSatisfy { $0.startMS <= $1.startMS }
+            ? gaps : gaps.sorted { $0.startMS < $1.startMS }
+        let visits =
+            zip(segments, segments.dropFirst()).allSatisfy { $0.startMS <= $1.startMS }
+            ? segments : segments.sorted { $0.startMS < $1.startMS }
+        var index = 0
+        var latestEnd = Int64.min
         var coalesced: [(startMS: Int64, endMS: Int64, reason: String)] = []
         for gap in sorted {
             let start = gap.startMS
             let end = max(start, gap.endMS ?? nowMS)
             if let last = coalesced.last {
-                let hasSegmentBetween =
-                    start > last.endMS
-                    && segments.contains { $0.endMS > last.endMS && $0.startMS < start }
+                while index < visits.count && visits[index].startMS < start {
+                    latestEnd = max(latestEnd, visits[index].endMS)
+                    index += 1
+                }
+                let hasSegmentBetween = start > last.endMS && latestEnd > last.endMS
                 if !hasSegmentBetween {
                     coalesced[coalesced.count - 1].endMS = max(last.endMS, end)
                     continue
@@ -183,6 +195,25 @@ public struct TimelineLayout: Equatable, Sendable {
             }
         }
         return projected
+    }
+
+    /// The first start strictly beyond the clipped label anchor plus one point.
+    /// Use every start (even an offscreen meeting) and preserve original paint order.
+    func nextMeetingStarts(_ meetings: [TimelineMeeting]) -> [Double?] {
+        let starts = meetings.map { x(forTimeMS: $0.startMS) }
+        var order = Array(starts.indices)
+        if !zip(starts, starts.dropFirst()).allSatisfy({ $0 <= $1 }) {
+            order.sort { starts[$0] < starts[$1] }
+        }
+        var result = [Double?](repeating: nil, count: starts.count)
+        var next = 0
+        for i in order {
+            let threshold = max(0, starts[i]) + 1
+            while next < order.count && starts[order[next]] <= threshold { next += 1 }
+            if next == order.count { break }
+            result[i] = starts[order[next]]
+        }
+        return result
     }
 
     static let steps: [Double] = [
@@ -1085,7 +1116,8 @@ public final class TimelineScrubView: NSView {
     /// Meetings run below the lane as a restrained blue hairline with their title.
     private func drawMeetings(_ context: CGContext, lane: CGRect, data: TimelineData, now: Int64) {
         let centerMS = Int64(layout.centerMS)
-        for meeting in data.meetings {
+        let boundaries = layout.nextMeetingStarts(data.meetings)
+        for (index, meeting) in data.meetings.enumerated() {
             let x0 = max(0, layout.x(forTimeMS: meeting.startMS))
             let x1 = min(bounds.width, layout.x(forTimeMS: meeting.endMS ?? now))
             guard x1 > x0 else { continue }
@@ -1095,7 +1127,7 @@ public final class TimelineScrubView: NSView {
             context.addPath(CGPath(roundedRect: bar, cornerWidth: 1, cornerHeight: 1, transform: nil))
             context.fillPath()
             let title = meeting.title.isEmpty ? "Recorded Call" : meeting.title
-            let next = data.meetings.lazy.map { self.layout.x(forTimeMS: $0.startMS) }.filter { $0 > x0 + 1 }.min()
+            let next = boundaries[index]
             let room = min(bounds.width, next ?? bounds.width) - x0 - 8
             guard room >= 60 else { continue }
             label(
