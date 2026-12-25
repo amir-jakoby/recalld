@@ -69,27 +69,53 @@ struct MemoryServer: Sendable {
                 }
                 return nil
             }
-            let data = try encoded(response)
-            do {
+            return try Self.reply(response, isError: outcome != "ok") { byteCount in
                 try audit.record(
                     client: client, tool: tool?.rawValue ?? "unknown",
                     scope: String(decoding: encoded(scope), as: UTF8.self), query: args["query"]?.stringValue,
-                    ids: ids, count: items.count, bytes: data.count, outcome: outcome)
-            } catch {
-                // Never return evidence if we could not record the disclosure.
-                outcome = ArchiveError.unavailable.rawValue
-                response = Self.failure(outcome)
+                    ids: ids, count: items.count, bytes: byteCount, outcome: outcome)
             }
-            var content: [Tool.Content] = []
-            var fallback = response
-            if let base64 = fallback.removeValue(forKey: "image_base64")?.string,
-                let image = Data(base64Encoded: base64)
-            {
-                content.append(.image(image, mimeType: "image/jpeg"))
-            }
-            content.append(.text(String(decoding: try encoded(fallback), as: UTF8.self)))
-            return .init(content: content, structuredContent: try Value(encoding: response), isError: outcome != "ok")
         }
         return server
+    }
+
+    static func reply(_ response: Object, isError: Bool, record: (Int) throws -> Void) throws -> CallTool.Result {
+        var response = response
+        var isError = isError
+        var data = try encoded(response)
+        do {
+            try record(data.count)
+        } catch {
+            // Never return evidence if we could not record the disclosure.
+            response = failure(ArchiveError.unavailable.rawValue)
+            data = try encoded(response)
+            isError = true
+        }
+        var content: [Tool.Content] = []
+        // The audited bytes already are the text fallback, except for screenshots.
+        if let field = response["image_base64"] {
+            var fallback = response
+            fallback["image_base64"] = nil
+            data = try encoded(fallback)
+            if let base64 = field.string, let image = Data(base64Encoded: base64) {
+                content.append(.image(image, mimeType: "image/jpeg"))
+            }
+        }
+        content.append(.text(String(decoding: data, as: UTF8.self)))
+        return .init(content: content, structuredContent: .object(try response.mapValues(structured)), isError: isError)
+    }
+
+    /// Both trees already contain JSON. Keep the SDK's integer-first decoding
+    /// of floating-point numbers without serializing every other field again.
+    private static func structured(_ value: JSON) throws -> Value {
+        switch value {
+        case .null: .null
+        case .bool(let flag): .bool(flag)
+        case .int(let number): .int(Int(number))
+        case .double(let number): try Value(encoding: number)
+        case .string(let text): .string(text)
+        case .array(let items): .array(try items.map(structured))
+        case .object(let object): .object(try object.mapValues(structured))
+        }
     }
 }
