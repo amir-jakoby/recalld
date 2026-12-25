@@ -32,6 +32,7 @@ public protocol HUDDataSource: Sendable {
     func search(_ request: SearchRequest, cursor: String?) async throws -> SearchPage
     func recent(source: SourceFilter, limit: Int) async throws -> [HUDResult]
     func recent(source: SourceFilter, timeRange: ClosedRange<Int64>?, limit: Int) async throws -> [HUDResult]
+    func rangeSummary(_ range: ClosedRange<Int64>) async throws -> TimeRangeSummary
     func context(frameID: Int64) async throws -> FrameContext?
     /// Up to `radius` frames on each side of the anchor, ordered by capture time then ID.
     func moments(around anchor: MomentAnchor, radius: Int) async throws -> MomentWindow
@@ -58,6 +59,7 @@ public extension HUDDataSource {
         guard let timeRange else { return items }
         return items.filter { timeRange.contains($0.timeMS) }
     }
+    func rangeSummary(_ range: ClosedRange<Int64>) async throws -> TimeRangeSummary { TimeRangeSummary() }
     func companionBackgroundMoment(at timeMS: Int64, maxAgeMS: Int64) async throws -> Moment? { nil }
     func knownSpeakers(forMeeting meetingID: Int64?) async -> [String] { [] }
     func renameSpeaker(meetingID: Int64, from oldLabel: String, to newName: String) async throws -> Bool { false }
@@ -422,6 +424,42 @@ public struct HUDArchive: HUDDataSource {
                 }
             }
             return Array(results.sorted { ($0.timeMS, $0.id) > ($1.timeMS, $1.id) }.prefix(limit))
+        }
+    }
+
+    public func rangeSummary(_ range: ClosedRange<Int64>) async throws -> TimeRangeSummary {
+        try await store.pool.read { db in
+            let frameRow = try Row.fetchOne(
+                db,
+                sql: """
+                    SELECT count(*) AS c, min(captured_at_ms) AS lo, max(captured_at_ms) AS hi
+                    FROM frames WHERE capture_kind='display' AND captured_at_ms BETWEEN ? AND ?
+                    """, arguments: [range.lowerBound, range.upperBound])
+            let segCount =
+                try Int.fetchOne(
+                    db,
+                    sql: """
+                        SELECT count(*) FROM segments s
+                        WHERE s.started_at_ms <= ? AND s.ended_at_ms >= ?
+                          AND EXISTS (
+                            SELECT 1 FROM frames f WHERE f.segment_id=s.id AND f.capture_kind='display'
+                              AND f.captured_at_ms BETWEEN ? AND ?
+                          )
+                        """,
+                    arguments: [range.upperBound, range.lowerBound, range.lowerBound, range.upperBound]) ?? 0
+            let meetingCount =
+                try Int.fetchOne(
+                    db,
+                    sql: """
+                        SELECT count(*) FROM meetings m
+                        WHERE m.started_at_ms <= ?
+                          AND COALESCE(m.ended_at_ms,
+                              (SELECT max(ended_at_ms) FROM audio_segments a WHERE a.meeting_id=m.id),
+                              m.started_at_ms) >= ?
+                        """, arguments: [range.upperBound, range.lowerBound]) ?? 0
+            return TimeRangeSummary(
+                frameCount: frameRow?["c"] ?? 0, segmentCount: segCount, meetingCount: meetingCount,
+                firstMS: frameRow?["lo"], lastMS: frameRow?["hi"])
         }
     }
 

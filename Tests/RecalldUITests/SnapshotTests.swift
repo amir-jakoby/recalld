@@ -144,7 +144,7 @@ struct SnapshotTests {
         try write("7-empty")
 
         model.setQuery("")
-        model.setTimeRange(.last4Hours)
+        model.setTimeRange(.last30Minutes)
         try await settle()
         model.openTimePanel(.range)
         try write("8-time-range")

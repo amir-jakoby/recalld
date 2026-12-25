@@ -533,6 +533,7 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         titles: LanguageFilter.allCases.map(\.title), label: "Language", height: 26, padding: 8)
 
     // Left rail
+    private let railRangeBanner = RailRangeBannerView()
     private let table = NSTableView()
     private let listScroll = NSScrollView()
     private let empty = hudLabel(12, color: HUDTheme.secondaryText)
@@ -693,7 +694,7 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             topBarBg, railBg, workspaceBg,
             sidebarToggle, lens, field, clear, actionsBtn, fullScreenBtn,
             modeChips, timeFilterBtn, sourceChips, languageChips,
-            listScroll, emptyIcon, empty, shortClipsLabel, shortClipsCount, shortClipsToggle,
+            railRangeBanner, listScroll, emptyIcon, empty, shortClipsLabel, shortClipsCount, shortClipsToggle,
             meetingBar, screenHeaderIcon, screenHeaderTitle, screenHeaderTime, screenVisualSourceChips,
             screenPlayBtn, screenRateBtn,
             zoomOutBtn, zoomResetBtn, zoomInBtn, screenTextBtn, screenCopyBtn, exitFullScreenBtn,
@@ -761,11 +762,21 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         modeChips.onSelect = { [weak self] in self?.model.setMode(SearchMode.allCases[$0]) }
         timeFilterBtn.onOpen = { [weak self] in self?.model.toggleTimePanel(.range) }
         timeFilterBtn.onClear = { [weak self] in self?.model.setTimeRange(.any) }
+        timeFilterBtn.onStepBack = { [weak self] in self?.model.stepTimeRange(-1) }
+        timeFilterBtn.onStepForward = { [weak self] in self?.model.stepTimeRange(1) }
+        timeFilterBtn.onZoomOut = { [weak self] in self?.model.zoomOutTimeRange() }
+        railRangeBanner.onEdit = { [weak self] in self?.model.openTimePanel(.range) }
+        railRangeBanner.onClear = { [weak self] in self?.model.setTimeRange(.any) }
         screenHeaderTime.onClick = { [weak self] in self?.model.toggleTimePanel(.jump) }
         timePanelBackdrop.onDismiss = { [weak self] in self?.model.closeTimePanel() }
         timePanelView.onModeChange = { [weak self] in self?.model.openTimePanel($0) }
         timePanelView.onSelectRange = { [weak self] in self?.model.setTimeRange($0) }
         timePanelView.onJumpToTime = { [weak self] in self?.model.jumpToSpecificTime($0) }
+        timePanelView.onCommand = { [weak self] in self?.model.applyTimeCommand($0) }
+        timePanelView.onFetchSummary = { [weak self] range in
+            guard let self else { return TimeRangeSummary() }
+            return await self.model.fetchRangeSummary(range)
+        }
         timePanelView.onClose = { [weak self] in self?.model.closeTimePanel() }
         sourceChips.onSelect = { [weak self] in self?.model.setSource(SourceFilter.allCases[$0]) }
         languageChips.onSelect = { [weak self] in self?.model.setLanguage(LanguageFilter.allCases[$0]) }
@@ -809,6 +820,9 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         timeline.onVisibleRange = { [weak self] in self?.model.timelineVisible($0) }
         timeline.onSkim = { [weak self] in self?.model.skim(to: $0?.timeMS) }
         timeline.onPlayheadBadgeClick = { [weak self] in self?.model.toggleTimePanel(.jump) }
+        timeline.onBrushRange = { [weak self] range in
+            self?.model.setTimeRange(.custom(startMS: range.lowerBound, endMS: range.upperBound))
+        }
         clear.onClick = { [weak self] in
             self?.model.setQuery("")
             self?.focusField()
@@ -857,6 +871,7 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         for card in [shell, palette, timePanelCard, skimmer] { moved = card.applyTheme() || moved }
         if moved, typing { focusField() }
         timePanelView.applyTheme()
+        railRangeBanner.applyTheme()
         effectiveAppearance.performAsCurrentDrawingAppearance {
             topBarBg.layer?.backgroundColor = HUDTheme.shellSolid.cgColor
             railBg.layer?.backgroundColor = HUDTheme.sidebar.cgColor
@@ -900,7 +915,8 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         if model.isFullScreen {
             for view: NSView in [
                 topBarBg, topBarRule, sidebarToggle, lens, field, clear, actionsBtn, fullScreenBtn,
-                modeChips, timeFilterBtn, sourceChips, languageChips, railBg, railRule, listScroll, emptyIcon, empty,
+                modeChips, timeFilterBtn, sourceChips, languageChips, railBg, railRule, railRangeBanner,
+                listScroll, emptyIcon, empty,
                 railFooterRule, shortClipsLabel, shortClipsCount, shortClipsToggle,
                 meetingBar, player, inspector, splitRule, stageRule,
             ] {
@@ -1011,8 +1027,16 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             railBg.frame = CGRect(x: 0, y: bodyY, width: railW, height: bodyH)
             railRule.frame = CGRect(x: railW - 1, y: bodyY, width: 1, height: bodyH)
             let footerH = Self.railFooterHeight
-            listScroll.frame = CGRect(x: 0, y: bodyY, width: railW - 1, height: max(0, bodyH - footerH))
-            emptyIcon.frame = CGRect(x: (railW - 28) / 2, y: bodyY + (bodyH - footerH) / 2 - 36, width: 28, height: 28)
+            let showRangeBanner = model.timeRange.isActive && model.resolvedTimeRange != nil
+            railRangeBanner.isHidden = !showRangeBanner
+            let bannerH: CGFloat = showRangeBanner ? RailRangeBannerView.preferredHeight : 0
+            if showRangeBanner {
+                railRangeBanner.frame = CGRect(x: 0, y: bodyY, width: railW - 1, height: bannerH)
+            }
+            let listY = bodyY + bannerH
+            let listH = max(0, bodyH - footerH - bannerH)
+            listScroll.frame = CGRect(x: 0, y: listY, width: railW - 1, height: listH)
+            emptyIcon.frame = CGRect(x: (railW - 28) / 2, y: listY + listH / 2 - 36, width: 28, height: 28)
             empty.frame = CGRect(x: 16, y: emptyIcon.frame.maxY + 8, width: railW - 32, height: 32)
 
             let footerY = h - footerH
@@ -1026,6 +1050,7 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             shortClipsCount.frame = CGRect(
                 x: shortClipsLabel.frame.maxX + 6, y: footerY + (footerH - 15) / 2, width: 34, height: 15)
         } else {
+            railRangeBanner.isHidden = true
             emptyIcon.isHidden = true
             empty.isHidden = true
         }
@@ -1373,7 +1398,7 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
     }
     var isComposing: Bool {
         (field.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
-            || (timePanelView.jumpInput.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
+            || (timePanelView.commandInput.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
     }
 
     func focusField() {
@@ -1478,15 +1503,14 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             modeChips.selected = SearchMode.allCases.firstIndex(of: model.mode) ?? 0
             sourceChips.selected = SourceFilter.allCases.firstIndex(of: model.source) ?? 0
             languageChips.selected = LanguageFilter.allCases.firstIndex(of: model.language) ?? 0
-            timeFilterBtn.configure(
-                title: model.timeRange.shortLabel(nowMS: model.now()),
-                isActive: model.timeRange.isActive, isOpen: model.timePanelMode != nil)
+            renderTimeFilterChrome()
             timeline.highlightedRange = model.resolvedTimeRange
             needsLayout = true
         }
         if change.contains(.results) {
             rebuildRailRows()
             table.reloadData()
+            renderTimeFilterChrome()
             shortClipsToggle.state = model.hideShortClips ? .on : .off
             let hidden = model.hiddenShortClipCount
             shortClipsCount.stringValue = hidden > 0 ? "\(hidden)" : ""
@@ -1587,12 +1611,11 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             needsLayout = true
         }
         if change.contains(.timePanel) {
-            timeFilterBtn.configure(
-                title: model.timeRange.shortLabel(nowMS: model.now()),
-                isActive: model.timeRange.isActive, isOpen: model.timePanelMode != nil)
+            renderTimeFilterChrome()
             if let mode = model.timePanelMode {
                 timePanelView.configure(
-                    mode: mode, activeRange: model.timeRange, playheadMS: model.playheadMS, nowMS: model.now(),
+                    mode: mode, activeRange: model.timeRange, activeBounds: model.resolvedTimeRange,
+                    playheadMS: model.playheadMS, nowMS: model.now(),
                     archiveBounds: model.timeline?.bounds)
                 timePanelBackdrop.isHidden = false
                 timePanelCard.isHidden = false
@@ -1606,6 +1629,28 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
                 needsLayout = true
             }
         }
+    }
+
+    private func renderTimeFilterChrome() {
+        let nowMS = model.now()
+        let title: String
+        if let bounds = model.resolvedTimeRange, model.timeRange.isActive {
+            let span = TimeRangeFilter.compactSpanLabel(
+                startMS: bounds.lowerBound, endMS: bounds.upperBound, nowMS: nowMS)
+            if case .custom = model.timeRange {
+                title = span
+            } else {
+                title = "\(model.timeRange.presetTitle) · \(span)"
+            }
+            railRangeBanner.configure(
+                filter: model.timeRange, bounds: bounds, summary: model.timeRangeSummary,
+                resultCount: model.visibleResultIndices.count, nowMS: nowMS)
+        } else {
+            title = model.timeRange.shortLabel(nowMS: nowMS)
+        }
+        timeFilterBtn.configure(
+            title: title, isActive: model.timeRange.isActive, isOpen: model.timePanelMode != nil,
+            canStepForward: model.canStepTimeRangeForward)
     }
 
     private func renderDualPaneCaptions() {

@@ -1,26 +1,34 @@
 import AppKit
 
-/// Compact recessed top-bar pill showing the active duration filter (`Any time`, `Last 1h`,
-/// `Today`, `14:00–15:30`) with a 1-click inline clear button when narrowed.
+/// Industrial segmented top-bar time control (Grafana / Datadog style):
+/// - Unfiltered: `[ 🕒 All time ]`
+/// - Narrowed:   `[ ‹ | 🕒 Last 30m · 14:21–14:51 | › | 2× | × ]`
 final class TimeFilterButton: NSView {
     var onOpen: (() -> Void)?
     var onClear: (() -> Void)?
+    var onStepBack: (() -> Void)?
+    var onStepForward: (() -> Void)?
+    var onZoomOut: (() -> Void)?
 
-    private(set) var title = "Any time"
+    private(set) var title = "All time"
     private(set) var isActive = false
     private(set) var isOpen = false
-    private var hovering = false { didSet { if hovering != oldValue { needsDisplay = true } } }
-    private var hoveringClear = false { didSet { if hoveringClear != oldValue { needsDisplay = true } } }
+    private(set) var canStepForward = false
 
-    private static let font = HUDTheme.font(11.5, .medium)
-    private static let heightValue: CGFloat = 26
+    private enum Segment: Equatable { case none, back, main, forward, zoomOut, clear }
+    private var hovered: Segment = .none { didSet { if hovered != oldValue { needsDisplay = true } } }
+
+    private static let font = HUDTheme.digits(11.5, .medium)
+    private static let stepW: CGFloat = 20
+    private static let zoomW: CGFloat = 24
+    private static let clearW: CGFloat = 20
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        toolTip = "Narrow time range or jump to a time (⌘T / ⌘G)"
+        toolTip = "Time range & Go to Time (⌘T / ⌘G · Shift+drag timeline to brush)"
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
-        setAccessibilityLabel("Time filter: Any time")
+        setAccessibilityLabel("Time filter: All time")
     }
 
     @available(*, unavailable)
@@ -29,24 +37,48 @@ final class TimeFilterButton: NSView {
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    func configure(title: String, isActive: Bool, isOpen: Bool) {
-        guard title != self.title || isActive != self.isActive || isOpen != self.isOpen else { return }
+    func configure(title: String, isActive: Bool, isOpen: Bool, canStepForward: Bool) {
+        guard
+            title != self.title || isActive != self.isActive || isOpen != self.isOpen
+                || canStepForward != self.canStepForward
+        else { return }
         self.title = title
         self.isActive = isActive
         self.isOpen = isOpen
+        self.canStepForward = canStepForward
         setAccessibilityLabel("Time filter: \(title)")
         needsDisplay = true
     }
 
     var fittingWidth: CGFloat {
         let textW = (title as NSString).size(withAttributes: [.font: Self.font]).width.rounded(.up)
-        let clearW: CGFloat = isActive ? 18 : 0
-        return max(78, min(186, 26 + textW + clearW + 10))
+        if !isActive {
+            return max(82, min(148, 24 + textW + 12))
+        }
+        let chrome = Self.stepW + Self.stepW + Self.zoomW + Self.clearW + 30
+        return max(156, min(286, chrome + textW))
     }
 
-    private var clearRect: CGRect {
-        guard isActive else { return .zero }
-        return CGRect(x: bounds.width - 22, y: 3, width: 18, height: bounds.height - 6)
+    private func segmentRects() -> (back: CGRect, main: CGRect, forward: CGRect, zoomOut: CGRect, clear: CGRect) {
+        guard isActive else { return (.zero, bounds, .zero, .zero, .zero) }
+        let h = bounds.height
+        let back = CGRect(x: 2, y: 2, width: Self.stepW, height: h - 4)
+        let clear = CGRect(x: bounds.width - Self.clearW - 2, y: 2, width: Self.clearW, height: h - 4)
+        let zoomOut = CGRect(x: clear.minX - Self.zoomW, y: 2, width: Self.zoomW, height: h - 4)
+        let forward = CGRect(x: zoomOut.minX - Self.stepW, y: 2, width: Self.stepW, height: h - 4)
+        let main = CGRect(x: back.maxX, y: 2, width: max(20, forward.minX - back.maxX), height: h - 4)
+        return (back, main, forward, zoomOut, clear)
+    }
+
+    private func hitSegment(_ pt: CGPoint) -> Segment {
+        guard bounds.contains(pt) else { return .none }
+        guard isActive else { return .main }
+        let r = segmentRects()
+        if r.back.contains(pt) { return .back }
+        if r.forward.contains(pt) { return .forward }
+        if r.zoomOut.contains(pt) { return .zoomOut }
+        if r.clear.contains(pt) { return .clear }
+        return .main
     }
 
     override func updateTrackingAreas() {
@@ -59,30 +91,26 @@ final class TimeFilterButton: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        hovering = true
-        updateClearHover(with: event)
+        hovered = hitSegment(convert(event.locationInWindow, from: nil))
     }
 
     override func mouseMoved(with event: NSEvent) {
-        updateClearHover(with: event)
+        hovered = hitSegment(convert(event.locationInWindow, from: nil))
     }
 
     override func mouseExited(with event: NSEvent) {
-        hovering = false
-        hoveringClear = false
-    }
-
-    private func updateClearHover(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        hoveringClear = isActive && clearRect.contains(pt)
+        hovered = .none
     }
 
     override func mouseDown(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        if isActive && clearRect.contains(pt) {
-            onClear?()
-        } else {
-            onOpen?()
+        let seg = hitSegment(convert(event.locationInWindow, from: nil))
+        switch seg {
+        case .back: onStepBack?()
+        case .forward where canStepForward: onStepForward?()
+        case .zoomOut: onZoomOut?()
+        case .clear: onClear?()
+        case .main: onOpen?()
+        case .forward, .none: break
         }
     }
 
@@ -91,10 +119,8 @@ final class TimeFilterButton: NSView {
         let radius = bounds.height / 2
         let fill: NSColor =
             if isActive {
-                hovering
-                    ? HUDTheme.accentWash.blended(withFraction: 0.14, of: HUDTheme.accent) ?? HUDTheme.accentWash
-                    : HUDTheme.accentWash
-            } else if isOpen || hovering {
+                HUDTheme.accentWash
+            } else if isOpen || hovered != .none {
                 HUDTheme.raised
             } else {
                 HUDTheme.inset
@@ -103,19 +129,72 @@ final class TimeFilterButton: NSView {
             isActive || isOpen ? HUDTheme.accent.withAlphaComponent(isActive ? 0.55 : 0.45) : HUDTheme.hairline
         HUDTheme.drawSurface(bounds, radius: radius, fill: fill, rim: rim, lit: false, in: context)
 
-        let tint = isActive ? HUDTheme.accent : (isOpen || hovering ? HUDTheme.primaryText : HUDTheme.secondaryText)
+        let r = segmentRects()
+        if isActive {
+            // Subtle hover highlights for individual micro-segments.
+            let hoverRect: CGRect? =
+                switch hovered {
+                case .back: r.back
+                case .main: r.main
+                case .forward where canStepForward: r.forward
+                case .zoomOut: r.zoomOut
+                case .clear: r.clear
+                default: nil
+                }
+            if let hr = hoverRect {
+                HUDTheme.drawSurface(
+                    hr, radius: hr.height / 2, fill: HUDTheme.accent.withAlphaComponent(0.18), rim: .clear,
+                    lit: false, in: context)
+            }
+
+            // Hairline dividers between stepper groups
+            context.setFillColor(HUDTheme.accent.withAlphaComponent(0.24).cgColor)
+            for x in [r.back.maxX, r.forward.minX, r.zoomOut.minX, r.clear.minX] {
+                context.fill([CGRect(x: x.rounded(), y: 5, width: 1, height: bounds.height - 10)])
+            }
+
+            drawSymbol(
+                "chevron.left", in: r.back, size: 9, weight: .semibold,
+                tint: hovered == .back ? HUDTheme.primaryText : HUDTheme.secondaryText)
+            drawSymbol(
+                "chevron.right", in: r.forward, size: 9, weight: .semibold,
+                tint: canStepForward
+                    ? (hovered == .forward ? HUDTheme.primaryText : HUDTheme.secondaryText)
+                    : HUDTheme.tertiaryText.withAlphaComponent(0.45))
+
+            let zoomLabel = NSAttributedString(
+                string: "2×",
+                attributes: [
+                    .font: HUDTheme.digits(9.5, .semibold),
+                    .foregroundColor: hovered == .zoomOut ? HUDTheme.primaryText : HUDTheme.secondaryText,
+                ])
+            let zs = zoomLabel.size()
+            zoomLabel.draw(
+                at: CGPoint(
+                    x: (r.zoomOut.midX - zs.width / 2).rounded(),
+                    y: (r.zoomOut.midY - zs.height / 2).rounded()))
+
+            drawSymbol(
+                "xmark", in: r.clear, size: 8.5, weight: .bold,
+                tint: hovered == .clear ? HUDTheme.primaryText : HUDTheme.secondaryText)
+        }
+
+        // Center clock icon + active label
+        let tint =
+            isActive ? HUDTheme.accent : (isOpen || hovered != .none ? HUDTheme.primaryText : HUDTheme.secondaryText)
+        let iconX = isActive ? r.main.minX + 6 : 9
         if let icon = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 11, weight: .medium).applying(.init(paletteColors: [tint])))
+            .withSymbolConfiguration(.init(pointSize: 10.5, weight: .medium).applying(.init(paletteColors: [tint])))
         {
             icon.draw(
                 in: CGRect(
-                    x: 9, y: ((bounds.height - icon.size.height) / 2).rounded(),
+                    x: iconX, y: ((bounds.height - icon.size.height) / 2).rounded(),
                     width: icon.size.width, height: icon.size.height),
                 from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         }
 
-        let rightInset: CGFloat = isActive ? 24 : 10
-        let textX: CGFloat = 24
+        let textX = iconX + 15
+        let maxRight = isActive ? r.main.maxX - 5 : bounds.width - 9
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail
         let text = NSAttributedString(
@@ -128,25 +207,22 @@ final class TimeFilterButton: NSView {
         let size = text.size()
         let textRect = CGRect(
             x: textX, y: ((bounds.height - size.height) / 2).rounded(),
-            width: max(0, bounds.width - textX - rightInset), height: size.height)
+            width: max(0, maxRight - textX), height: size.height)
         text.draw(with: textRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
 
-        if isActive {
-            let clearTint = hoveringClear ? HUDTheme.primaryText : HUDTheme.secondaryText
-            if let xIcon = NSImage(
-                systemSymbolName: "xmark", accessibilityDescription: "Clear time filter")?
+    private func drawSymbol(_ name: String, in rect: CGRect, size: CGFloat, weight: NSFont.Weight, tint: NSColor) {
+        guard
+            let icon = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
                 .withSymbolConfiguration(
-                    .init(pointSize: 9, weight: .semibold).applying(.init(paletteColors: [clearTint])))
-            {
-                let cr = clearRect
-                xIcon.draw(
-                    in: CGRect(
-                        x: (cr.midX - xIcon.size.width / 2).rounded(),
-                        y: (cr.midY - xIcon.size.height / 2).rounded(),
-                        width: xIcon.size.width, height: xIcon.size.height),
-                    from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
-            }
-        }
+                    .init(pointSize: size, weight: weight).applying(.init(paletteColors: [tint])))
+        else { return }
+        icon.draw(
+            in: CGRect(
+                x: (rect.midX - icon.size.width / 2).rounded(),
+                y: (rect.midY - icon.size.height / 2).rounded(),
+                width: icon.size.width, height: icon.size.height),
+            from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     }
 }
 
@@ -232,13 +308,174 @@ final class TimeStampButton: NSView {
     }
 }
 
-/// Crisp selectable preset pill inside `TimeNavigationView`.
-private final class TimePresetPill: NSView {
+/// Active time-filter scope banner pinned at the top of the left rail whenever a duration filter
+/// is active — proves immediately what window is active and how many clips/frames matched.
+final class RailRangeBannerView: NSView {
+    static let preferredHeight: CGFloat = 40
+    var onEdit: (() -> Void)?
+    var onClear: (() -> Void)?
+
+    private let titleLabel = hudLabel(11, .semibold, color: HUDTheme.accent)
+    private let spanLabel = hudLabel(10.5, .medium, color: HUDTheme.secondaryText, digits: true)
+    private let metaLabel = hudLabel(10.5, .regular, color: HUDTheme.tertiaryText, digits: true)
+    private let clearBtn = HUDButton(title: "Clear", tip: "Reset to all time", look: .bare)
+    private let rule = NSView()
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        rule.wantsLayer = true
+        clearBtn.attributedTitle = NSAttributedString(
+            string: "Clear",
+            attributes: [.font: HUDTheme.font(10.5, .medium), .foregroundColor: HUDTheme.secondaryText])
+        clearBtn.onClick = { [weak self] in self?.onClear?() }
+        for v: NSView in [titleLabel, spanLabel, metaLabel, clearBtn, rule] { addSubview(v) }
+        applyTheme()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override var isFlipped: Bool { true }
+
+    func configure(
+        filter: TimeRangeFilter, bounds: ClosedRange<Int64>, summary: TimeRangeSummary?, resultCount: Int,
+        nowMS: Int64
+    ) {
+        let span = TimeRangeFilter.compactSpanLabel(startMS: bounds.lowerBound, endMS: bounds.upperBound, nowMS: nowMS)
+        let dur = TimeRangeFilter.formatDuration(bounds.upperBound - bounds.lowerBound)
+        if case .custom = filter {
+            titleLabel.stringValue = "Window · \(dur)"
+        } else {
+            titleLabel.stringValue = filter.presetTitle
+        }
+        spanLabel.stringValue = span
+        if let summary {
+            var parts = ["\(summary.frameCount) frames"]
+            if resultCount > 0 {
+                parts.append("\(resultCount) \(resultCount == 1 ? "item" : "items")")
+            } else if summary.segmentCount > 0 {
+                parts.append("\(summary.segmentCount) segments")
+            }
+            if summary.meetingCount > 0 {
+                parts.append("\(summary.meetingCount) \(summary.meetingCount == 1 ? "call" : "calls")")
+            }
+            metaLabel.stringValue = parts.joined(separator: " · ")
+        } else {
+            metaLabel.stringValue = "\(resultCount) \(resultCount == 1 ? "item" : "items") in range"
+        }
+        needsLayout = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if self.bounds.contains(pt), !clearBtn.frame.contains(pt) {
+            onEdit?()
+        }
+    }
+
+    func applyTheme() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = HUDTheme.accentWash.cgColor
+            rule.layer?.backgroundColor = HUDTheme.accent.withAlphaComponent(0.24).cgColor
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyTheme()
+    }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width
+        clearBtn.frame = CGRect(x: w - 46, y: 8, width: 38, height: 22)
+        let titleW = min(titleLabel.textWidth, w - 120)
+        titleLabel.frame = CGRect(x: 14, y: 5, width: titleW, height: 14)
+        spanLabel.frame = CGRect(
+            x: titleLabel.frame.maxX + 6, y: 5, width: max(0, clearBtn.frame.minX - titleLabel.frame.maxX - 10),
+            height: 14)
+        metaLabel.frame = CGRect(x: 14, y: 21, width: max(0, clearBtn.frame.minX - 18), height: 13)
+        rule.frame = CGRect(x: 0, y: bounds.height - 1, width: w, height: 1)
+    }
+}
+
+/// Crisp preset row in the left column of the industrial picker (Grafana/Datadog style).
+private final class QuickRangeRow: NSView {
+    var onClick: (() -> Void)?
+    let filter: TimeRangeFilter
+    var selected = false { didSet { if selected != oldValue { needsDisplay = true } } }
+    private var hovering = false { didSet { if hovering != oldValue { needsDisplay = true } } }
+
+    init(filter: TimeRangeFilter) {
+        self.filter = filter
+        super.init(frame: .zero)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(filter.presetTitle)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(
+            NSTrackingArea(
+                rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        if selected || hovering {
+            let fill = selected ? HUDTheme.accentWash : HUDTheme.rowHover
+            HUDTheme.drawSurface(bounds, radius: 6, fill: fill, rim: .clear, lit: false, in: context)
+        }
+        if selected {
+            let bar = CGRect(x: 2, y: 5, width: 2.5, height: max(8, bounds.height - 10))
+            context.addPath(HUDTheme.squircle(bar, 1.25))
+            context.setFillColor(HUDTheme.accent.cgColor)
+            context.fillPath()
+        }
+
+        let code = NSAttributedString(
+            string: filter.codeBadge,
+            attributes: [
+                .font: HUDTheme.mono(10, .semibold),
+                .foregroundColor: selected ? HUDTheme.accent : HUDTheme.tertiaryText,
+            ])
+        let cs = code.size()
+        code.draw(at: CGPoint(x: 11, y: ((bounds.height - cs.height) / 2).rounded()))
+
+        let label = NSAttributedString(
+            string: filter.presetTitle,
+            attributes: [
+                .font: HUDTheme.font(11.5, selected ? .semibold : .regular),
+                .foregroundColor: selected
+                    ? HUDTheme.primaryText : (hovering ? HUDTheme.primaryText : HUDTheme.secondaryText),
+            ])
+        let ls = label.size()
+        label.draw(at: CGPoint(x: 46, y: ((bounds.height - ls.height) / 2).rounded()))
+    }
+}
+
+/// Compact pill button used for quick spans & jump shortcuts inside `TimeNavigationView`.
+private final class TimeActionPill: NSView {
     var onClick: (() -> Void)?
     let title: String
     var selected = false { didSet { if selected != oldValue { needsDisplay = true } } }
     private var hovering = false { didSet { if hovering != oldValue { needsDisplay = true } } }
-    private static let font = HUDTheme.font(11.5, .medium)
+    private static let font = HUDTheme.digits(11, .medium)
 
     init(title: String) {
         self.title = title
@@ -273,7 +510,7 @@ private final class TimePresetPill: NSView {
         let fill: NSColor =
             if selected { HUDTheme.accentWash } else if hovering { HUDTheme.raised } else { HUDTheme.inset }
         let rim: NSColor = selected ? HUDTheme.accent.withAlphaComponent(0.6) : HUDTheme.hairline
-        HUDTheme.drawSurface(bounds, radius: 7, fill: fill, rim: rim, lit: false, in: context)
+        HUDTheme.drawSurface(bounds, radius: 6, fill: fill, rim: rim, lit: false, in: context)
         let text = NSAttributedString(
             string: title,
             attributes: [
@@ -296,82 +533,90 @@ final class DismissBackdropView: NSView {
     override func mouseDown(with event: NSEvent) { onDismiss?() }
 }
 
-/// Floating in-panel Liquid Glass control center for BOTH:
-/// 1. **Narrow Range** — preset durations + custom From/To `NSDatePicker` range with quick span nudges.
-/// 2. **Go to Time** — natural quick time input (`14:30`, `-45m`, `yesterday 16:00`) + graphical
-///    calendar + second-precision clock picker + quick jump buttons.
-///
-/// Drawn inside `HUDPanel` so opening date/time pickers never resigns key status or dismisses the HUD.
+/// Industrial two-column time control center (Grafana / Datadog inspired):
+/// - **Top Command Bar:** universal expression parser (`30m`, `14:00 - 14:30`, `now-1h to now`, `14:22`)
+/// - **Left Column:** full observability quick-range ladder (`Last 5m`, `15m`, `30m`, `1h`, `3h`, `6h`, `12h`, `24h`, `Today`, `Yesterday`, `7d`, `All`)
+/// - **Right Column:**
+///   - `Absolute Range`: 24-hour monospace ISO `From` / `To` fields (never lose focus edits!), visual calendar day picker, quick span buttons, live SQLite frame/segment counter, and `Apply Range ↩`
+///   - `Go to Time`: visual calendar + 24-hour monospace `HH:mm:ss` exact time + steppers + quick jumps + `Jump to Time ↩`
 final class TimeNavigationView: NSView, NSTextFieldDelegate {
-    static let panelWidth: CGFloat = 348
-    static let rangeHeight: CGFloat = 308
-    static let jumpHeight: CGFloat = 350
+    static let panelWidth: CGFloat = 532
+    static let panelHeight: CGFloat = 398
+    private static let leftColWidth: CGFloat = 158
 
     var onModeChange: ((HUDTimePanelMode) -> Void)?
     var onSelectRange: ((TimeRangeFilter) -> Void)?
     var onJumpToTime: ((Int64) -> Void)?
+    var onCommand: ((TimeCommand) -> Void)?
+    var onFetchSummary: ((ClosedRange<Int64>) async -> TimeRangeSummary)?
     var onClose: (() -> Void)?
 
     private(set) var mode: HUDTimePanelMode = .range
     private var nowMS: Int64 = Int64(Date.now.timeIntervalSince1970 * 1000)
     private var archiveBounds: ClosedRange<Int64>?
+    private var draftStartMS: Int64 = 0
+    private var draftEndMS: Int64 = 0
+    private var draftJumpMS: Int64 = 0
+    private var calendarTargetIsStart = true
+    private var summaryTask: Task<Void, Never>?
 
-    // Header
-    private let modeChips = ChipGroup(
-        titles: ["Narrow Range", "Go to Time"], label: "Time navigation mode", height: 26, padding: 12)
+    // Universal top command bar
+    private let commandWell = SurfaceView(HUDTheme.inset, radius: 8)
+    private let commandIcon = NSImageView()
+    let commandInput = NSTextField()
     private let closeBtn = HUDButton(symbol: "xmark", tip: "Close (Esc)", look: .bare, pointSize: 11)
-    private let headerRule = NSView()
+    private let commandHint = hudLabel(11, .medium, color: HUDTheme.tertiaryText, digits: true)
+    private let topRule = NSView()
+    private let colRule = NSView()
 
-    // MARK: Narrow Range views
+    // Left column: Quick ranges
+    private let quickHeader = hudLabel(10.5, .semibold, color: HUDTheme.tertiaryText)
+    private var quickRows: [QuickRangeRow] = []
+
+    // Right column header tabs
+    private let modeChips = ChipGroup(
+        titles: ["Absolute Range", "Go to Time"], label: "Time navigation mode", height: 24, padding: 10)
+
+    // Right column: Absolute Range
     private let rangeContainer = FlippedView()
-    private var presetPills: [(filter: TimeRangeFilter, view: TimePresetPill)] = []
-    private let customRule = NSView()
-    private let customHeader = hudLabel(11, .semibold, color: HUDTheme.secondaryText)
-    private let durationCaption = hudLabel(11, .medium, color: HUDTheme.accent, digits: true)
-    private let fromLabel = hudLabel(11.5, .medium, color: HUDTheme.secondaryText)
-    private let toLabel = hudLabel(11.5, .medium, color: HUDTheme.secondaryText)
-    private let fromPicker = NSDatePicker()
-    private let toPicker = NSDatePicker()
-    private var spanButtons: [(label: String, seconds: Int64?, view: TimePresetPill)] = []
-    private let resetRangeBtn = HUDButton(title: "Any time", tip: "Clear narrowed range", look: .quiet)
+    private let fromLabel = hudLabel(10.5, .semibold, color: HUDTheme.secondaryText)
+    private let fromWell = SurfaceView(HUDTheme.inset, radius: 6)
+    private let fromField = NSTextField()
+    private let fromCalBtn = TimeActionPill(title: "Cal")
+    private let toLabel = hudLabel(10.5, .semibold, color: HUDTheme.secondaryText)
+    private let toWell = SurfaceView(HUDTheme.inset, radius: 6)
+    private let toField = NSTextField()
+    private let toNowBtn = TimeActionPill(title: "Now")
+    private let rangeCalendar = NSDatePicker()
+    private let rangeCalTargetLabel = hudLabel(10, .medium, color: HUDTheme.tertiaryText)
+    private var spanPills: [(label: String, seconds: Int64?, view: TimeActionPill)] = []
+    private let rangeStatsLabel = hudLabel(11, .medium, color: HUDTheme.accent, digits: true)
+    private let resetRangeBtn = HUDButton(title: "All time", tip: "Reset time filter", look: .quiet)
     private let applyRangeBtn = HUDButton(
-        title: "Apply Range", tip: "Filter HUD to selected duration (↩)", look: .primary)
+        title: "Apply Range ↩", tip: "Filter HUD to selected range (↩)", look: .primary)
 
-    // MARK: Go to Time views
+    // Right column: Go to Time
     private let jumpContainer = FlippedView()
-    private let inputWell = SurfaceView(HUDTheme.inset, radius: 8)
-    private let inputIcon = NSImageView()
-    let jumpInput = NSTextField()
-    private let parseHint = hudLabel(11, .medium, color: HUDTheme.tertiaryText, digits: true)
-    private let calendarPicker = NSDatePicker()
-    private let timeLabel = hudLabel(11, .semibold, color: HUDTheme.secondaryText)
-    private let clockPicker = NSDatePicker()
-    private let boundsHint = hudLabel(10.5, .regular, color: HUDTheme.tertiaryText)
-    private var quickJumpButtons: [(title: String, action: () -> Void, view: TimePresetPill)] = []
+    private let jumpCalendar = NSDatePicker()
+    private let exactTimeLabel = hudLabel(10.5, .semibold, color: HUDTheme.secondaryText)
+    private let exactTimeWell = SurfaceView(HUDTheme.inset, radius: 6)
+    private let exactTimeField = NSTextField()
+    private var nudgePills: [(label: String, deltaSec: Int64, view: TimeActionPill)] = []
+    private var quickJumpPills: [(title: String, action: () -> Void, view: TimeActionPill)] = []
+    private let boundsHint = hudLabel(10.5, .regular, color: HUDTheme.tertiaryText, digits: true)
     private let jumpSubmitBtn = HUDButton(
         title: "Jump to Time ↩", tip: "Jump viewer and timeline to chosen instant (↩)", look: .primary)
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        headerRule.wantsLayer = true
-        customRule.wantsLayer = true
+        topRule.wantsLayer = true
+        colRule.wantsLayer = true
 
-        modeChips.onSelect = { [weak self] index in
-            let next: HUDTimePanelMode = index == 0 ? .range : .jump
-            self?.setMode(next)
-            self?.onModeChange?(next)
-        }
-        closeBtn.onClick = { [weak self] in self?.onClose?() }
-
-        addSubview(modeChips)
-        addSubview(closeBtn)
-        addSubview(headerRule)
-        addSubview(rangeContainer)
-        addSubview(jumpContainer)
-
-        setupRangeSection()
-        setupJumpSection()
+        setupHeader()
+        setupQuickRanges()
+        setupRangeColumn()
+        setupJumpColumn()
         applyTheme()
     }
 
@@ -380,150 +625,203 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
 
     override var isFlipped: Bool { true }
 
-    var preferredSize: CGSize {
-        CGSize(width: Self.panelWidth, height: mode == .range ? Self.rangeHeight : Self.jumpHeight)
-    }
+    var preferredSize: CGSize { CGSize(width: Self.panelWidth, height: Self.panelHeight) }
 
     // MARK: Setup
 
-    private func setupRangeSection() {
+    private func setupHeader() {
+        commandIcon.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 11.5, weight: .medium))
+        commandIcon.contentTintColor = HUDTheme.secondaryText
+
+        commandInput.isBordered = false
+        commandInput.drawsBackground = false
+        commandInput.focusRingType = .none
+        commandInput.font = HUDTheme.mono(12, .regular)
+        commandInput.textColor = HUDTheme.primaryText
+        commandInput.placeholderAttributedString = NSAttributedString(
+            string: "30m, 14:00 - 14:30, now-1h to now, or jump to 14:22…",
+            attributes: [.font: HUDTheme.mono(11.5, .regular), .foregroundColor: HUDTheme.tertiaryText])
+        commandInput.cell?.usesSingleLineMode = true
+        commandInput.cell?.isScrollable = true
+        commandInput.delegate = self
+        commandInput.setAccessibilityLabel("Time range or jump expression")
+
+        closeBtn.onClick = { [weak self] in self?.onClose?() }
+
+        modeChips.onSelect = { [weak self] index in
+            let next: HUDTimePanelMode = index == 0 ? .range : .jump
+            self?.setMode(next)
+            self?.onModeChange?(next)
+        }
+
+        for v: NSView in [
+            commandWell, commandIcon, commandInput, closeBtn, commandHint, topRule, colRule, quickHeader,
+            modeChips, rangeContainer, jumpContainer,
+        ] {
+            addSubview(v)
+        }
+    }
+
+    private func setupQuickRanges() {
+        quickHeader.stringValue = "QUICK RANGES"
         for preset in TimeRangeFilter.presets {
-            let pill = TimePresetPill(title: preset.presetTitle)
-            pill.onClick = { [weak self] in self?.onSelectRange?(preset) }
-            presetPills.append((preset, pill))
-            rangeContainer.addSubview(pill)
+            let row = QuickRangeRow(filter: preset)
+            row.onClick = { [weak self] in self?.onSelectRange?(preset) }
+            quickRows.append(row)
+            addSubview(row)
+        }
+    }
+
+    private func configureMonoField(_ field: NSTextField, placeholder: String, label: String) {
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = HUDTheme.mono(11.5, .medium)
+        field.textColor = HUDTheme.primaryText
+        field.placeholderAttributedString = NSAttributedString(
+            string: placeholder,
+            attributes: [.font: HUDTheme.mono(11, .regular), .foregroundColor: HUDTheme.tertiaryText])
+        field.cell?.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.delegate = self
+        field.setAccessibilityLabel(label)
+    }
+
+    private func setupRangeColumn() {
+        fromLabel.stringValue = "FROM (24H)"
+        toLabel.stringValue = "TO (24H)"
+        configureMonoField(fromField, placeholder: "YYYY-MM-DD HH:mm:ss", label: "Range start time")
+        configureMonoField(toField, placeholder: "YYYY-MM-DD HH:mm:ss", label: "Range end time")
+
+        fromCalBtn.selected = true
+        fromCalBtn.onClick = { [weak self] in
+            guard let self else { return }
+            self.calendarTargetIsStart.toggle()
+            self.syncCalendarTargetUI()
+        }
+        toNowBtn.onClick = { [weak self] in
+            guard let self else { return }
+            self.draftEndMS = self.nowMS
+            if self.draftStartMS > self.draftEndMS { self.draftStartMS = self.draftEndMS - 30 * 60_000 }
+            self.syncRangeFields()
+            self.refreshRangeStats()
         }
 
-        customHeader.stringValue = "Custom duration"
-        durationCaption.alignment = .right
-        fromLabel.stringValue = "From"
-        toLabel.stringValue = "To"
+        rangeCalendar.datePickerStyle = .clockAndCalendar
+        rangeCalendar.datePickerElements = .yearMonthDay
+        rangeCalendar.isBordered = false
+        rangeCalendar.drawsBackground = false
+        rangeCalendar.target = self
+        rangeCalendar.action = #selector(rangeCalendarChanged)
 
-        for picker in [fromPicker, toPicker] {
-            picker.datePickerStyle = .textFieldAndStepper
-            picker.datePickerElements = [.yearMonthDay, .hourMinute]
-            picker.isBordered = true
-            picker.isBezeled = true
-            picker.font = HUDTheme.digits(12, .medium)
-            picker.target = self
-            picker.action = #selector(rangePickerChanged)
-        }
-
-        let spans: [(String, Int64?)] = [("15m", 15 * 60), ("1h", 3600), ("3h", 3 * 3600), ("Full day", nil)]
+        let spans: [(String, Int64?)] = [
+            ("15m", 15 * 60), ("30m", 30 * 60), ("1h", 3600), ("3h", 3 * 3600), ("Day", nil),
+        ]
         for (title, seconds) in spans {
-            let pill = TimePresetPill(title: title)
-            pill.onClick = { [weak self] in self?.applyQuickSpan(seconds: seconds) }
-            spanButtons.append((title, seconds, pill))
+            let pill = TimeActionPill(title: title)
+            pill.onClick = { [weak self] in self?.applyDraftSpan(seconds: seconds) }
+            spanPills.append((title, seconds, pill))
             rangeContainer.addSubview(pill)
         }
 
         resetRangeBtn.onClick = { [weak self] in self?.onSelectRange?(.any) }
-        applyRangeBtn.onClick = { [weak self] in self?.commitCustomRange() }
+        applyRangeBtn.onClick = { [weak self] in self?.commitAbsoluteRange() }
 
-        for view: NSView in [
-            customRule, customHeader, durationCaption, fromLabel, toLabel, fromPicker, toPicker,
-            resetRangeBtn, applyRangeBtn,
+        for v: NSView in [
+            fromLabel, fromWell, fromField, fromCalBtn,
+            toLabel, toWell, toField, toNowBtn,
+            rangeCalendar, rangeCalTargetLabel, rangeStatsLabel, resetRangeBtn, applyRangeBtn,
         ] {
-            rangeContainer.addSubview(view)
+            rangeContainer.addSubview(v)
         }
     }
 
-    private func setupJumpSection() {
-        inputIcon.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
-        inputIcon.contentTintColor = HUDTheme.secondaryText
+    private func setupJumpColumn() {
+        jumpCalendar.datePickerStyle = .clockAndCalendar
+        jumpCalendar.datePickerElements = .yearMonthDay
+        jumpCalendar.isBordered = false
+        jumpCalendar.drawsBackground = false
+        jumpCalendar.target = self
+        jumpCalendar.action = #selector(jumpCalendarChanged)
 
-        jumpInput.isBordered = false
-        jumpInput.drawsBackground = false
-        jumpInput.focusRingType = .none
-        jumpInput.font = HUDTheme.font(12.5, .regular)
-        jumpInput.textColor = HUDTheme.primaryText
-        jumpInput.placeholderAttributedString = NSAttributedString(
-            string: "14:30, 2:15pm, -45m, yesterday 16:00…",
-            attributes: [.font: HUDTheme.font(12, .regular), .foregroundColor: HUDTheme.tertiaryText])
-        jumpInput.cell?.usesSingleLineMode = true
-        jumpInput.cell?.isScrollable = true
-        jumpInput.delegate = self
-        jumpInput.setAccessibilityLabel("Go to time input")
+        exactTimeLabel.stringValue = "EXACT TIME (HH:MM:SS)"
+        configureMonoField(exactTimeField, placeholder: "HH:mm:ss", label: "Jump clock time")
 
-        calendarPicker.datePickerStyle = .clockAndCalendar
-        calendarPicker.datePickerElements = .yearMonthDay
-        calendarPicker.isBordered = false
-        calendarPicker.drawsBackground = false
-        calendarPicker.target = self
-        calendarPicker.action = #selector(jumpDatePickerChanged)
-
-        timeLabel.stringValue = "Exact time"
-        clockPicker.datePickerStyle = .textFieldAndStepper
-        clockPicker.datePickerElements = .hourMinuteSecond
-        clockPicker.isBordered = true
-        clockPicker.isBezeled = true
-        clockPicker.font = HUDTheme.digits(12.5, .semibold)
-        clockPicker.target = self
-        clockPicker.action = #selector(jumpClockPickerChanged)
-
-        boundsHint.lineBreakMode = .byTruncatingMiddle
+        let nudges: [(String, Int64)] = [("-5m", -300), ("-1m", -60), ("+1m", 60), ("+5m", 300)]
+        for (label, delta) in nudges {
+            let pill = TimeActionPill(title: label)
+            pill.onClick = { [weak self] in
+                guard let self else { return }
+                self.draftJumpMS += delta * 1000
+                self.syncJumpFields()
+            }
+            nudgePills.append((label, delta, pill))
+            jumpContainer.addSubview(pill)
+        }
 
         let quickDefs: [(String, (TimeNavigationView) -> Void)] = [
-            ("-15m", { $0.jumpRelative(seconds: -15 * 60) }),
-            ("-1h", { $0.jumpRelative(seconds: -3600) }),
+            ("-10m", { $0.onJumpToTime?($0.nowMS - 10 * 60_000) }),
+            ("-30m", { $0.onJumpToTime?($0.nowMS - 30 * 60_000) }),
+            ("-1h", { $0.onJumpToTime?($0.nowMS - 3_600_000) }),
+            ("-3h", { $0.onJumpToTime?($0.nowMS - 3 * 3_600_000) }),
             ("Start of day", { $0.jumpStartOfDay() }),
             ("Live now", { $0.onJumpToTime?($0.nowMS) }),
         ]
         for (title, handler) in quickDefs {
-            let pill = TimePresetPill(title: title)
+            let pill = TimeActionPill(title: title)
             let action: () -> Void = { [weak self] in
                 guard let self else { return }
                 handler(self)
             }
             pill.onClick = action
-            quickJumpButtons.append((title, action, pill))
+            quickJumpPills.append((title, action, pill))
             jumpContainer.addSubview(pill)
         }
 
+        boundsHint.lineBreakMode = .byTruncatingMiddle
         jumpSubmitBtn.onClick = { [weak self] in self?.commitJump() }
 
-        for view: NSView in [
-            inputWell, inputIcon, jumpInput, parseHint, calendarPicker, timeLabel, clockPicker, boundsHint,
-            jumpSubmitBtn,
+        for v: NSView in [
+            jumpCalendar, exactTimeLabel, exactTimeWell, exactTimeField, boundsHint, jumpSubmitBtn,
         ] {
-            jumpContainer.addSubview(view)
+            jumpContainer.addSubview(v)
         }
     }
 
     // MARK: Public API
 
     func configure(
-        mode: HUDTimePanelMode, activeRange: TimeRangeFilter, playheadMS: Int64, nowMS: Int64,
-        archiveBounds: ClosedRange<Int64>?
+        mode: HUDTimePanelMode, activeRange: TimeRangeFilter, activeBounds: ClosedRange<Int64>?,
+        playheadMS: Int64, nowMS: Int64, archiveBounds: ClosedRange<Int64>?
     ) {
         self.nowMS = nowMS
         self.archiveBounds = archiveBounds
         setMode(mode)
 
-        for entry in presetPills {
-            entry.view.selected = entry.filter == activeRange
+        for row in quickRows {
+            row.selected = row.filter == activeRange
         }
 
-        let resolved = activeRange.resolvedBounds(nowMS: nowMS)
-        let defaultEnd = resolved?.upperBound ?? nowMS
-        let defaultStart = resolved?.lowerBound ?? max(0, defaultEnd - 3_600_000)
-        fromPicker.dateValue = Date(timeIntervalSince1970: Double(defaultStart) / 1000)
-        toPicker.dateValue = Date(timeIntervalSince1970: Double(defaultEnd) / 1000)
-        updateDurationCaption()
+        let resolved = activeBounds ?? activeRange.resolvedBounds(nowMS: nowMS)
+        draftEndMS = resolved?.upperBound ?? nowMS
+        draftStartMS = resolved?.lowerBound ?? max(0, draftEndMS - 30 * 60_000)
+        calendarTargetIsStart = true
+        syncRangeFields()
+        syncCalendarTargetUI()
+        refreshRangeStats()
 
-        let anchorMS = playheadMS > 0 ? playheadMS : nowMS
-        let anchorDate = Date(timeIntervalSince1970: Double(anchorMS) / 1000)
-        calendarPicker.dateValue = anchorDate
-        clockPicker.dateValue = anchorDate
-        jumpInput.stringValue = ""
-        updateParseHint(for: anchorMS, sourceText: "")
+        draftJumpMS = playheadMS > 0 ? playheadMS : nowMS
+        syncJumpFields()
+
+        commandInput.stringValue = ""
+        updateCommandHint()
 
         if let bounds = archiveBounds {
             let nowDate = Date(timeIntervalSince1970: Double(nowMS) / 1000)
-            let startStr = HUDTheme.stamp(bounds.lowerBound, now: nowDate)
-            let endStr = HUDTheme.stamp(bounds.upperBound, now: nowDate)
-            boundsHint.stringValue = "Recorded: \(startStr) → \(endStr)"
+            let lo = HUDTheme.stamp(bounds.lowerBound, now: nowDate)
+            let hi = HUDTheme.stamp(bounds.upperBound, now: nowDate)
+            boundsHint.stringValue = "Archive: \(lo) → \(hi)"
             boundsHint.isHidden = false
         } else {
             boundsHint.stringValue = ""
@@ -537,20 +835,23 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
         modeChips.selected = next == .range ? 0 : 1
         rangeContainer.isHidden = next != .range
         jumpContainer.isHidden = next != .jump
+        updateCommandHint()
         needsLayout = true
     }
 
     func focusPrimaryControl() {
-        if mode == .jump {
-            window?.makeFirstResponder(jumpInput)
-        } else {
-            window?.makeFirstResponder(fromPicker)
-        }
+        window?.makeFirstResponder(commandInput)
     }
 
     func commitActiveMode() {
+        // Commit any active field editor before reading values.
+        let typedCmd = commandInput.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !typedCmd.isEmpty, let cmd = TimeInputParser.parseCommand(typedCmd, nowMS: nowMS) {
+            onCommand?(cmd)
+            return
+        }
         if mode == .range {
-            commitCustomRange()
+            commitAbsoluteRange()
         } else {
             commitJump()
         }
@@ -558,8 +859,8 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
 
     func applyTheme() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            headerRule.layer?.backgroundColor = HUDTheme.hairline.cgColor
-            customRule.layer?.backgroundColor = HUDTheme.hairline.cgColor
+            topRule.layer?.backgroundColor = HUDTheme.hairline.cgColor
+            colRule.layer?.backgroundColor = HUDTheme.hairline.cgColor
         }
     }
 
@@ -568,85 +869,105 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
         applyTheme()
     }
 
-    // MARK: Actions
+    // MARK: Draft sync & live stats
 
-    @objc private func rangePickerChanged() {
-        if fromPicker.dateValue > toPicker.dateValue {
-            toPicker.dateValue = fromPicker.dateValue
-        }
-        updateDurationCaption()
+    private func syncRangeFields() {
+        fromField.stringValue = TimeRangeFilter.formatISO(draftStartMS)
+        toField.stringValue = TimeRangeFilter.formatISO(draftEndMS)
+        rangeCalendar.dateValue = Date(
+            timeIntervalSince1970: Double(calendarTargetIsStart ? draftStartMS : draftEndMS) / 1000)
     }
 
-    private func applyQuickSpan(seconds: Int64?) {
-        let end = toPicker.dateValue
+    private func syncCalendarTargetUI() {
+        fromCalBtn.selected = calendarTargetIsStart
+        rangeCalTargetLabel.stringValue = calendarTargetIsStart ? "Calendar sets: From" : "Calendar sets: To"
+        rangeCalendar.dateValue = Date(
+            timeIntervalSince1970: Double(calendarTargetIsStart ? draftStartMS : draftEndMS) / 1000)
+    }
+
+    private func syncJumpFields() {
+        let date = Date(timeIntervalSince1970: Double(draftJumpMS) / 1000)
+        jumpCalendar.dateValue = date
+        exactTimeField.stringValue = HUDTheme.time(draftJumpMS)
+    }
+
+    private func refreshRangeStats() {
+        let lo = min(draftStartMS, draftEndMS)
+        let hi = max(draftStartMS, draftEndMS)
+        let dur = TimeRangeFilter.formatDuration(hi - lo)
+        rangeStatsLabel.textColor = HUDTheme.accent
+        rangeStatsLabel.stringValue = "Duration: \(dur)"
+        summaryTask?.cancel()
+        guard let onFetchSummary else { return }
+        summaryTask = Task { [weak self] in
+            let summary = await onFetchSummary(lo...hi)
+            guard let self, !Task.isCancelled,
+                min(self.draftStartMS, self.draftEndMS) == lo,
+                max(self.draftStartMS, self.draftEndMS) == hi
+            else { return }
+            var parts = [dur, "\(summary.frameCount) frames", "\(summary.segmentCount) clips"]
+            if summary.meetingCount > 0 { parts.append("\(summary.meetingCount) calls") }
+            self.rangeStatsLabel.textColor = summary.frameCount > 0 ? HUDTheme.accent : HUDTheme.warning
+            self.rangeStatsLabel.stringValue = parts.joined(separator: " · ")
+        }
+    }
+
+    private func applyDraftSpan(seconds: Int64?) {
+        let anchorEnd = draftEndMS > 0 ? draftEndMS : nowMS
         if let seconds {
-            fromPicker.dateValue = end.addingTimeInterval(-Double(seconds))
+            draftEndMS = anchorEnd
+            draftStartMS = anchorEnd - seconds * 1000
         } else {
             let cal = Calendar.current
-            let start = cal.startOfDay(for: end)
-            fromPicker.dateValue = start
-            if let nextDay = cal.date(byAdding: .day, value: 1, to: start) {
-                toPicker.dateValue = nextDay.addingTimeInterval(-1)
+            let dayStart = cal.startOfDay(for: Date(timeIntervalSince1970: Double(anchorEnd) / 1000))
+            draftStartMS = Int64((dayStart.timeIntervalSince1970 * 1000).rounded())
+            if let nextDay = cal.date(byAdding: .day, value: 1, to: dayStart) {
+                draftEndMS = min(nowMS, Int64((nextDay.timeIntervalSince1970 * 1000).rounded()) - 1)
             }
         }
-        updateDurationCaption()
+        syncRangeFields()
+        refreshRangeStats()
     }
 
-    private func updateDurationCaption() {
-        let startMS = Int64((fromPicker.dateValue.timeIntervalSince1970 * 1000).rounded())
-        let endMS = Int64((toPicker.dateValue.timeIntervalSince1970 * 1000).rounded())
-        let deltaSec = max(0, (endMS - startMS) / 1000)
-        if deltaSec < 60 {
-            durationCaption.stringValue = "\(deltaSec)s"
-        } else if deltaSec < 3600 {
-            durationCaption.stringValue = "\(deltaSec / 60)m"
-        } else if deltaSec < 86_400 {
-            let h = deltaSec / 3600
-            let m = (deltaSec % 3600) / 60
-            durationCaption.stringValue = m == 0 ? "\(h)h" : "\(h)h \(m)m"
-        } else {
-            let d = deltaSec / 86_400
-            let h = (deltaSec % 86_400) / 3600
-            durationCaption.stringValue = h == 0 ? "\(d)d" : "\(d)d \(h)h"
-        }
-    }
-
-    private func commitCustomRange() {
-        let startMS = Int64((fromPicker.dateValue.timeIntervalSince1970 * 1000).rounded())
-        let endMS = Int64((toPicker.dateValue.timeIntervalSince1970 * 1000).rounded())
-        onSelectRange?(.custom(startMS: min(startMS, endMS), endMS: max(startMS, endMS)))
-    }
-
-    @objc private func jumpDatePickerChanged() {
-        let combined = combinedJumpDate()
-        clockPicker.dateValue = combined
-        let ms = Int64((combined.timeIntervalSince1970 * 1000).rounded())
-        updateParseHint(for: ms, sourceText: "")
-    }
-
-    @objc private func jumpClockPickerChanged() {
-        let combined = combinedJumpDate()
-        calendarPicker.dateValue = combined
-        let ms = Int64((combined.timeIntervalSince1970 * 1000).rounded())
-        updateParseHint(for: ms, sourceText: "")
-    }
-
-    private func combinedJumpDate() -> Date {
-        let cal = Calendar.current
-        let day = cal.dateComponents([.year, .month, .day], from: calendarPicker.dateValue)
-        let clk = cal.dateComponents([.hour, .minute, .second], from: clockPicker.dateValue)
+    @objc private func rangeCalendarChanged() {
+        let pickedDay = Calendar.current.dateComponents([.year, .month, .day], from: rangeCalendar.dateValue)
+        let baseMS = calendarTargetIsStart ? draftStartMS : draftEndMS
+        let baseClock = Calendar.current.dateComponents(
+            [.hour, .minute, .second], from: Date(timeIntervalSince1970: Double(baseMS) / 1000))
         var merged = DateComponents()
-        merged.year = day.year
-        merged.month = day.month
-        merged.day = day.day
-        merged.hour = clk.hour
-        merged.minute = clk.minute
-        merged.second = clk.second
-        return cal.date(from: merged) ?? calendarPicker.dateValue
+        merged.year = pickedDay.year
+        merged.month = pickedDay.month
+        merged.day = pickedDay.day
+        merged.hour = baseClock.hour
+        merged.minute = baseClock.minute
+        merged.second = baseClock.second
+        guard let date = Calendar.current.date(from: merged) else { return }
+        let ms = Int64((date.timeIntervalSince1970 * 1000).rounded())
+        if calendarTargetIsStart {
+            draftStartMS = ms
+            if draftStartMS > draftEndMS { draftEndMS = min(nowMS, draftStartMS + 30 * 60_000) }
+        } else {
+            draftEndMS = ms
+            if draftEndMS < draftStartMS { draftStartMS = draftEndMS - 30 * 60_000 }
+        }
+        syncRangeFields()
+        refreshRangeStats()
     }
 
-    private func jumpRelative(seconds: Int64) {
-        onJumpToTime?(nowMS + seconds * 1000)
+    @objc private func jumpCalendarChanged() {
+        let pickedDay = Calendar.current.dateComponents([.year, .month, .day], from: jumpCalendar.dateValue)
+        let baseClock = Calendar.current.dateComponents(
+            [.hour, .minute, .second], from: Date(timeIntervalSince1970: Double(draftJumpMS) / 1000))
+        var merged = DateComponents()
+        merged.year = pickedDay.year
+        merged.month = pickedDay.month
+        merged.day = pickedDay.day
+        merged.hour = baseClock.hour
+        merged.minute = baseClock.minute
+        merged.second = baseClock.second
+        guard let date = Calendar.current.date(from: merged) else { return }
+        draftJumpMS = Int64((date.timeIntervalSince1970 * 1000).rounded())
+        exactTimeField.stringValue = HUDTheme.time(draftJumpMS)
     }
 
     private func jumpStartOfDay() {
@@ -655,43 +976,115 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
         onJumpToTime?(Int64((start.timeIntervalSince1970 * 1000).rounded()))
     }
 
-    private func commitJump() {
-        let typed = jumpInput.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !typed.isEmpty, let parsed = TimeInputParser.parse(typed, nowMS: nowMS) {
-            onJumpToTime?(parsed)
-            return
+    private func commitAbsoluteRange() {
+        if let parsedFrom = TimeInputParser.parse(fromField.stringValue, nowMS: nowMS) {
+            draftStartMS = parsedFrom
         }
-        let target = Int64((combinedJumpDate().timeIntervalSince1970 * 1000).rounded())
-        onJumpToTime?(target)
+        if let parsedTo = TimeInputParser.parse(toField.stringValue, nowMS: nowMS) {
+            draftEndMS = parsedTo
+        }
+        onSelectRange?(.custom(startMS: min(draftStartMS, draftEndMS), endMS: max(draftStartMS, draftEndMS)))
+    }
+
+    private func commitJump() {
+        let typed = exactTimeField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !typed.isEmpty, let clockParsed = parseExactClockOnJumpDay(typed) {
+            draftJumpMS = clockParsed
+        }
+        onJumpToTime?(draftJumpMS)
+    }
+
+    private func parseExactClockOnJumpDay(_ text: String) -> Int64? {
+        let cal = Calendar.current
+        let dayComps = cal.dateComponents([.year, .month, .day], from: jumpCalendar.dateValue)
+        let formatter = DateFormatter()
+        formatter.calendar = cal
+        formatter.timeZone = cal.timeZone
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        for fmt in ["HH:mm:ss", "HH:mm", "H:mm:ss", "H:mm", "h:mm:ssa", "h:mma", "h:mm a"] {
+            formatter.dateFormat = fmt
+            if let t = formatter.date(from: text) {
+                let tc = cal.dateComponents([.hour, .minute, .second], from: t)
+                var merged = dayComps
+                merged.hour = tc.hour
+                merged.minute = tc.minute
+                merged.second = tc.second ?? 0
+                if let d = cal.date(from: merged) {
+                    return Int64((d.timeIntervalSince1970 * 1000).rounded())
+                }
+            }
+        }
+        return TimeInputParser.parse(text, nowMS: nowMS)
     }
 
     func controlTextDidChange(_ notification: Notification) {
-        let typed = jumpInput.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if typed.isEmpty {
-            let ms = Int64((combinedJumpDate().timeIntervalSince1970 * 1000).rounded())
-            updateParseHint(for: ms, sourceText: "")
+        guard let sender = notification.object as? NSTextField else { return }
+        if sender === commandInput {
+            updateCommandHint()
             return
         }
-        if let parsed = TimeInputParser.parse(typed, nowMS: nowMS) {
-            let date = Date(timeIntervalSince1970: Double(parsed) / 1000)
-            calendarPicker.dateValue = date
-            clockPicker.dateValue = date
-            updateParseHint(for: parsed, sourceText: typed)
-        } else {
-            parseHint.textColor = HUDTheme.warning
-            parseHint.stringValue = "Try 14:30, 2:15pm, -45m, or yesterday 16:00"
+        if sender === fromField {
+            if let ms = TimeInputParser.parse(fromField.stringValue, nowMS: nowMS) {
+                draftStartMS = ms
+                if calendarTargetIsStart {
+                    rangeCalendar.dateValue = Date(timeIntervalSince1970: Double(ms) / 1000)
+                }
+                refreshRangeStats()
+            } else {
+                rangeStatsLabel.textColor = HUDTheme.warning
+                rangeStatsLabel.stringValue = "Invalid From timestamp (use YYYY-MM-DD HH:mm:ss)"
+            }
+            return
+        }
+        if sender === toField {
+            if let ms = TimeInputParser.parse(toField.stringValue, nowMS: nowMS) {
+                draftEndMS = ms
+                if !calendarTargetIsStart {
+                    rangeCalendar.dateValue = Date(timeIntervalSince1970: Double(ms) / 1000)
+                }
+                refreshRangeStats()
+            } else {
+                rangeStatsLabel.textColor = HUDTheme.warning
+                rangeStatsLabel.stringValue = "Invalid To timestamp (use YYYY-MM-DD HH:mm:ss)"
+            }
+            return
+        }
+        if sender === exactTimeField {
+            if let ms = parseExactClockOnJumpDay(exactTimeField.stringValue) {
+                draftJumpMS = ms
+            }
         }
     }
 
-    private func updateParseHint(for timeMS: Int64, sourceText: String) {
+    private func updateCommandHint() {
+        let typed = commandInput.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let nowDate = Date(timeIntervalSince1970: Double(nowMS) / 1000)
-        let stamp = HUDTheme.stamp(timeMS, now: nowDate)
-        if sourceText.isEmpty {
-            parseHint.textColor = HUDTheme.secondaryText
-            parseHint.stringValue = "Selected: \(stamp)"
-        } else {
-            parseHint.textColor = HUDTheme.accent
-            parseHint.stringValue = "Will jump to \(stamp)"
+        guard !typed.isEmpty else {
+            commandHint.textColor = HUDTheme.tertiaryText
+            commandHint.stringValue =
+                "Type a duration (30m), range (14:00 - 14:30), or instant (14:22) · Shift+drag timeline"
+            return
+        }
+        guard let cmd = TimeInputParser.parseCommand(typed, nowMS: nowMS) else {
+            commandHint.textColor = HUDTheme.warning
+            commandHint.stringValue = "Unrecognized — try 30m, 14:00 - 14:30, now-1h to now, or 14:22"
+            return
+        }
+        switch cmd {
+        case .range(.any):
+            commandHint.textColor = HUDTheme.accent
+            commandHint.stringValue = "↩ Reset filter to All time"
+        case .range(let filter):
+            if let b = filter.resolvedBounds(nowMS: nowMS) {
+                let lo = HUDTheme.stamp(b.lowerBound, now: nowDate)
+                let hi = HUDTheme.stamp(b.upperBound, now: nowDate)
+                let dur = TimeRangeFilter.formatDuration(b.upperBound - b.lowerBound)
+                commandHint.textColor = HUDTheme.accent
+                commandHint.stringValue = "↩ Filter range: \(lo) → \(hi) (\(dur))"
+            }
+        case .instant(let ms):
+            commandHint.textColor = HUDTheme.success
+            commandHint.stringValue = "↩ Jump to instant: \(HUDTheme.stamp(ms, now: nowDate))"
         }
     }
 
@@ -700,102 +1093,126 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
     override func layout() {
         super.layout()
         let w = bounds.width
-        let pad: CGFloat = 14
+        let h = bounds.height
+        let pad: CGFloat = 12
 
+        // Universal top command bar
+        closeBtn.frame = CGRect(x: w - pad - 24, y: 12, width: 24, height: 24)
+        let wellW = closeBtn.frame.minX - pad - 8
+        commandWell.frame = CGRect(x: pad, y: 10, width: wellW, height: 28)
+        commandIcon.frame = CGRect(x: pad + 9, y: 17, width: 14, height: 14)
+        commandInput.frame = CGRect(x: pad + 29, y: 16, width: wellW - 36, height: 17)
+        commandHint.frame = CGRect(x: pad + 2, y: 42, width: w - 2 * pad - 4, height: 14)
+        topRule.frame = CGRect(x: 0, y: 61, width: w, height: 1)
+
+        // Two-column split below top bar
+        let bodyY: CGFloat = 62
+        let bodyH = max(0, h - bodyY)
+        let leftW = Self.leftColWidth
+        colRule.frame = CGRect(x: leftW, y: bodyY, width: 1, height: bodyH)
+
+        // Left column: Quick ranges
+        quickHeader.frame = CGRect(x: pad, y: bodyY + 10, width: leftW - 2 * pad, height: 13)
+        let rowH: CGFloat = 24
+        let rowGap: CGFloat = 1
+        for (i, row) in quickRows.enumerated() {
+            row.frame = CGRect(
+                x: 8, y: bodyY + 28 + CGFloat(i) * (rowH + rowGap), width: leftW - 16, height: rowH)
+        }
+
+        // Right column
+        let rightX = leftW + 1
+        let rightW = max(0, w - rightX)
         let chipsW = modeChips.fittingWidth
-        modeChips.frame = CGRect(x: pad, y: 12, width: chipsW, height: 26)
-        closeBtn.frame = CGRect(x: w - pad - 24, y: 13, width: 24, height: 24)
-        headerRule.frame = CGRect(x: 0, y: 48, width: w, height: 1)
+        modeChips.frame = CGRect(x: rightX + pad, y: bodyY + 9, width: chipsW, height: 24)
 
-        let bodyFrame = CGRect(x: 0, y: 49, width: w, height: max(0, bounds.height - 49))
-        rangeContainer.frame = bodyFrame
-        jumpContainer.frame = bodyFrame
+        let paneY = bodyY + 40
+        let paneRect = CGRect(x: rightX, y: paneY, width: rightW, height: max(0, h - paneY))
+        rangeContainer.frame = paneRect
+        jumpContainer.frame = paneRect
 
-        layoutRange(width: w, pad: pad)
-        layoutJump(width: w, pad: pad)
+        layoutRangeColumn(width: rightW, pad: pad)
+        layoutJumpColumn(width: rightW, pad: pad)
     }
 
-    private func layoutRange(width w: CGFloat, pad: CGFloat) {
+    private func layoutRangeColumn(width w: CGFloat, pad: CGFloat) {
         let innerW = w - 2 * pad
+
+        fromLabel.frame = CGRect(x: pad, y: 2, width: 120, height: 13)
+        fromCalBtn.frame = CGRect(x: w - pad - 38, y: 17, width: 38, height: 26)
+        fromWell.frame = CGRect(x: pad, y: 17, width: fromCalBtn.frame.minX - pad - 6, height: 26)
+        fromField.frame = CGRect(x: pad + 8, y: 22, width: fromWell.frame.width - 16, height: 16)
+
+        toLabel.frame = CGRect(x: pad, y: 49, width: 120, height: 13)
+        toNowBtn.frame = CGRect(x: w - pad - 38, y: 64, width: 38, height: 26)
+        toWell.frame = CGRect(x: pad, y: 64, width: toNowBtn.frame.minX - pad - 6, height: 26)
+        toField.frame = CGRect(x: pad + 8, y: 69, width: toWell.frame.width - 16, height: 16)
+
+        // Visual calendar + quick duration spans beside it
+        let midTop: CGFloat = 98
+        rangeCalendar.sizeToFit()
+        let calW = min(142, rangeCalendar.frame.width > 0 ? rangeCalendar.frame.width : 139)
+        let calH = min(146, rangeCalendar.frame.height > 0 ? rangeCalendar.frame.height : 144)
+        rangeCalendar.frame = CGRect(x: pad, y: midTop, width: calW, height: calH)
+
+        let sideX = pad + calW + 12
+        let sideW = max(110, w - pad - sideX)
+        rangeCalTargetLabel.frame = CGRect(x: sideX, y: midTop + 2, width: sideW, height: 14)
+
         let gap: CGFloat = 6
-        let row1Count = 4
-        let pillH: CGFloat = 28
-
-        let row1W = ((innerW - CGFloat(row1Count - 1) * gap) / CGFloat(row1Count)).rounded(.down)
-        for i in 0..<min(row1Count, presetPills.count) {
-            presetPills[i].view.frame = CGRect(
-                x: pad + CGFloat(i) * (row1W + gap), y: 12, width: row1W, height: pillH)
-        }
-        let row2Items = Array(presetPills.dropFirst(row1Count))
-        if !row2Items.isEmpty {
-            let row2W = ((innerW - CGFloat(row2Items.count - 1) * gap) / CGFloat(row2Items.count)).rounded(.down)
-            for (i, item) in row2Items.enumerated() {
-                item.view.frame = CGRect(
-                    x: pad + CGFloat(i) * (row2W + gap), y: 12 + pillH + gap, width: row2W, height: pillH)
-            }
+        let colW = ((sideW - gap) / 2).rounded(.down)
+        for (i, item) in spanPills.enumerated() {
+            let col = i % 2
+            let row = i / 2
+            let isLastFull = (i == spanPills.count - 1) && (spanPills.count % 2 == 1)
+            let pillW = isLastFull ? sideW : colW
+            item.view.frame = CGRect(
+                x: sideX + (isLastFull ? 0 : CGFloat(col) * (colW + gap)),
+                y: midTop + 22 + CGFloat(row) * (26 + gap),
+                width: pillW, height: 26)
         }
 
-        let customTop: CGFloat = 86
-        customRule.frame = CGRect(x: pad, y: customTop, width: innerW, height: 1)
-        customHeader.frame = CGRect(x: pad, y: customTop + 10, width: 150, height: 15)
-        durationCaption.frame = CGRect(x: w - pad - 120, y: customTop + 10, width: 120, height: 15)
+        let statsY = midTop + calH + 4
+        rangeStatsLabel.frame = CGRect(x: pad, y: statsY, width: innerW, height: 15)
 
-        let labelW: CGFloat = 40
-        let pickerX = pad + labelW + 6
-        let pickerW = innerW - labelW - 6
-
-        fromLabel.frame = CGRect(x: pad, y: customTop + 36, width: labelW, height: 16)
-        fromPicker.frame = CGRect(x: pickerX, y: customTop + 32, width: pickerW, height: 24)
-
-        toLabel.frame = CGRect(x: pad, y: customTop + 68, width: labelW, height: 16)
-        toPicker.frame = CGRect(x: pickerX, y: customTop + 64, width: pickerW, height: 24)
-
-        let spanY = customTop + 98
-        let spanW = ((innerW - CGFloat(spanButtons.count - 1) * gap) / CGFloat(spanButtons.count)).rounded(.down)
-        for (i, item) in spanButtons.enumerated() {
-            item.view.frame = CGRect(x: pad + CGFloat(i) * (spanW + gap), y: spanY, width: spanW, height: 24)
-        }
-
-        let btnY = spanY + 36
-        resetRangeBtn.frame = CGRect(x: pad, y: btnY, width: 92, height: 28)
-        applyRangeBtn.frame = CGRect(x: pad + 100, y: btnY, width: innerW - 100, height: 28)
+        let btnY = statsY + 20
+        resetRangeBtn.frame = CGRect(x: pad, y: btnY, width: 82, height: 28)
+        applyRangeBtn.frame = CGRect(x: pad + 90, y: btnY, width: innerW - 90, height: 28)
     }
 
-    private func layoutJump(width w: CGFloat, pad: CGFloat) {
+    private func layoutJumpColumn(width w: CGFloat, pad: CGFloat) {
         let innerW = w - 2 * pad
-        inputWell.frame = CGRect(x: pad, y: 12, width: innerW, height: 30)
-        inputIcon.frame = CGRect(x: pad + 9, y: 19, width: 15, height: 15)
-        jumpInput.frame = CGRect(x: pad + 30, y: 18, width: innerW - 38, height: 18)
-        parseHint.frame = CGRect(x: pad + 2, y: 46, width: innerW - 4, height: 15)
+        jumpCalendar.sizeToFit()
+        let calW = min(142, jumpCalendar.frame.width > 0 ? jumpCalendar.frame.width : 139)
+        let calH = min(148, jumpCalendar.frame.height > 0 ? jumpCalendar.frame.height : 146)
+        jumpCalendar.frame = CGRect(x: pad, y: 6, width: calW, height: calH)
 
-        let pickerTop: CGFloat = 68
-        calendarPicker.sizeToFit()
-        let calSize = calendarPicker.frame.size
-        let calW = min(144, calSize.width > 0 ? calSize.width : 139)
-        let calH = min(152, calSize.height > 0 ? calSize.height : 148)
-        calendarPicker.frame = CGRect(x: pad, y: pickerTop, width: calW, height: calH)
-
-        let rightX = pad + calW + 14
+        let rightX = pad + calW + 12
         let rightW = max(120, w - pad - rightX)
-        timeLabel.frame = CGRect(x: rightX, y: pickerTop + 2, width: rightW, height: 15)
-        clockPicker.frame = CGRect(x: rightX, y: pickerTop + 22, width: rightW, height: 24)
+        exactTimeLabel.frame = CGRect(x: rightX, y: 6, width: rightW, height: 13)
+        exactTimeWell.frame = CGRect(x: rightX, y: 22, width: rightW, height: 28)
+        exactTimeField.frame = CGRect(x: rightX + 9, y: 28, width: rightW - 18, height: 16)
 
-        let gap: CGFloat = 6
+        let gap: CGFloat = 5
+        let nW = ((rightW - CGFloat(nudgePills.count - 1) * gap) / CGFloat(nudgePills.count)).rounded(.down)
+        for (i, item) in nudgePills.enumerated() {
+            item.view.frame = CGRect(x: rightX + CGFloat(i) * (nW + gap), y: 56, width: nW, height: 22)
+        }
+
         let qW = ((rightW - gap) / 2).rounded(.down)
-        let qTop = pickerTop + 58
-        for (idx, item) in quickJumpButtons.enumerated() {
-            let col = idx % 2
-            let row = idx / 2
+        for (i, item) in quickJumpPills.enumerated() {
+            let col = i % 2
+            let row = i / 2
             item.view.frame = CGRect(
                 x: rightX + CGFloat(col) * (qW + gap),
-                y: qTop + CGFloat(row) * (28 + gap),
-                width: qW, height: 28)
+                y: 86 + CGFloat(row) * (24 + gap),
+                width: qW, height: 24)
         }
 
-        let boundsY = pickerTop + calH + 6
+        let boundsY = max(calH + 14, 174)
         boundsHint.frame = CGRect(x: pad, y: boundsY, width: innerW, height: 14)
 
-        let submitY = boundsHint.isHidden ? boundsY + 4 : boundsY + 22
-        jumpSubmitBtn.frame = CGRect(x: pad, y: submitY, width: innerW, height: 30)
+        let submitY = boundsY + 24
+        jumpSubmitBtn.frame = CGRect(x: pad, y: submitY, width: innerW, height: 28)
     }
 }

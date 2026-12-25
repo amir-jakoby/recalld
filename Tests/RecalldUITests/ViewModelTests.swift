@@ -741,9 +741,44 @@ struct ViewModelTests {
         let nowMS = Int64((nowDate.timeIntervalSince1970 * 1000).rounded())
 
         #expect(TimeRangeFilter.any.resolvedBounds(nowMS: nowMS, calendar: cal) == nil)
+        #expect(TimeRangeFilter.last5Minutes.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 300_000)...nowMS)
         #expect(TimeRangeFilter.last15Minutes.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 900_000)...nowMS)
+        #expect(
+            TimeRangeFilter.last30Minutes.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 1_800_000)...nowMS)
         #expect(TimeRangeFilter.lastHour.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 3_600_000)...nowMS)
-        #expect(TimeRangeFilter.last4Hours.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 14_400_000)...nowMS)
+        #expect(
+            TimeRangeFilter.last3Hours.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 10_800_000)...nowMS)
+        #expect(
+            TimeRangeFilter.last6Hours.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 21_600_000)...nowMS)
+        #expect(
+            TimeRangeFilter.last12Hours.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 43_200_000)...nowMS)
+        #expect(
+            TimeRangeFilter.last24Hours.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 86_400_000)...nowMS)
+
+        // Window stepping (‹ / ›) and 2× zoom-out clamp cleanly at nowMS.
+        let steppedBack = TimeRangeFilter.last30Minutes.shifted(byWindows: -1, nowMS: nowMS, calendar: cal)
+        #expect(steppedBack.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 3_600_000)...(nowMS - 1_800_000))
+        let steppedFwd = steppedBack.shifted(byWindows: 1, nowMS: nowMS, calendar: cal)
+        #expect(steppedFwd.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 1_800_000)...nowMS)
+        let zoomed = TimeRangeFilter.last30Minutes.zoomedOut(nowMS: nowMS, calendar: cal)
+        #expect(zoomed.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 3_600_000)...nowMS)
+
+        // Universal industrial command parser handles durations, Grafana syntax, clock ranges, and instants.
+        #expect(TimeInputParser.parseCommand("30m", nowMS: nowMS, calendar: cal) == .range(.last30Minutes))
+        #expect(
+            TimeInputParser.parseCommand("last 30 minutes", nowMS: nowMS, calendar: cal) == .range(.last30Minutes))
+        #expect(TimeInputParser.parseCommand("all", nowMS: nowMS, calendar: cal) == .range(.any))
+        #expect(
+            TimeInputParser.parseCommand("now-30m to now", nowMS: nowMS, calendar: cal)
+                == .range(.custom(startMS: nowMS - 1_800_000, endMS: nowMS)))
+        let h1400 = Int64(
+            (try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 14, minute: 0)))
+                .timeIntervalSince1970 * 1000).rounded())
+        let h1430 = h1400 + 1_800_000
+        #expect(
+            TimeInputParser.parseCommand("14:00 - 14:30", nowMS: nowMS, calendar: cal)
+                == .range(.custom(startMS: h1400, endMS: h1430)))
+        #expect(TimeInputParser.parseCommand("14:30", nowMS: nowMS, calendar: cal) == .instant(h1430))
 
         let todayStart = try #require(
             cal.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 0, minute: 0, second: 0)))
@@ -915,9 +950,57 @@ struct ViewModelTests {
         #expect(!narrowedRecents.isEmpty)
         #expect(narrowedRecents.allSatisfy { narrow.contains($0.timeMS) })
 
+        let summary = try await archive.rangeSummary(narrow)
+        #expect(summary.frameCount > 0 && summary.segmentCount > 0)
+
         let slackOutOfWindow = try await archive.search(
             SearchRequest(query: "ה-deploy", mode: .substring, source: .all, language: .all, timeRange: narrow),
             cursor: nil)
         #expect(slackOutOfWindow.results.allSatisfy { narrow.contains($0.timeMS) })
+    }
+
+    @Test func industrialLast30MinutesStepsBackwardForwardZoomsOutAndFramesTimeline() async throws {
+        let data = FakeData()
+        let baseNow: Int64 = 10_000_000
+        let in30m = HUDResult(id: "o2", kind: .screen(frameID: 2), appName: "Herdr", timeMS: baseNow - 600_000)
+        let prev30m = HUDResult(id: "o1", kind: .screen(frameID: 1), appName: "Xcode", timeMS: baseNow - 2_400_000)
+        data.state.withLock {
+            $0.moments = [
+                Moment(id: 1, timeMS: baseNow - 2_400_000),
+                Moment(id: 2, timeMS: baseNow - 600_000),
+            ]
+            $0.recents = [in30m, prev30m]
+        }
+        try await withModel(data) { model in
+            model.now = { baseNow }
+            model.activate()
+            await model.searchTask?.value
+            #expect(model.results.map(\.id) == ["o2", "o1"])
+
+            // Selecting Last 30m filters strictly to [now - 30m, now] and frames >= 2× duration on timeline.
+            model.setTimeRange(.last30Minutes)
+            await model.searchTask?.value
+            #expect(model.results.map(\.id) == ["o2"])
+            #expect(model.resolvedTimeRange == (baseNow - 1_800_000)...baseNow)
+            #expect(!model.canStepTimeRangeForward)
+            #expect((model.timelineSpan ?? 0) >= 3600)
+
+            // Stepping backward 1 window shifts to [now - 60m, now - 30m] and exposes o1 cleanly!
+            model.stepTimeRange(-1)
+            await model.searchTask?.value
+            #expect(model.results.map(\.id) == ["o1"])
+            #expect(model.canStepTimeRangeForward)
+            try await eventually { model.currentMoment?.id == 1 }
+
+            // Stepping forward returns to [now - 30m, now] and exposes o2.
+            model.stepTimeRange(1)
+            await model.searchTask?.value
+            #expect(model.results.map(\.id) == ["o2"])
+
+            // Zooming out 2× from [now - 30m, now] widens to [now - 60m, now] and captures BOTH o2 and o1.
+            model.zoomOutTimeRange()
+            await model.searchTask?.value
+            #expect(model.results.map(\.id) == ["o2", "o1"])
+        }
     }
 }

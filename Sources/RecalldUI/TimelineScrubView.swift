@@ -257,6 +257,8 @@ public final class TimelineScrubView: NSView {
     public var onSkim: ((Skim?) -> Void)?
     /// Fired when the user clicks the center playhead timecode badge ("Go to Time…").
     public var onPlayheadBadgeClick: (() -> Void)?
+    /// Fired when the user Shift+drags a time window on the timeline strip or drags a range bracket handle.
+    public var onBrushRange: ((ClosedRange<Int64>) -> Void)?
     /// When narrowed by a HUD time filter, dims outside the range and brackets its edges.
     public var highlightedRange: ClosedRange<Int64>? {
         didSet {
@@ -307,6 +309,16 @@ public final class TimelineScrubView: NSView {
     private var lastTick = 0.0
     private var dragOrigin: CGFloat?
     private var dragged = false
+    private enum DragMode {
+        case scrub
+        case brush(anchorMS: Int64)
+        case resizeStart(fixedEndMS: Int64)
+        case resizeEnd(fixedStartMS: Int64)
+    }
+    private var dragMode: DragMode = .scrub
+    private var brushPreviewRange: ClosedRange<Int64>? {
+        didSet { if brushPreviewRange != oldValue { needsDisplay = true } }
+    }
     private var labels: [String: NSAttributedString] = [:]
     private let ghost = NSView()
     /// Extra glow after a jump, from 1 down to 0.
@@ -583,11 +595,34 @@ public final class TimelineScrubView: NSView {
     }
 
     public override func mouseMoved(with event: NSEvent) {
-        skim(toX: convert(event.locationInWindow, from: nil).x)
+        let pt = convert(event.locationInWindow, from: nil)
+        if hitRangeHandle(at: pt) != nil {
+            NSCursor.resizeLeftRight.set()
+            skim(toX: nil)
+            return
+        }
+        NSCursor.arrow.set()
+        skim(toX: pt.x)
     }
 
     public override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
-    public override func mouseExited(with event: NSEvent) { skim(toX: nil) }
+    public override func mouseExited(with event: NSEvent) {
+        NSCursor.arrow.set()
+        skim(toX: nil)
+    }
+
+    private enum RangeHandle { case start, end }
+
+    private func hitRangeHandle(at point: CGPoint) -> RangeHandle? {
+        guard let range = highlightedRange,
+            point.y >= Self.laneTop - 4 && point.y <= Self.laneTop + Self.laneHeight + 4
+        else { return nil }
+        let x0 = layout.x(forTimeMS: range.lowerBound)
+        let x1 = layout.x(forTimeMS: range.upperBound)
+        if abs(point.x - x0) <= 7 { return .start }
+        if abs(point.x - x1) <= 7 { return .end }
+        return nil
+    }
 
     // MARK: Input
 
@@ -616,9 +651,33 @@ public final class TimelineScrubView: NSView {
         if currentCaption.bubble.insetBy(dx: -4, dy: -2).contains(point) {
             dragOrigin = nil
             dragged = false
+            dragMode = .scrub
             onPlayheadBadgeClick?()
             return
         }
+        if let range = highlightedRange, let handle = hitRangeHandle(at: point) {
+            dragOrigin = point.x
+            dragged = true
+            skim(toX: nil)
+            switch handle {
+            case .start:
+                dragMode = .resizeStart(fixedEndMS: range.upperBound)
+            case .end:
+                dragMode = .resizeEnd(fixedStartMS: range.lowerBound)
+            }
+            brushPreviewRange = range
+            return
+        }
+        if event.modifierFlags.contains(.shift) {
+            let anchor = clamped(layout.timeMS(atX: point.x))
+            dragOrigin = point.x
+            dragged = true
+            dragMode = .brush(anchorMS: anchor)
+            skim(toX: nil)
+            brushPreviewRange = anchor...anchor
+            return
+        }
+        dragMode = .scrub
         dragOrigin = point.x
         dragged = false
     }
@@ -626,15 +685,43 @@ public final class TimelineScrubView: NSView {
     public override func mouseDragged(with event: NSEvent) {
         guard let origin = dragOrigin else { return }
         let x = convert(event.locationInWindow, from: nil).x
-        if !dragged && abs(x - origin) < 3 { return }
-        dragged = true
-        skim(toX: nil)
-        pendingScroll += event.deltaX
-        if link == nil { apply(elapsed: 0) } else { wake() }
+        switch dragMode {
+        case .brush(let anchorMS):
+            let current = clamped(layout.timeMS(atX: x))
+            brushPreviewRange = min(anchorMS, current)...max(anchorMS, current)
+            return
+        case .resizeStart(let fixedEndMS):
+            let current = clamped(layout.timeMS(atX: x))
+            brushPreviewRange = min(current, fixedEndMS)...max(current, fixedEndMS)
+            return
+        case .resizeEnd(let fixedStartMS):
+            let current = clamped(layout.timeMS(atX: x))
+            brushPreviewRange = min(fixedStartMS, current)...max(fixedStartMS, current)
+            return
+        case .scrub:
+            if !dragged && abs(x - origin) < 3 { return }
+            dragged = true
+            skim(toX: nil)
+            pendingScroll += event.deltaX
+            if link == nil { apply(elapsed: 0) } else { wake() }
+        }
     }
 
     public override func mouseUp(with event: NSEvent) {
-        defer { dragOrigin = nil }
+        defer {
+            dragOrigin = nil
+            dragMode = .scrub
+            brushPreviewRange = nil
+        }
+        switch dragMode {
+        case .brush, .resizeStart, .resizeEnd:
+            if let range = brushPreviewRange, range.upperBound - range.lowerBound >= 5_000 {
+                onBrushRange?(range)
+            }
+            return
+        case .scrub:
+            break
+        }
         guard let origin = dragOrigin, !dragged else { return }
         let time = clamped(layout.timeMS(atX: origin))
         // Committed: the ghost becomes the playhead.
@@ -782,8 +869,9 @@ public final class TimelineScrubView: NSView {
             drawSegments(context, lane: lane, data: data)
             drawMeetings(context, lane: lane, data: data, now: now)
         }
-        if let highlightedRange {
-            drawHighlightedRange(context, lane: lane, range: highlightedRange)
+        if let activeRange = brushPreviewRange ?? highlightedRange {
+            drawHighlightedRange(
+                context, lane: lane, range: activeRange, isBrushing: brushPreviewRange != nil, now: now)
         }
         if zoomVisual > 0.01 {
             drawZoomLens(context, lane: lane, avoiding: caption.bubble)
@@ -791,15 +879,17 @@ public final class TimelineScrubView: NSView {
         drawPlayhead(context, lane: lane, caption: caption)
     }
 
-    /// Visually brackets an active narrowed duration on the timeline strip and gently dims
-    /// moments outside it so the filtered span is obvious at a glance.
-    private func drawHighlightedRange(_ context: CGContext, lane: CGRect, range: ClosedRange<Int64>) {
+    /// Visually brackets an active narrowed duration on the timeline strip, draws draggable edge
+    /// grab-handles, and displays a live duration readout pill while Shift+dragging or resizing.
+    private func drawHighlightedRange(
+        _ context: CGContext, lane: CGRect, range: ClosedRange<Int64>, isBrushing: Bool, now: Int64
+    ) {
         let x0 = layout.x(forTimeMS: range.lowerBound)
         let x1 = layout.x(forTimeMS: range.upperBound)
         let leftEdge = max(lane.minX, min(lane.maxX, x0))
         let rightEdge = max(lane.minX, min(lane.maxX, x1))
 
-        context.setFillColor(HUDTheme.shellSolid.withAlphaComponent(0.55).cgColor)
+        context.setFillColor(HUDTheme.shellSolid.withAlphaComponent(isBrushing ? 0.62 : 0.52).cgColor)
         if leftEdge > lane.minX {
             context.fill([CGRect(x: lane.minX, y: lane.minY, width: leftEdge - lane.minX, height: lane.height)])
         }
@@ -807,15 +897,33 @@ public final class TimelineScrubView: NSView {
             context.fill([CGRect(x: rightEdge, y: lane.minY, width: lane.maxX - rightEdge, height: lane.height)])
         }
         if rightEdge > leftEdge {
-            context.setFillColor(HUDTheme.accent.withAlphaComponent(0.65).cgColor)
+            if isBrushing {
+                context.setFillColor(HUDTheme.accent.withAlphaComponent(0.18).cgColor)
+                context.fill([CGRect(x: leftEdge, y: lane.minY, width: rightEdge - leftEdge, height: lane.height)])
+            }
+            context.setFillColor(HUDTheme.accent.withAlphaComponent(0.85).cgColor)
             context.fill([CGRect(x: leftEdge, y: lane.minY, width: rightEdge - leftEdge, height: 2)])
         }
-        context.setFillColor(HUDTheme.accent.withAlphaComponent(0.85).cgColor)
-        if x0 >= lane.minX && x0 <= lane.maxX {
-            context.fill([CGRect(x: x0.rounded() - 0.75, y: lane.minY - 2, width: 1.5, height: lane.height + 4)])
+        context.setFillColor(HUDTheme.accent.cgColor)
+        for edgeX in [x0, x1] where edgeX >= lane.minX && edgeX <= lane.maxX {
+            let rx = edgeX.rounded()
+            context.fill([CGRect(x: rx - 0.75, y: lane.minY - 2, width: 1.5, height: lane.height + 4)])
+            let handle = CGRect(x: rx - 2.5, y: lane.midY - 8, width: 5, height: 16)
+            context.addPath(HUDTheme.squircle(handle, 2.5))
+            context.fillPath()
         }
-        if x1 >= lane.minX && x1 <= lane.maxX {
-            context.fill([CGRect(x: x1.rounded() - 0.75, y: lane.minY - 2, width: 1.5, height: lane.height + 4)])
+        if isBrushing && range.upperBound > range.lowerBound {
+            let span = TimeRangeFilter.compactSpanLabel(
+                startMS: range.lowerBound, endMS: range.upperBound, nowMS: now)
+            let dur = TimeRangeFilter.formatDuration(range.upperBound - range.lowerBound)
+            let badgeText = label("\(span) · \(dur)", HUDTheme.onAccent, HUDTheme.digits(10, .semibold))
+            let sz = badgeText.size()
+            let pillW = sz.width.rounded(.up) + 14
+            let midX = (leftEdge + rightEdge) / 2
+            let pillX = min(bounds.width - pillW - 8, max(8, (midX - pillW / 2).rounded()))
+            let pillRect = CGRect(x: pillX, y: Self.badgeFrame.y, width: pillW, height: Self.badgeFrame.height)
+            HUDTheme.drawSurface(pillRect, radius: 5, fill: HUDTheme.accentFill, rim: .clear, lit: false, in: context)
+            badgeText.draw(at: CGPoint(x: pillRect.minX + 7, y: pillRect.midY - sz.height / 2))
         }
     }
 

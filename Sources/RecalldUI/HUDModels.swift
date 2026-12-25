@@ -24,12 +24,37 @@ public enum LanguageFilter: String, Sendable, CaseIterable {
     public var title: String { self == .all ? "All" : rawValue.uppercased() }
 }
 
+/// Summary of recorded material inside a time window, used for live feedback in the industrial
+/// time range picker and rail scope header.
+public struct TimeRangeSummary: Sendable, Equatable {
+    public let frameCount: Int
+    public let segmentCount: Int
+    public let meetingCount: Int
+    public let firstMS: Int64?
+    public let lastMS: Int64?
+    public init(
+        frameCount: Int = 0, segmentCount: Int = 0, meetingCount: Int = 0,
+        firstMS: Int64? = nil, lastMS: Int64? = nil
+    ) {
+        self.frameCount = frameCount
+        self.segmentCount = segmentCount
+        self.meetingCount = meetingCount
+        self.firstMS = firstMS
+        self.lastMS = lastMS
+    }
+}
+
 /// Narrowed duration filter for HUD search results, recent history, and timeline framing.
 public enum TimeRangeFilter: Sendable, Equatable {
     case any
+    case last5Minutes
     case last15Minutes
+    case last30Minutes
     case lastHour
-    case last4Hours
+    case last3Hours
+    case last6Hours
+    case last12Hours
+    case last24Hours
     case today
     case yesterday
     case last7Days
@@ -37,21 +62,46 @@ public enum TimeRangeFilter: Sendable, Equatable {
 
     public var isActive: Bool { self != .any }
 
-    /// Preset options offered as quick 1-click pills in the HUD time filter popover.
+    /// Full industrial observability preset ladder (Grafana / Datadog style).
     public static let presets: [TimeRangeFilter] = [
-        .any, .last15Minutes, .lastHour, .last4Hours, .today, .yesterday, .last7Days,
+        .last5Minutes, .last15Minutes, .last30Minutes, .lastHour,
+        .last3Hours, .last6Hours, .last12Hours, .last24Hours,
+        .today, .yesterday, .last7Days, .any,
     ]
 
     public var presetTitle: String {
         switch self {
-        case .any: "Any time"
+        case .any: "All time"
+        case .last5Minutes: "Last 5m"
         case .last15Minutes: "Last 15m"
+        case .last30Minutes: "Last 30m"
         case .lastHour: "Last 1h"
-        case .last4Hours: "Last 4h"
+        case .last3Hours: "Last 3h"
+        case .last6Hours: "Last 6h"
+        case .last12Hours: "Last 12h"
+        case .last24Hours: "Last 24h"
         case .today: "Today"
         case .yesterday: "Yesterday"
         case .last7Days: "Last 7d"
         case .custom: "Custom"
+        }
+    }
+
+    public var codeBadge: String {
+        switch self {
+        case .any: "ALL"
+        case .last5Minutes: "5m"
+        case .last15Minutes: "15m"
+        case .last30Minutes: "30m"
+        case .lastHour: "1h"
+        case .last3Hours: "3h"
+        case .last6Hours: "6h"
+        case .last12Hours: "12h"
+        case .last24Hours: "24h"
+        case .today: "DAY"
+        case .yesterday: "YDY"
+        case .last7Days: "7d"
+        case .custom: "RNG"
         }
     }
 
@@ -60,12 +110,22 @@ public enum TimeRangeFilter: Sendable, Equatable {
         switch self {
         case .any:
             return nil
+        case .last5Minutes:
+            return (nowMS - 5 * 60_000)...nowMS
         case .last15Minutes:
             return (nowMS - 15 * 60_000)...nowMS
+        case .last30Minutes:
+            return (nowMS - 30 * 60_000)...nowMS
         case .lastHour:
             return (nowMS - 60 * 60_000)...nowMS
-        case .last4Hours:
-            return (nowMS - 4 * 60 * 60_000)...nowMS
+        case .last3Hours:
+            return (nowMS - 3 * 3_600_000)...nowMS
+        case .last6Hours:
+            return (nowMS - 6 * 3_600_000)...nowMS
+        case .last12Hours:
+            return (nowMS - 12 * 3_600_000)...nowMS
+        case .last24Hours:
+            return (nowMS - 24 * 3_600_000)...nowMS
         case .today:
             let nowDate = Date(timeIntervalSince1970: Double(nowMS) / 1000)
             let start = Int64((calendar.startOfDay(for: nowDate).timeIntervalSince1970 * 1000).rounded())
@@ -84,39 +144,181 @@ public enum TimeRangeFilter: Sendable, Equatable {
         }
     }
 
+    /// Shifts the active window backward (`delta < 0`) or forward (`delta > 0`) by its own width,
+    /// clamping the upper bound to `nowMS` so forward stepping never sails into empty future time.
+    public func shifted(byWindows delta: Int, nowMS: Int64, calendar: Calendar = .current) -> TimeRangeFilter {
+        guard delta != 0, let bounds = resolvedBounds(nowMS: nowMS, calendar: calendar) else { return self }
+        let width = max(60_000, bounds.upperBound - bounds.lowerBound)
+        let offset = Int64(delta) * width
+        var nextEnd = bounds.upperBound + offset
+        var nextStart = bounds.lowerBound + offset
+        if nextEnd > nowMS {
+            nextEnd = nowMS
+            nextStart = nextEnd - width
+        }
+        return .custom(startMS: nextStart, endMS: nextEnd)
+    }
+
+    /// Doubles the active duration symmetrically around its center (Grafana "Zoom out 2×"),
+    /// clamping the upper bound to `nowMS`.
+    public func zoomedOut(nowMS: Int64, calendar: Calendar = .current) -> TimeRangeFilter {
+        guard let bounds = resolvedBounds(nowMS: nowMS, calendar: calendar) else { return self }
+        let width = max(60_000, bounds.upperBound - bounds.lowerBound)
+        let maxWidth: Int64 = 30 * 86_400_000
+        let targetWidth = min(maxWidth, width * 2)
+        let expand = (targetWidth - width) / 2
+        var nextEnd = bounds.upperBound + expand
+        var nextStart = bounds.lowerBound - expand
+        if nextEnd > nowMS {
+            let overflow = nextEnd - nowMS
+            nextEnd = nowMS
+            nextStart -= overflow
+        }
+        return .custom(startMS: nextStart, endMS: nextEnd)
+    }
+
     /// Concise badge label for the HUD top bar button.
     public func shortLabel(nowMS: Int64, calendar: Calendar = .current) -> String {
         switch self {
-        case .any, .last15Minutes, .lastHour, .last4Hours, .today, .yesterday, .last7Days:
+        case .any, .last5Minutes, .last15Minutes, .last30Minutes, .lastHour,
+            .last3Hours, .last6Hours, .last12Hours, .last24Hours, .today, .yesterday, .last7Days:
             return presetTitle
         case .custom(let rawStart, let rawEnd):
-            let startMS = min(rawStart, rawEnd)
-            let endMS = max(rawStart, rawEnd)
-            let start = Date(timeIntervalSince1970: Double(startMS) / 1000)
-            let end = Date(timeIntervalSince1970: Double(endMS) / 1000)
-            let nowDate = Date(timeIntervalSince1970: Double(nowMS) / 1000)
-            let clock = DateFormatter()
-            clock.calendar = calendar
-            clock.timeZone = calendar.timeZone
-            clock.dateFormat = "HH:mm"
-            let day = DateFormatter()
-            day.calendar = calendar
-            day.timeZone = calendar.timeZone
-            day.dateFormat = "d MMM"
-            if calendar.isDate(start, inSameDayAs: end) {
-                let times = "\(clock.string(from: start))–\(clock.string(from: end))"
-                if calendar.isDate(start, inSameDayAs: nowDate) { return times }
-                return "\(day.string(from: start)) · \(times)"
-            }
-            return
-                "\(day.string(from: start)) \(clock.string(from: start)) – \(day.string(from: end)) \(clock.string(from: end))"
+            return Self.compactSpanLabel(startMS: rawStart, endMS: rawEnd, nowMS: nowMS, calendar: calendar)
         }
+    }
+
+    public static func compactSpanLabel(
+        startMS rawStart: Int64, endMS rawEnd: Int64, nowMS: Int64, calendar: Calendar = .current
+    ) -> String {
+        let startMS = min(rawStart, rawEnd)
+        let endMS = max(rawStart, rawEnd)
+        let start = Date(timeIntervalSince1970: Double(startMS) / 1000)
+        let end = Date(timeIntervalSince1970: Double(endMS) / 1000)
+        let nowDate = Date(timeIntervalSince1970: Double(nowMS) / 1000)
+        let clock = DateFormatter()
+        clock.calendar = calendar
+        clock.timeZone = calendar.timeZone
+        clock.dateFormat = "HH:mm"
+        let day = DateFormatter()
+        day.calendar = calendar
+        day.timeZone = calendar.timeZone
+        day.dateFormat = "d MMM"
+        if calendar.isDate(start, inSameDayAs: end) {
+            let times = "\(clock.string(from: start))–\(clock.string(from: end))"
+            if calendar.isDate(start, inSameDayAs: nowDate) { return times }
+            return "\(day.string(from: start)) · \(times)"
+        }
+        return
+            "\(day.string(from: start)) \(clock.string(from: start)) – \(day.string(from: end)) \(clock.string(from: end))"
+    }
+
+    /// Crisp 24-hour industrial ISO timestamp (`2026-12-25 14:21:46`) immune to AM/PM locale quirks.
+    public static func formatISO(_ ms: Int64, calendar: Calendar = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.string(from: Date(timeIntervalSince1970: Double(ms) / 1000))
+    }
+
+    /// Compact human duration (`45s`, `30m`, `1h 30m`, `2d 4h`).
+    public static func formatDuration(_ durationMS: Int64) -> String {
+        let sec = max(0, durationMS / 1000)
+        if sec < 60 { return "\(sec)s" }
+        if sec < 3600 {
+            let m = sec / 60
+            let s = sec % 60
+            return s == 0 ? "\(m)m" : "\(m)m \(s)s"
+        }
+        if sec < 86_400 {
+            let h = sec / 3600
+            let m = (sec % 3600) / 60
+            return m == 0 ? "\(h)h" : "\(h)h \(m)m"
+        }
+        let d = sec / 86_400
+        let h = (sec % 86_400) / 3600
+        return h == 0 ? "\(d)d" : "\(d)d \(h)h"
     }
 }
 
-/// Parses quick human-entered times for the HUD "Go to Time" box (e.g. `14:30`, `2:15pm`,
-/// `-45m`, `yesterday 16:00`, `2026-12-24 10:15`, `now`).
+/// Unified parsed action from the industrial time command bar: either narrow to a duration range
+/// (`30m`, `14:00 - 14:30`, `now-1h to now`) or jump directly to an instant (`14:22`, `-15m`).
+public enum TimeCommand: Sendable, Equatable {
+    case range(TimeRangeFilter)
+    case instant(Int64)
+}
+
+/// Parses industrial time expressions for both range filtering and exact instant navigation:
+/// - Relative ranges: `5m`, `15m`, `30m`, `last 30m`, `last 30 minutes`, `2h`, `7d`, `today`, `yesterday`, `all`
+/// - Explicit ranges: `14:00 - 14:30`, `14:00 to 14:45`, `14:00..15:00`, `now-30m to now`, `yesterday 15:00 - 16:00`
+/// - Exact instants: `14:30`, `14:30:15`, `2:15pm`, `-45m`, `20m ago`, `yesterday 16:00`, `2026-12-24 10:15`, `now`
 public enum TimeInputParser {
+    public static func parseCommand(
+        _ raw: String, nowMS: Int64, calendar: Calendar = .current
+    ) -> TimeCommand? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+
+        // Explicit clear / all time
+        if lower == "all" || lower == "any" || lower == "all time" || lower == "any time" {
+            return .range(.any)
+        }
+        if lower == "today" { return .range(.today) }
+        if lower == "yesterday" { return .range(.yesterday) }
+
+        // Explicit instant prefix: "@14:22"
+        if trimmed.hasPrefix("@") {
+            let rest = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+            return parse(rest, nowMS: nowMS, calendar: calendar).map { .instant($0) }
+        }
+
+        // Explicit range separator: " to ", "..", " – ", " - " (careful not to split ISO dates like "2026-12-25")
+        if let (lhs, rhs) = splitRange(trimmed) {
+            guard let startMS = parseEndpoint(lhs, nowMS: nowMS, calendar: calendar),
+                let endMS = parseEndpoint(rhs, nowMS: nowMS, calendar: calendar)
+            else { return nil }
+            let lo = min(startMS, endMS)
+            var hi = max(startMS, endMS)
+            // If user wrote e.g. "yesterday 15:00 - 16:00", rhs resolved to today/yesterday depending on clock;
+            // keep rhs on lhs's calendar day when rhs is a bare clock time!
+            if isBareClock(rhs.lowercased()),
+                let rhsClock = parseClock(rhs.lowercased()),
+                let anchored = compose(
+                    day: Date(timeIntervalSince1970: Double(startMS) / 1000), clock: rhsClock, calendar: calendar)
+            {
+                hi = anchored >= startMS ? anchored : anchored + 86_400_000
+                return .range(.custom(startMS: startMS, endMS: hi))
+            }
+            return .range(.custom(startMS: lo, endMS: hi))
+        }
+
+        // Relative duration range: "30m", "last 30m", "last 30 minutes", "2h", "past 15m"
+        if let durationMS = parseDurationRange(lower) {
+            switch durationMS {
+            case 5 * 60_000: return .range(.last5Minutes)
+            case 15 * 60_000: return .range(.last15Minutes)
+            case 30 * 60_000: return .range(.last30Minutes)
+            case 3_600_000: return .range(.lastHour)
+            case 3 * 3_600_000: return .range(.last3Hours)
+            case 6 * 3_600_000: return .range(.last6Hours)
+            case 12 * 3_600_000: return .range(.last12Hours)
+            case 24 * 3_600_000: return .range(.last24Hours)
+            case 7 * 86_400_000: return .range(.last7Days)
+            default:
+                return .range(.custom(startMS: nowMS - durationMS, endMS: nowMS))
+            }
+        }
+
+        // Otherwise parse as a single jump instant ("14:22", "-45m", "yesterday 16:00", "now")
+        if let instant = parse(trimmed, nowMS: nowMS, calendar: calendar) {
+            return .instant(instant)
+        }
+        return nil
+    }
+
     public static func parse(_ raw: String, nowMS: Int64, calendar: Calendar = .current) -> Int64? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -130,6 +332,12 @@ public enum TimeInputParser {
         if lower == "yesterday" {
             let target = calendar.date(byAdding: .day, value: -1, to: nowDate) ?? nowDate
             return Int64((target.timeIntervalSince1970 * 1000).rounded())
+        }
+
+        // Grafana relative syntax: "now-30m", "now - 2h", "now-1d"
+        if lower.hasPrefix("now-") || lower.hasPrefix("now -") {
+            let afterNow = lower.dropFirst(3).trimmingCharacters(in: .whitespaces)
+            if let rel = parseRelative(afterNow, nowMS: nowMS) { return rel }
         }
 
         // Relative offsets: "-15m", "-2h", "-1d", "30m ago", "2 hours ago", "-90s"
@@ -153,8 +361,10 @@ public enum TimeInputParser {
 
         // Explicit ISO / date + time formats: "2026-12-24 14:30:00", "2026-12-24 14:30", "2026-12-24"
         let explicitFormats = [
-            "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd h:mma", "yyyy-MM-dd h:mm a", "yyyy-MM-dd",
-            "d MMM HH:mm", "MMM d HH:mm", "d MMM h:mma", "MMM d h:mma", "d MMM h:mm a", "MMM d h:mm a",
+            "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm",
+            "yyyy-MM-dd h:mma", "yyyy-MM-dd h:mm a", "yyyy-MM-dd",
+            "d MMM HH:mm:ss", "d MMM HH:mm", "MMM d HH:mm:ss", "MMM d HH:mm",
+            "d MMM h:mma", "MMM d h:mma", "d MMM h:mm a", "MMM d h:mm a",
             "MM/dd HH:mm", "dd/MM HH:mm",
         ]
         let formatter = DateFormatter()
@@ -182,6 +392,66 @@ public enum TimeInputParser {
             return todayMS
         }
         return nil
+    }
+
+    private static func splitRange(_ text: String) -> (String, String)? {
+        let separators = [" to ", " -> ", " → ", " – ", " — ", "..", " - ", "–", "—"]
+        for sep in separators {
+            if let range = text.range(of: sep, options: .caseInsensitive) {
+                let lhs = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+                let rhs = String(text[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+                if !lhs.isEmpty, !rhs.isEmpty { return (lhs, rhs) }
+            }
+        }
+        // Compact clock-to-clock range without spaces: "14:00-14:30"
+        if let dash = text.firstIndex(of: "-"), dash != text.startIndex {
+            let lhs = String(text[..<dash]).trimmingCharacters(in: .whitespaces)
+            let rhs = String(text[text.index(after: dash)...]).trimmingCharacters(in: .whitespaces)
+            if isBareClock(lhs.lowercased()), isBareClock(rhs.lowercased()) {
+                return (lhs, rhs)
+            }
+        }
+        return nil
+    }
+
+    private static func parseEndpoint(_ text: String, nowMS: Int64, calendar: Calendar) -> Int64? {
+        parse(text, nowMS: nowMS, calendar: calendar)
+    }
+
+    private static func isBareClock(_ lower: String) -> Bool {
+        parseClock(lower) != nil
+    }
+
+    private static func parseDurationRange(_ lower: String) -> Int64? {
+        var text = lower.trimmingCharacters(in: .whitespaces)
+        if text.hasPrefix("-") || text.hasSuffix(" ago") { return nil }
+        for prefix in ["last ", "past "] {
+            if text.hasPrefix(prefix) {
+                text = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+        var digits = ""
+        var unit = ""
+        for ch in text {
+            if ch.isNumber && unit.isEmpty {
+                digits.append(ch)
+            } else if !ch.isWhitespace {
+                unit.append(ch)
+            }
+        }
+        guard let amount = Int64(digits), amount > 0 else { return nil }
+        let unitMS: Int64
+        switch unit {
+        case "s", "sec", "secs", "second", "seconds": unitMS = 1_000
+        case "m", "min", "mins", "minute", "minutes": unitMS = 60_000
+        case "h", "hr", "hrs", "hour", "hours": unitMS = 3_600_000
+        case "d", "day", "days": unitMS = 86_400_000
+        case "w", "wk", "wks", "week", "weeks": unitMS = 7 * 86_400_000
+        default: return nil
+        }
+        let total = amount * unitMS
+        return total <= 90 * 86_400_000 ? total : nil
     }
 
     private static func parseRelative(_ lower: String, nowMS: Int64) -> Int64? {
