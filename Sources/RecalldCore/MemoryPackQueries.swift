@@ -311,30 +311,23 @@ extension SearchService {
         let needles = person.map { [$0] } ?? errorPatterns.map(\.needle)
         let like = needles.map { "o.body LIKE \(f.bind("%" + $0 + "%"))" }.joined(separator: " OR ")
         f.clauses.append("(\(like))")
-        // Sparse IDs favor primary-key probes. A person query has no secondary
-        // sort key, so preserve the original scan when tied times could affect its top 60.
-        var access = ""
-        if let ids = try sparseScreenIDs(db, needles: needles),
-            ids.count <= db.maximumStatementArgumentCount - f.count
-        {
-            let placeholders = String(repeating: "?,", count: ids.count).dropLast()
-            let bindings = StatementArguments(ids)
-            let tied =
-                try person != nil && ids.count > 1
-                && Int.fetchOne(
-                    db,
-                    sql: """
-                        SELECT 1 FROM text_observations WHERE id IN (\(placeholders))
-                        GROUP BY captured_at_ms HAVING count(*)>1 LIMIT 1
-                        """, arguments: bindings) != nil
-            if !tied {
-                // These anonymous parameters follow the numbered scope and LIKE bindings.
-                f.clauses.append("o.id IN (\(placeholders))")
-                f.arguments += bindings
-                access = "NOT INDEXED"
-            }
+        let candidates: [Int64]?
+        if let person {
+            let scoped = request.scope.apps != nil || request.args["bundle_id"] != nil
+            candidates = try sparsePersonIDs(db, person: person, filter: f, scoped: scoped)
+        } else {
+            candidates = try sparseScreenIDs(db, needles: needles)
         }
-        let order = person == nil ? "o.captured_at_ms DESC, o.id DESC" : "o.captured_at_ms DESC LIMIT 60"
+        var access = ""
+        if let ids = candidates, ids.count <= db.maximumStatementArgumentCount - f.count {
+            // These anonymous parameters follow the numbered scope and LIKE bindings.
+            let placeholders = String(repeating: "?,", count: ids.count).dropLast()
+            f.clauses.append("o.id IN (\(placeholders))")
+            f.arguments += StatementArguments(ids)
+            access = "NOT INDEXED"
+        }
+        let order =
+            person == nil ? "o.captured_at_ms DESC, o.id DESC" : "o.captured_at_ms DESC LIMIT \(personScreenLimit)"
         return try Row.fetchCursor(
             db,
             sql: """

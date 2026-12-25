@@ -55,6 +55,45 @@ extension PerformanceTests {
 }
 
 struct MentionParityTests {
+    @Test func personLimitUsesEligibleBodiesAndKeepsTiesAtTheBoundary() throws {
+        let archive = try PerfArchive.database { db in
+            try PerfArchive.text(db, count: 480)
+            // All 480 rows contain both trigrams, but the newest 120 fail the LIKE predicate.
+            try db.execute(
+                sql: """
+                    UPDATE text_observations SET body=CASE WHEN frame_id<=360 THEN 'Maya' ELSE 'May and aya' END;
+                    """)
+        }
+        try archive.write { db in
+            let args: Object = ["person": .string("Maya")]
+            let visible = try PerfArchive.request(db, .personTimeline, args: args)
+            let scoped = try PerfArchive.request(
+                db, .personTimeline, args: args, scope: Scope(apps: ["app.1", "app.3"]))
+            let original = try mentions(db, visible, baseline: true)
+            let scopedOriginal = try mentions(db, scoped, baseline: true)
+            #expect(try SearchService.sparseScreenIDs(db, needles: ["Maya"])?.count == 480)
+            #expect(original.map { $0["frame_id"] as Int } == Array((301...360).reversed()))
+            #expect(scopedOriginal.map { $0["frame_id"] as Int } == Array((211...270).reversed()))
+            #expect(try mentions(db, visible, baseline: false) == original)
+            #expect(try mentions(db, scoped, baseline: false) == scopedOriginal)
+            // Rows 60 and 61 share a time. Then a clock jump ties an old ID with the newest.
+            for sql in [
+                "UPDATE text_observations SET captured_at_ms=captured_at_ms+2000 WHERE frame_id IN (210,300)",
+                """
+                UPDATE text_observations SET captured_at_ms=(
+                    SELECT captured_at_ms FROM text_observations WHERE frame_id=360
+                ) WHERE frame_id=1
+                """,
+            ] {
+                try db.execute(sql: sql)
+                for request in [visible, scoped] {
+                    let rows = try mentions(db, request, baseline: true)
+                    #expect(try mentions(db, request, baseline: false) == rows)
+                }
+            }
+        }
+    }
+
     @Test func candidateIDsFollowScopeAndSnapshotBindingsAtTheDensityCutoff() throws {
         let archive = try PerfArchive.database { db in
             try PerfArchive.text(db, count: 540)

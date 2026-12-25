@@ -19,9 +19,12 @@ private enum LiteralQuery {
 }
 
 extension SearchService {
+    static let personScreenLimit = 60
+    private static let sparseLimit = 512
+
     /// Necessary conditions for LIKE, never sufficient ones. A wildcard or a short
     /// alternative must not eliminate a true hit from any branch of the disjunction.
-    static func sparseScreenIDs(_ db: Database, needles: [String]) throws -> [Int64]? {
+    private static func mentionMatch(_ needles: [String]) -> String? {
         var groups: [String] = []
         for needle in needles {
             // LIKE matches the supplied scalar sequence. Do not normalize away a mixed form.
@@ -31,14 +34,51 @@ extension SearchService {
             else { return nil }
             groups.append(LiteralQuery.trigrams(String(String.UnicodeScalarView(literal))))
         }
-        guard !groups.isEmpty else { return nil }
+        return groups.isEmpty ? nil : groups.joined(separator: " OR ")
+    }
+
+    static func sparseScreenIDs(_ db: Database, needles: [String]) throws -> [Int64]? {
+        guard let match = mentionMatch(needles) else { return nil }
         // A 0.1% match rate still leaves hundreds of hits on a long archive.
         // Stop after one extra row to bound the overhead of dense terms.
-        let limit = 512
         let ids = try Int64.fetchAll(
             db, sql: "SELECT rowid FROM text_literal_fts WHERE text_literal_fts MATCH ? LIMIT ?",
-            arguments: [groups.joined(separator: " OR "), limit + 1])
-        return ids.count <= limit ? ids : nil
+            arguments: [match, sparseLimit + 1])
+        return ids.count <= sparseLimit ? ids : nil
+    }
+
+    static func sparsePersonIDs(_ db: Database, person: String, filter: Filter, scoped: Bool) throws -> [Int64]? {
+        guard let match = mentionMatch([person]) else { return nil }
+        let count =
+            try Int.fetchOne(
+                db,
+                sql: """
+                    SELECT count(*) FROM (
+                        SELECT rowid FROM text_literal_fts WHERE text_literal_fts MATCH ? LIMIT ?
+                    )
+                    """, arguments: [match, sparseLimit + 1]) ?? 0
+        guard count <= sparseLimit else { return nil }
+        guard count > 0 else { return [] }
+
+        // If every hit fits, defer all filters to the final query. Otherwise apply every
+        // predicate before clipping, including LIKE since trigrams can give false positives.
+        let clip = count > personScreenLimit
+        let f = clip ? filter : Filter()
+        guard f.count < db.maximumStatementArgumentCount else { return nil }
+        let apps = clip && scoped ? "CROSS JOIN apps a ON a.id=o.app_id" : ""
+        // The original ORDER BY has no tiebreaker. A tied group in the first 60
+        // (even across the cutoff) must use the original scan to retain its order.
+        let ids = try Int64?.fetchAll(
+            db,
+            sql: """
+                SELECT CASE WHEN count(*)=1 THEN min(o.id) END
+                FROM text_literal_fts CROSS JOIN text_observations o ON o.id=text_literal_fts.rowid
+                \(apps)
+                WHERE \(f.sql) AND text_literal_fts MATCH ?
+                GROUP BY o.captured_at_ms ORDER BY o.captured_at_ms DESC LIMIT \(personScreenLimit)
+                """, arguments: f.arguments + [match])
+        guard !ids.contains(nil) else { return nil }
+        return ids.compactMap { $0 }
     }
 }
 
