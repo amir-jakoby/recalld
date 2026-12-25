@@ -101,7 +101,8 @@ Media is persisted first; text extraction runs asynchronously so capture never s
    - Captures the **active display at native pixel dimensions** (default `0.5 fps`, adaptive ceiling `1.0 fps`, explicit `queueDepth = 3`).
    - Uses `SCStreamFrameInfo.status` (`.complete` vs `.idle`) and `.dirtyRects` to skip static frames with zero custom Metal diff shader in Phase 1.
    - `SCContentFilter` excludes only `Recalld.app` itself by default (plus any user-configured `capture_exclusions`). Avoid `exceptingWindows` patterns that accidentally re-include excluded apps.
-   - A checked sample adoption and plane copy release the capture pool promptly. The live ring retains up to 16 independent pixel buffers.
+   - A checked sample adoption and plane copy release the capture pool promptly. The live ring defaults to three independent pixel buffers. The indexer remembers frame IDs so the comparison cache does not pin additional full-size surfaces.
+   - Live OCR compares matching segment and Hebrew hints first. Byte-identical planes with identical image metadata can skip conversion. A large luma change admits a frame directly. Smaller changes use the existing visual fingerprint thresholds. A missing baseline admits the frame for OCR.
 2. **Hardware VideoToolbox HEVC (`VTCompressionSession`):**
    - Explicitly requires hardware acceleration (`kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder`); falls back to `StillStore` (HEIC, then PNG if ImageIO lacks an HEIC encoder).
    - Uses **`kVTCompressionPropertyKey_Quality = 0.5`** (configurable). Do **not** rely on default bitrate control (bloats 4.7× over 2s gaps) or `kVTCompressionPropertyKey_ConstantQualityFactor` (confirmed no-op on M3 Max macOS 27.0 hardware encoder).
@@ -112,6 +113,7 @@ Media is persisted first; text extraction runs asynchronously so capture never s
    - **Seal on idle:** Seal the open chunk after **30 s** with no new frames, and immediately on system sleep or screen lock.
    - **Startup reconciliation:** On launch, inspect any `media_chunks` row with `status = 'open'`, probe decodable samples (never trusting unfinalized container header frame counts), mark complete prefixes `recovered`, remove/quarantine invalid trailing frame references, and record a `capture_gaps` row for the crash interval.
 4. **Thumbnails & Scrubbing:**
+   - The HEVC writer reuses a VideoToolbox transfer session to scale large NV12 frames before making the preview image. Odd output heights use a thumbnail-sized BGRA destination. An unsupported transfer falls back to the original image resize.
    - Persist one **480-px JPEG thumbnail** (~25 KB, 0.8 ms decode) per sync frame inside `media/thumbs.db` (counted against the 40 GB media budget and evicted alongside its parent chunk).
    - Interactive scrubbing uses our own **`VTDecompressionSession`** (async prefix decode with `_DoNotOutputFrame`, bounded decoded-GOP quarter-resolution texture cache, plus an in-memory ring of recent live frames). `AVAssetImageGenerator` (with both tolerances set to `.zero`) is used only for `get_screenshot` and temporary Weekend 1 settle fallback.
 
@@ -193,6 +195,8 @@ Apple Vision on macOS 27.0 lacks Hebrew support. The three tiers run on differen
 Promoted into **Day-1 Phase 1B** so SOTA English + Hebrew + Hebrish meeting transcription ships alongside visual recall:
 
 - **Decoupled capture:** Core Audio Process Taps (`AudioHardwareCreateProcessTap`, `CATapDescription` with macOS 26+ `bundleIDs` / `isProcessRestoreEnabled`, `kAudioSubTapDriftCompensationKey`) under `NSAudioCaptureUsageDescription` ("System Audio Recording Only").
+- **System output demand.** Start the graph to verify access. Observe the HAL process list and per-process output state. After a quiet startup check at 250 ms or a 15 s cooldown after playback, stop the IOProc and packet drain while retaining the prepared graph. External output and meetings resume it. Unknown output state keeps capture running. A process that starts audio while parked depends on HAL notification and device startup latency.
+- **Ambient silence.** Outside a meeting, start an AAC segment on any nonzero sample and seal it after three seconds of digital silence. The `systemIdle` event seals the ambient track. Rewind ages the parked interval on the next read or packet. Meeting tracks retain silence.
 - **Meeting-triggered or manual mic:** Open the microphone only when `kAudioProcessPropertyIsRunningInput` indicates another app is using the mic (or on manual user toggle) — no permanent orange mic dot.
 - **Real-time audio safety:** Non-capturing C `IOProc` writing into a preallocated lock-free ring buffer (zero Swift ARC, locks, logging, or actor hops). Full teardown & rebuild on default-device or sample-rate changes; silent-buffer detector surfaced in menu bar & `doctor`.
 - **Separate tracks & storage:** Persist compressed **Mic** and **System** AAC tracks (~32 kbps ≈ 14 MB/ch-hr, counted in 40 GB media budget, evicted last) with monotonic host-time anchors and discontinuity tracking so VAD silence skipping never breaks timeline sync.
