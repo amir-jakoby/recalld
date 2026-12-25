@@ -136,6 +136,7 @@ public struct DatabaseStore: Sendable {
         migrator.registerMigration("v5") { try $0.execute(sql: Schema.v5) }
         migrator.registerMigration("v6") { try $0.execute(sql: Schema.v6) }
         migrator.registerMigration("v7") { try $0.execute(sql: Schema.v7) }
+        migrator.registerMigration("v8") { try $0.execute(sql: Schema.v8) }
         return migrator
     }
 }

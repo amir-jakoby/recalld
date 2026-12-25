@@ -548,4 +548,16 @@ enum Schema {
         CREATE INDEX idx_semantic_vectors_kind
             ON semantic_vectors (item_kind, item_id);
         """#
+
+    static let v8 = #"""
+
+        -- recalld Reference SQLite Schema (v8, archive access paths and queue totals)
+        -- Both queues start at the newest chunk and decode forwards within each GOP.
+        CREATE INDEX idx_frames_pending_forward
+            ON frames(media_chunk_id DESC, coalesce(preceding_sync_idx, 0) ASC, frame_index ASC)
+            WHERE ocr_status='pending';
+        CREATE INDEX idx_frames_pending_reverse
+            ON frames(media_chunk_id DESC, coalesce(preceding_sync_idx, 0) DESC, frame_index ASC)
+            WHERE ocr_status='pending';
+        """#
 }
