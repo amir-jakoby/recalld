@@ -1239,9 +1239,13 @@ actor ArchiveIndexer {
     }
 
     static func publishLabels(_ db: Database, _ labels: [Int64: String]) throws {
+        // Hint-only attribution stays pending until the model arrives. Avoid
+        // rewriting both FTS indexes on each pass when the label is unchanged.
+        guard !labels.isEmpty else { return }
+        let update = try db.makeStatement(
+            sql: "UPDATE transcript_chunks SET speaker_label=?1 WHERE id=?2 AND speaker_label IS NOT ?1")
         for (chunkID, label) in labels {
-            try db.execute(
-                sql: "UPDATE transcript_chunks SET speaker_label=? WHERE id=?", arguments: [label, chunkID])
+            try update.execute(arguments: [label, chunkID])
         }
     }
 

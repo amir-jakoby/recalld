@@ -51,21 +51,27 @@ extension PerformanceTests {
 struct SpeakerPublicationParityTests {
     @Test func pendingReattributionPreservesWordsAndLiteralIndexes() throws {
         let queue = try PerfArchive.database { try labelFixture($0, count: 3) }
-        try queue.write { db in
-            func checkIndexes() throws {
-                for table in ["transcript_words_fts", "transcript_literal_fts"] {
-                    try db.execute(sql: "INSERT INTO \(table)(\(table),rank) VALUES('integrity-check',1)")
-                }
+        func checkIndexes(_ db: Database) throws {
+            for table in ["transcript_words_fts", "transcript_literal_fts"] {
+                try db.execute(sql: "INSERT INTO \(table)(\(table),rank) VALUES('integrity-check',1)")
             }
+        }
+        try queue.write { db in
             try ArchiveIndexer.publishLabels(db, [1: "Speaker 1", 2: "Maya", 3: "מאיה"])
-            try checkIndexes()
+            try checkIndexes(db)
             try db.execute(sql: "UPDATE transcript_chunks SET text='Updated מילים' WHERE id=1")
+        }
+        // Commit the correction first. FTS5 can flush its pending index pages
+        // at the next statement boundary, even if that statement changes no rows.
+        try queue.write { db in
+            let changes = db.totalChangesCount
             try ArchiveIndexer.publishLabels(db, [1: "Speaker 1", 2: "Maya", 3: "מאיה"])
-            try checkIndexes()
+            #expect(db.totalChangesCount == changes)
+            try checkIndexes(db)
             #expect(try String.fetchOne(db, sql: "SELECT diarization_status FROM meetings") == "pending")
             // The model can still replace the hint-derived labels later.
             try ArchiveIndexer.publishLabels(db, [1: "new", 2: "רון", 3: "Maya"])
-            try checkIndexes()
+            try checkIndexes(db)
             let labels = try String.fetchAll(db, sql: "SELECT speaker_label FROM transcript_chunks ORDER BY id")
             #expect(labels == ["new", "רון", "Maya"])
             #expect(try String.fetchOne(db, sql: "SELECT text FROM transcript_chunks WHERE id=1") == "Updated מילים")
