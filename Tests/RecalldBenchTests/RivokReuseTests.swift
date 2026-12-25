@@ -96,6 +96,7 @@ private func recognizer(bytes: Int) throws -> RivokOCR {
 extension PerformanceTests {
     @Test(.enabled(if: models.rivokReady, "Set RECALLD_PERF_MODELS to the locally provisioned models directory"))
     func rivokReuse() throws {
+        defer { Bench.resources("rivokReuse") }
         let screen = try SyntheticScreen()
         let old = try recognizer(bytes: 0)
         for reused in [0, 50, 90, 98] {

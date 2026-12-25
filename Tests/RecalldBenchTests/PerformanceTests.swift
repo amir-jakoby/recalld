@@ -11,6 +11,21 @@ import Testing
 struct PerformanceTests {}
 
 enum Bench {
+    static let stress = ProcessInfo.processInfo.environment["RECALLD_PERF_STRESS"] == "1"
+
+    /// Process high-water RSS and live allocator counts sampled outside timing.
+    /// These describe the entire benchmark process, including both variants.
+    static func resources(_ name: String) {
+        var reading = rusage()
+        guard getrusage(RUSAGE_SELF, &reading) == 0 else { return }
+        var heap = malloc_statistics_t()
+        malloc_zone_statistics(nil, &heap)
+        let process = ProcessInfo.processInfo
+        print(
+            "RESOURCE \(name) maxrss=\(reading.ru_maxrss) blocks=\(heap.blocks_in_use) heap_inuse=\(heap.size_in_use)"
+                + " thermal=\(process.thermalState.rawValue) low_power=\(process.isLowPowerModeEnabled)")
+    }
+
     struct Instant {
         let cpu = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)
         let wall = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
@@ -36,17 +51,23 @@ enum Bench {
             let sorted = wall.sorted()
             let n = sorted.count
             let p95 = (95 * n + 99) / 100 - 1
-            return "median_ns=\(sorted[n / 2]) p95_ns=\(sorted[p95]) cpu_ns=\(cpu.sorted()[n / 2])"
+            func median(_ values: [UInt64]) -> UInt64 {
+                let lower = values[(n - 1) / 2]
+                return lower + (values[n / 2] - lower) / 2
+            }
+            return "median_ns=\(median(sorted)) p95_ns=\(sorted[p95]) cpu_ns=\(median(cpu.sorted()))"
         }
     }
 
     /// Compare full results outside the timed regions, including all six warm-up calls.
     static func compare<T: Equatable>(
-        _ name: String, before: () throws -> T, after: () throws -> T
+        _ name: String, samples: Int = 21, prepare: (Int) throws -> Void = { _ in },
+        before: () throws -> T, after: () throws -> T
     ) throws {
         var old = Times()
         var new = Times()
-        for i in -3..<21 {
+        for i in -3..<samples {
+            try prepare(i + 3)
             if i == 0 {
                 old = Times()
                 new = Times()
@@ -62,7 +83,8 @@ enum Bench {
             }
             try #require(lhs == rhs, "Parity failed for \(name), round \(i)")
         }
-        print("BENCH \(name) n=21 before \(old.summary) after \(new.summary)")
+        print("BENCH \(name) n=\(samples) before \(old.summary) after \(new.summary)")
+        resources(name)
     }
 }
 
