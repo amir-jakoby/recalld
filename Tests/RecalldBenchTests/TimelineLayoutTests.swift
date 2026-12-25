@@ -84,6 +84,21 @@ extension PerformanceTests {
             try Bench.compare(
                 "layout-\(count)", before: { geometry(layout, data, now: end, baseline: true) },
                 after: { geometry(layout, data, now: end, baseline: false) })
+            if Bench.stress {
+                var tick = layout
+                var now = end
+                try Bench.compare(
+                    "layout-motion-\(count)", samples: 7_200,
+                    prepare: { i in
+                        let phase = Double(i % 720) / 720
+                        now = end + Int64(i) * 1_000 / 120
+                        tick = TimelineLayout(
+                            centerMS: Double(end) * (0.1 + 0.8 * phase),
+                            secondsPerPoint: Double(count) / 200 * (0.1 + phase * 2), width: 2_000)
+                    },
+                    before: { geometry(tick, data, now: now, baseline: true) },
+                    after: { geometry(tick, data, now: now, baseline: false) })
+            }
         }
     }
 }

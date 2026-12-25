@@ -1,3 +1,4 @@
+import Foundation
 import GRDB
 import Testing
 
@@ -80,5 +81,44 @@ struct TimePickerParityTests {
             let expected = try previousSummary(db, all)
             #expect(try HUDArchive.rangeSummary(db, all) == expected)
         }
+    }
+}
+
+extension PerformanceTests {
+    @Test(.enabled(if: Bench.stress)) func pickerEdits() throws {
+        // This interval crosses the autumn DST transition in New York.
+        let epoch: Int64 = 1_699_056_000_000
+        let shift = PerfArchive.epoch - epoch
+        func seed(_ db: Database) throws {
+            try PerfArchive.frames(db, pending: 0, perSegment: 6)
+            try db.execute(
+                sql: """
+                    UPDATE frames SET captured_at_ms=captured_at_ms-\(shift);
+                    UPDATE segments SET started_at_ms=started_at_ms-\(shift),ended_at_ms=ended_at_ms-\(shift);
+                    INSERT INTO meetings(started_at_ms,ended_at_ms) VALUES(\(epoch),\(epoch+3_600_000));
+                    """)
+        }
+        let old = try PerfArchive.database(v7: true, seed: seed)
+        let new = try PerfArchive.database(seed: seed)
+        let zones = try ["America/New_York", "Asia/Jerusalem", "UTC"].map { try #require(TimeZone(identifier: $0)) }
+        let presets = TimeRangeFilter.presets
+        var range = epoch...epoch
+        func edit(_ i: Int) {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = zones[i / presets.count % zones.count]
+            let now = epoch + Int64(i * 534_324)
+            var filter = presets[i % presets.count]
+            switch i / presets.count / zones.count % 4 {
+            case 1: filter = filter.shifted(byWindows: -1, nowMS: now, calendar: calendar)
+            case 2: filter = filter.zoomedOut(nowMS: now, calendar: calendar)
+            case 3: filter = .custom(startMS: now + 500, endMS: now - 3_600_000)
+            default: break
+            }
+            range = filter.resolvedBounds(nowMS: now, calendar: calendar) ?? epoch...now
+        }
+        try Bench.compare(
+            "picker-edits", samples: 500, prepare: edit,
+            before: { try old.read { try previousSummary($0, range) } },
+            after: { try new.read { try HUDArchive.rangeSummary($0, range) } })
     }
 }
