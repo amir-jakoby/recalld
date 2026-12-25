@@ -26,10 +26,14 @@ actor ArchiveIndexer {
     private let pictureStartDelay: Duration
     private let audioStartDelay: Duration
     private let deduplicatePictures: Bool
-    private var lastVisual: VisualFingerprint?
-    // Resolve through the three-frame ring. Never pin a fourth full-size snapshot.
-    private var lastVisualFrameID: Int64?
-    private var segmentVisuals: [Int64: (timeMS: Int64, fp: VisualFingerprint)] = [:]
+    private struct VisualBaseline {
+        var frameID: Int64
+        let timeMS: Int64
+        let hebrew: Bool
+        var fingerprint: VisualFingerprint?
+    }
+
+    private var segmentVisuals: [Int64: VisualBaseline] = [:]
     private var appLumaLRU: [String: [(timeMS: Int64, grid: LumaGrid)]] = [:]
     private var windowHebrewState: [String: (lastProbeMS: Int64, confirmedHe: Bool)] = [:]
     private var parentObservations: [String: [TextSource: Observation]] = [:]
@@ -282,27 +286,57 @@ actor ArchiveIndexer {
         }
     }
 
-    private func isDuplicateFrame(_ job: ImageJob, fingerprint: VisualFingerprint?) -> Bool {
-        guard let fingerprint else { return false }
-        if let lastVisual, lastVisual.matches(fingerprint) { return true }
-        guard let prevForSegment = segmentVisuals[job.segmentID] else { return false }
-        let ratio = prevForSegment.fp.changedRatio(against: fingerprint)
-        let dt = abs(job.capturedAtMS - prevForSegment.timeMS)
-        if prevForSegment.fp.matches(fingerprint) || (ratio < 0.015 && dt < 45_000) { return true }
-        if Self.videoCallBundles.contains(job.bundleID), dt < 30_000, ratio < 0.14 { return true }
-        return false
-    }
-
-    private func rememberVisual(_ job: ImageJob, fingerprint: VisualFingerprint?) {
-        guard let fingerprint else { return }
-        lastVisual = fingerprint
-        lastVisualFrameID = job.id
-        if segmentVisuals.count >= 24 && segmentVisuals[job.segmentID] == nil {
-            if let oldestKey = segmentVisuals.min(by: { $0.value.timeMS < $1.value.timeMS })?.key {
-                segmentVisuals.removeValue(forKey: oldestKey)
+    /// Only retain an ID for a new live segment. The first frame always needs OCR and drawing
+    /// the full image just to produce a comparison that may never happen pins large providers.
+    private func isDuplicateFrame(_ job: ImageJob, image: CGImage, live: LiveFrameRing.Snapshot?) -> Bool {
+        guard deduplicatePictures else { return false }
+        let segment = job.segmentID
+        let hebrew = job.hints.needsHebrew
+        var next = VisualBaseline(frameID: job.id, timeMS: job.capturedAtMS, hebrew: hebrew)
+        let previous = segmentVisuals[segment]
+        let prior = previous.flatMap { frames.snapshot(id: $0.frameID) }
+        // Luma can admit a changed frame. It must never suppress OCR on its own.
+        let majorChange: Bool
+        if let live, let prior, live.pixels.pixelFormatType == prior.pixels.pixelFormatType,
+            live.pixels.pixelFormatType.rawValue == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            let lhs = LumaGrid(pixelBuffer: live.pixels),
+            let rhs = LumaGrid(pixelBuffer: prior.pixels)
+        {
+            majorChange = lhs.diff(against: rhs).changedRatio > 0.25
+        } else {
+            majorChange = false
+        }
+        if live == nil || (previous != nil && !majorChange) {
+            next.fingerprint = VisualFingerprint(image: image, segmentID: segment, hebrewHint: hebrew)
+        }
+        if let previous, previous.frameID != job.id, previous.hebrew == hebrew, let current = next.fingerprint {
+            // An expired live baseline is a cache miss. Admit the frame instead of guessing.
+            let baseline =
+                previous.fingerprint
+                ?? prior.flatMap { snapshot in
+                    autoreleasepool {
+                        guard let source = try? snapshot.pixels.cgImage() else { return nil }
+                        return VisualFingerprint(image: source, segmentID: segment, hebrewHint: hebrew)
+                    }
+                }
+            if let baseline {
+                let ratio = baseline.changedRatio(against: current)
+                let dt = abs(job.capturedAtMS - previous.timeMS)
+                if baseline.matches(current) || (ratio < 0.015 && dt < 45_000)
+                    || (Self.videoCallBundles.contains(job.bundleID) && dt < 30_000 && ratio < 0.14)
+                {
+                    segmentVisuals[segment]?.fingerprint = baseline
+                    return true
+                }
             }
         }
-        segmentVisuals[job.segmentID] = (job.capturedAtMS, fingerprint)
+        if segmentVisuals.count >= 24 && previous == nil,
+            let oldest = segmentVisuals.min(by: { $0.value.timeMS < $1.value.timeMS })?.key
+        {
+            segmentVisuals.removeValue(forKey: oldest)
+        }
+        segmentVisuals[segment] = next
+        return false
     }
 
     private func runPictures() async {
@@ -360,19 +394,19 @@ actor ArchiveIndexer {
 
                 var skipped: [(id: Int64, hebrew: Bool)] = []
                 var failedIDs: [Int64] = []
-                var readyForOCR: [(job: ImageJob, image: CGImage, fingerprint: VisualFingerprint?)] = []
+                var readyForOCR: [(job: ImageJob, image: CGImage)] = []
                 let maxConcurrentOCR = fastCatchUp ? 2 : 1
 
                 for job in jobs {
                     guard picturesActive && !Task.isCancelled else { break }
                     let image: CGImage
-                    if let live = frames.snapshot(id: job.id) {
-                        if deduplicatePictures, let lastVisual, lastVisual.segmentID == job.segmentID,
-                            lastVisual.hebrewHint == job.hints.needsHebrew, let lastVisualFrameID,
-                            lastVisualFrameID != job.id, let prior = frames.snapshot(id: lastVisualFrameID),
-                            live.pixels.sameImage(as: prior.pixels)
+                    let live = frames.snapshot(id: job.id)
+                    if let live {
+                        if deduplicatePictures, let previous = segmentVisuals[job.segmentID],
+                            previous.hebrew == job.hints.needsHebrew, previous.frameID != job.id,
+                            let prior = frames.snapshot(id: previous.frameID), live.pixels.sameImage(as: prior.pixels)
                         {
-                            self.lastVisualFrameID = job.id
+                            segmentVisuals[job.segmentID]?.frameID = job.id
                             skipped.append((job.id, job.hints.needsHebrew))
                             continue
                         }
@@ -396,18 +430,11 @@ actor ArchiveIndexer {
                             continue
                         }
                     }
-                    let fingerprint =
-                        deduplicatePictures
-                        ? VisualFingerprint(image: image, segmentID: job.segmentID, hebrewHint: job.hints.needsHebrew)
-                        : nil
-                    if isDuplicateFrame(job, fingerprint: fingerprint) {
+                    if isDuplicateFrame(job, image: image, live: live) {
                         skipped.append((job.id, job.hints.needsHebrew))
                         continue
                     }
-                    // Update dedup baseline immediately so subsequent frames in the same GOP
-                    // compare against this queued keyframe and skip without waiting for OCR.
-                    rememberVisual(job, fingerprint: fingerprint)
-                    readyForOCR.append((job, image, fingerprint))
+                    readyForOCR.append((job, image))
                     if readyForOCR.count >= maxConcurrentOCR { break }
                 }
 
@@ -437,7 +464,7 @@ actor ArchiveIndexer {
                 }
 
                 let workBatch = readyForOCR
-                let outcomes: [(job: ImageJob, fingerprint: VisualFingerprint?, extraction: OCRExtraction)] = await {
+                let outcomes: [(job: ImageJob, extraction: OCRExtraction)] = await {
                     await waitForAudioPriority()
                     guard picturesActive && !Task.isCancelled else { return [] }
                     await inferenceGate.enter()
@@ -446,21 +473,21 @@ actor ArchiveIndexer {
                     if workBatch.count == 1 {
                         let first = workBatch[0]
                         return [
-                            (first.job, first.fingerprint, await ocr.recognize(first.image, hints: first.job.hints))
+                            (first.job, await ocr.recognize(first.image, hints: first.job.hints))
                         ]
                     }
                     return await withTaskGroup(
-                        of: (Int, ImageJob, VisualFingerprint?, OCRExtraction).self
+                        of: (Int, ImageJob, OCRExtraction).self
                     ) { group in
                         for (idx, item) in workBatch.enumerated() {
                             group.addTask(priority: .utility) { [ocr] in
                                 let ext = await ocr.recognize(item.image, hints: item.job.hints)
-                                return (idx, item.job, item.fingerprint, ext)
+                                return (idx, item.job, ext)
                             }
                         }
-                        var collected: [(Int, ImageJob, VisualFingerprint?, OCRExtraction)] = []
+                        var collected: [(Int, ImageJob, OCRExtraction)] = []
                         for await r in group { collected.append(r) }
-                        return collected.sorted { $0.0 < $1.0 }.map { ($0.1, $0.2, $0.3) }
+                        return collected.sorted { $0.0 < $1.0 }.map { ($0.1, $0.2) }
                     }
                 }()
 

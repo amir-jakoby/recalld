@@ -100,6 +100,27 @@ struct VisualTests {
         #expect(MacCallWindowCapturer.needsWindowScan([info], candidates: candidates))
     }
 
+    @Test func liveDedupKeepsNewSegmentsAndHebrewWork() async throws {
+        let store = try captureStore()
+        let frames = LiveFrameRing()
+        let ocr = ReplayOCR()
+        let indexer = ArchiveIndexer(
+            store: store, frames: frames, ocr: ocr, speech: ReplaySpeech(), deduplicatePictures: true)
+        let writer = HEVCChunkWriter(store: store)
+        await indexer.setEnabled(true)
+        for index in 0..<6 {
+            let pixels = try capturePixels(yuv: true)
+            let input = captureFrame(Int64(index), pixels: pixels, bundle: index == 5 ? "test.second" : "test.first")
+            let result = try await writer.append(frame: input.frame, pixels: pixels, hebrewHint: index >= 4)
+            frames.insert(input, id: result.id)
+            await indexer.schedulePictures()
+            await indexer.waitUntilIdle()
+        }
+        try await writer.seal()
+        #expect(await ocr.calls == [false, true, true])
+        await indexer.setEnabled(false)
+    }
+
     @Test func liveRingEvictionAndLatest() throws {
         let pixels = try capturePixels()
         let ring = LiveFrameRing()
