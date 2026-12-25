@@ -55,7 +55,8 @@ enum Bench {
                 let lower = values[(n - 1) / 2]
                 return lower + (values[n / 2] - lower) / 2
             }
-            return "median_ns=\(median(sorted)) p95_ns=\(sorted[p95]) cpu_ns=\(median(cpu.sorted()))"
+            let tail = n >= 100 ? " p99_ns=\(sorted[(99 * n + 99) / 100 - 1])" : ""
+            return "median_ns=\(median(sorted)) p95_ns=\(sorted[p95]) cpu_ns=\(median(cpu.sorted()))\(tail)"
         }
     }
 
@@ -126,5 +127,14 @@ enum PerfArchive {
                     i%450,i%450*2000000000,i%30=0,i%450/30*30,3456,2234,2,
                     CASE WHEN i<\(count-pending) THEN 'done' ELSE 'pending' END FROM n;
                 """)
+    }
+}
+
+struct BenchmarkSummaryTests {
+    @Test func nearestRankUsesSortedSamplesAndReportsTailsOnlyForLongRuns() {
+        let short = Bench.Times(wall: Array((1...21).reversed()), cpu: Array(101...121))
+        #expect(short.summary == "median_ns=11 p95_ns=20 cpu_ns=111")
+        let long = Bench.Times(wall: Array((1...720).reversed()), cpu: Array(101...820))
+        #expect(long.summary == "median_ns=360 p95_ns=684 cpu_ns=460 p99_ns=713")
     }
 }
