@@ -4,11 +4,22 @@ import GRDB
 extension SearchService {
     static func statusTimes(_ db: Database, _ request: Request) throws -> Row? {
         let f = request.filter(time: "r.captured_at_ms", app: "a.bundle_id")
+        // Independent extrema permit two index seeks. Keep both authorization joins
+        // and use the same numbered parameters in both halves of the statement.
+        let source = """
+            FROM frames r JOIN segments s ON s.id=r.segment_id JOIN apps a ON a.id=s.app_id WHERE \(f.sql)
+            """
+        // A bundle filter can drive the join from apps, making one aggregation cheaper.
+        if request.scope.apps != nil || request.args["bundle_id"] != nil {
+            return try Row.fetchOne(
+                db, sql: "SELECT min(r.captured_at_ms) AS first,max(r.captured_at_ms) AS last \(source)",
+                arguments: f.arguments)
+        }
         return try Row.fetchOne(
             db,
             sql: """
-                SELECT min(r.captured_at_ms) AS first,max(r.captured_at_ms) AS last FROM frames r
-                JOIN segments s ON s.id=r.segment_id JOIN apps a ON a.id=s.app_id WHERE \(f.sql)
+                SELECT (SELECT min(r.captured_at_ms) \(source)) AS first,
+                       (SELECT max(r.captured_at_ms) \(source)) AS last
                 """, arguments: f.arguments)
     }
 

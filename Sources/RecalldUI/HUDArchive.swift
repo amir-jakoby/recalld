@@ -705,7 +705,8 @@ public struct HUDArchive: HUDDataSource {
             db,
             sql: """
                 SELECT min(lo) AS lo,max(hi) AS hi FROM (
-                  SELECT min(captured_at_ms) AS lo,max(captured_at_ms) AS hi FROM frames
+                  SELECT (SELECT min(captured_at_ms) FROM frames) AS lo,
+                         (SELECT max(captured_at_ms) FROM frames) AS hi
                   UNION ALL SELECT min(started_at_ms),max(coalesce(ended_at_ms,started_at_ms)) FROM meetings)
                 """)
         var bounds: ClosedRange<Int64>?
