@@ -227,7 +227,7 @@ flowchart LR
     HUD["AppKit HUD (⌥⇧Space)<br/>Scrub · Live Text · Dual View<br/>Speaker Rename"]
   end
 
-  subgraph Store["Local .noindex Archive (SQLite WAL · Schema v7)"]
+  subgraph Store["Local .noindex Archive (SQLite WAL · Schema v8)"]
     DB[("recalld.db<br/>FTS5 + Compact Trigram<br/>RCL1 Boxes + Vectors")]
     MEDIA[("media/<br/>HEVC · AAC · thumbs.db")]
   end
@@ -307,6 +307,14 @@ shellcheck scripts/*.sh
 
 # TLA+ model checking (7 specs) + 5 Swift trace checks (requires Java 21 + tla2tools.jar)
 ./scripts/check-formal.sh
+```
+
+### Performance comparisons
+
+See [Release benchmarks](docs/PERFORMANCE.md) for model setup, larger sweeps and the timing methodology.
+
+```bash
+RECALLD_HOME="$(mktemp -d)" RECALLD_PERF_BENCH=1 swift test -c release --filter PerformanceTests
 ```
 
 ### Replay & Diagnostics CLI Smoke Test
