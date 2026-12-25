@@ -15,14 +15,28 @@ done
 if [[ $config == release ]]; then
     dir_config=Release
     opt_flag=-O
+    prime_flags=(-c release --manifest-cache local)
     build_flags=(-c release --manifest-cache local -Xswiftc -no-whole-module-optimization)
 else
     dir_config=Debug
     opt_flag=-Onone
+    prime_flags=()
     build_flags=(-c debug --manifest-cache local)
 fi
-if [[ ${SWIFTPM_DISABLE_SANDBOX:-0} == 1 ]]; then build_flags+=(--disable-sandbox); fi
-swift build "${build_flags[@]}"
+if [[ ${SWIFTPM_DISABLE_SANDBOX:-0} == 1 ]]; then
+    build_flags+=(--disable-sandbox)
+    if [[ ${#prime_flags[@]} -gt 0 ]]; then prime_flags+=(--disable-sandbox); fi
+fi
+if ! swift build "${build_flags[@]}"; then
+    if [[ ${#prime_flags[@]} -gt 0 ]]; then
+        # SwiftPM 6.4 SwiftBuild can miss *-primary.d on a cold Release cache when
+        # -no-whole-module-optimization overrides -whole-module-optimization; prime once and retry.
+        swift build "${prime_flags[@]}"
+        swift build "${build_flags[@]}"
+    else
+        exit 1
+    fi
+fi
 bin=$(swift build "${build_flags[@]}" --show-bin-path)
 inter=.build/out/Intermediates.noindex
 objects=$inter/recalld.build/$dir_config
