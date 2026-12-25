@@ -2,6 +2,43 @@ import Foundation
 import GRDB
 import SQLite3
 
+private enum LiteralQuery {
+    // FTS5 treats each quote as syntax even when a combining mark follows it.
+    static func quote(_ s: String) -> String {
+        "\"" + s.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
+    }
+
+    /// A subset of the literal's trigrams suffices. The caller verifies the whole string.
+    static func trigrams(_ term: String) -> String {
+        let scalars = Array(term.unicodeScalars.prefix(34))
+        let grams = (0..<(scalars.count - 2)).map {
+            quote(String(String.UnicodeScalarView(scalars[$0...($0 + 2)])))
+        }
+        return "(" + grams.joined(separator: " AND ") + ")"
+    }
+}
+
+extension SearchService {
+    /// Necessary conditions for LIKE, never sufficient ones. A wildcard or a short
+    /// alternative must not eliminate a true hit from any branch of the disjunction.
+    static func sparseScreenIDs(_ db: Database, needles: [String]) throws -> [Int64]? {
+        var groups: [String] = []
+        for needle in needles {
+            // LIKE matches the supplied scalar sequence. Do not normalize away a mixed form.
+            guard needle.utf8.count <= 8192,
+                let literal = needle.unicodeScalars.split(whereSeparator: { $0 == "%" || $0 == "_" })
+                    .max(by: { $0.count < $1.count }), literal.count >= 3
+            else { return nil }
+            groups.append(LiteralQuery.trigrams(String(String.UnicodeScalarView(literal))))
+        }
+        guard !groups.isEmpty else { return nil }
+        let ids = try Int64.fetchAll(
+            db, sql: "SELECT rowid FROM text_literal_fts WHERE text_literal_fts MATCH ? LIMIT 129",
+            arguments: [groups.joined(separator: " OR ")])
+        return ids.count <= 128 ? ids : nil
+    }
+}
+
 private struct Query {
     let terms: [[String]]
     let folded: Bool
@@ -22,25 +59,14 @@ private struct Query {
             let b = token.decomposedStringWithCanonicalMapping
             return Array(a.utf8) != Array(b.utf8) ? [a, b] : [a]
         }
-        // FTS5 treats each quote as syntax even when a combining mark follows it.
-        func quote(_ s: String) -> String {
-            "\"" + s.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
-        }
         if words {
             match = tokens.enumerated().map { i, t in
-                quote(t) + (i == tokens.count - 1 ? "*" : "")
+                LiteralQuery.quote(t) + (i == tokens.count - 1 ? "*" : "")
             }.joined(separator: " ")
         } else {
             match = terms.compactMap { variants -> String? in
                 guard variants.allSatisfy({ $0.unicodeScalars.count >= 3 }) else { return nil }
-                let groups = variants.map { term in
-                    let s = Array(term.unicodeScalars)
-                    // A subset is sufficient for candidate lookup. instr verifies the entire term.
-                    let grams = (0..<min(s.count - 2, 32)).map {
-                        quote(String(String.UnicodeScalarView(s[$0...($0 + 2)])))
-                    }
-                    return "(" + grams.joined(separator: " AND ") + ")"
-                }
+                let groups = variants.map(LiteralQuery.trigrams)
                 return "(" + groups.joined(separator: " OR ") + ")"
             }.joined(separator: " AND ")
         }

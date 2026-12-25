@@ -308,13 +308,32 @@ extension SearchService {
         let needles = person.map { [$0] } ?? errorPatterns.map(\.needle)
         let like = needles.map { "o.body LIKE \(f.bind("%" + $0 + "%"))" }.joined(separator: " OR ")
         f.clauses.append("(\(like))")
+        // Sparse IDs favor primary-key probes. A person query has no secondary
+        // sort key, so preserve the original scan when tied times could affect its top 60.
+        var access = ""
+        if let ids = try sparseScreenIDs(db, needles: needles) {
+            let placeholders = ids.map { _ in "?" }.joined(separator: ",")
+            let tied =
+                try person != nil && ids.count > 1
+                && Int.fetchOne(
+                    db,
+                    sql: """
+                        SELECT 1 FROM text_observations WHERE id IN (\(placeholders))
+                        GROUP BY captured_at_ms HAVING count(*)>1 LIMIT 1
+                        """, arguments: StatementArguments(ids)) != nil
+            if !tied {
+                let keys = ids.map { f.bind($0) }.joined(separator: ",")
+                f.clauses.append("o.id IN (\(keys))")
+                access = "NOT INDEXED"
+            }
+        }
         let order = person == nil ? "o.captured_at_ms DESC, o.id DESC" : "o.captured_at_ms DESC LIMIT 60"
         return try Row.fetchCursor(
             db,
             sql: """
                 SELECT o.id AS observation_id, o.frame_id, o.captured_at_ms, o.source_code, o.body,
                        a.name AS app_name, a.bundle_id, s.window_title, s.url
-                FROM text_observations o
+                FROM text_observations o \(access)
                 JOIN frames r ON r.id = o.frame_id
                 JOIN segments s ON s.id = r.segment_id
                 JOIN apps a ON a.id = o.app_id
