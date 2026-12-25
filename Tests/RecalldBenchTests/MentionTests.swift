@@ -36,16 +36,19 @@ private func mentions(_ db: Database, _ request: Request, baseline: Bool) throws
 
 extension PerformanceTests {
     @Test func memoryPack() throws {
-        let archive = try PerfArchive.database { try PerfArchive.text($0) }
-        try archive.read { db in
-            for (name, person) in [("errors", nil), ("rare", "Maya"), ("absent", "יונתן"), ("common", "team")] {
-                let request = try PerfArchive.request(
-                    db, person == nil ? .errorsSeen : .personTimeline,
-                    args: person.map { ["person": .string($0)] } ?? [:])
-                try Bench.compare(
-                    "memory-\(name)",
-                    before: { try mentions(db, request, baseline: true) },
-                    after: { try mentions(db, request, baseline: false) })
+        for size in (Bench.stress ? [30_000, 300_000] : [30_000]) {
+            let archive = try PerfArchive.database { try PerfArchive.text($0, count: size) }
+            let suffix = size == 30_000 ? "" : "-t300"
+            try archive.read { db in
+                for (name, person) in [("errors", nil), ("rare", "Maya"), ("absent", "יונתן"), ("common", "team")] {
+                    let request = try PerfArchive.request(
+                        db, person == nil ? .errorsSeen : .personTimeline,
+                        args: person.map { ["person": .string($0)] } ?? [:])
+                    try Bench.compare(
+                        "memory-\(name)\(suffix)",
+                        before: { try mentions(db, request, baseline: true) },
+                        after: { try mentions(db, request, baseline: false) })
+                }
             }
         }
     }
@@ -63,7 +66,7 @@ struct MentionParityTests {
         ]
         let body = names.dropLast(3).joined(separator: " ") + " א👩‍💻ב"
         try store.pool.write { db in
-            try PerfArchive.frames(db, count: 200, pending: 0, perSegment: 6)
+            try PerfArchive.frames(db, count: 600, pending: 0, perSegment: 6)
             for (offset, signature) in (signatures + ["SQLITEX", "No issue"]).enumerated() {
                 try ArchiveIngest.publish(
                     db, frameID: Int64(offset + 1),
@@ -98,12 +101,20 @@ struct MentionParityTests {
             throw ArchiveError.invalid
         }
         let sparse = try requests.map(pages)
+        try store.pool.read { db in
+            let ids = try SearchService.sparseScreenIDs(db, needles: ["Maya"])
+            #expect(ids?.count == signatures.count + 2)
+        }
         #expect(sparse[0].count > 14)
         // Later publication must affect density, never eligibility on the frozen pages.
         try store.pool.write { db in
-            for i in 30...170 {
+            for i in 30...560 {
                 try ArchiveIngest.publish(db, frameID: Int64(i), observation: Observation(.visionOCR, "Panic: " + body))
             }
+        }
+        try store.pool.read { db in
+            let ids = try SearchService.sparseScreenIDs(db, needles: ["Maya"])
+            #expect(ids == nil)
         }
         for (i, request) in requests.enumerated() {
             let dense = try pages(request)

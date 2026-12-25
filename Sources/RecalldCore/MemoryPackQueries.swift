@@ -311,7 +311,9 @@ extension SearchService {
         // Sparse IDs favor primary-key probes. A person query has no secondary
         // sort key, so preserve the original scan when tied times could affect its top 60.
         var access = ""
-        if let ids = try sparseScreenIDs(db, needles: needles) {
+        if let ids = try sparseScreenIDs(db, needles: needles),
+            ids.count <= db.maximumStatementArgumentCount - f.count
+        {
             let placeholders = ids.map { _ in "?" }.joined(separator: ",")
             let tied =
                 try person != nil && ids.count > 1

@@ -32,10 +32,13 @@ extension SearchService {
             groups.append(LiteralQuery.trigrams(String(String.UnicodeScalarView(literal))))
         }
         guard !groups.isEmpty else { return nil }
+        // A 0.1% match rate still leaves hundreds of hits on a long archive.
+        // Stop after one extra row to bound the overhead of dense terms.
+        let limit = 512
         let ids = try Int64.fetchAll(
-            db, sql: "SELECT rowid FROM text_literal_fts WHERE text_literal_fts MATCH ? LIMIT 129",
-            arguments: [groups.joined(separator: " OR ")])
-        return ids.count <= 128 ? ids : nil
+            db, sql: "SELECT rowid FROM text_literal_fts WHERE text_literal_fts MATCH ? LIMIT ?",
+            arguments: [groups.joined(separator: " OR "), limit + 1])
+        return ids.count <= limit ? ids : nil
     }
 }
 
