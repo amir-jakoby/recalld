@@ -665,6 +665,20 @@ struct ViewModelTests {
         }
     }
 
+    @Test func missingContentTypeStillRevealsScriptsAndExecutables() throws {
+        let folder = RecalldPaths.testScratch()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let binary = folder.appending(path: "tool")
+        try Data().write(to: binary)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+        #expect(HUDViewModel.runs(binary, contentType: nil))
+        #expect(!HUDViewModel.runs(folder, contentType: nil))
+        for name in ["run.COMMAND", "App.app", "run.sh"] {
+            #expect(HUDViewModel.runs(folder.appending(path: name), contentType: nil))
+        }
+        #expect(!HUDViewModel.runs(folder.appending(path: "notes.txt"), contentType: nil))
+    }
+
     @Test func openReopensWebAndDocumentsButNeverRunsAnything() async throws {
         let folder = RecalldPaths.testScratch()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
