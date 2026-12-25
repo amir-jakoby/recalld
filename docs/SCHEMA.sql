@@ -573,3 +573,6 @@ WHEN old.status<>new.status OR old.asr_status<>new.asr_status BEGIN
 END;
 
 CREATE INDEX idx_capture_gaps_open ON capture_gaps(pipeline, reason) WHERE ended_at_ms IS NULL;
+
+-- Avoid rescanning every observation to enforce the FK for each deleted orphan.
+CREATE INDEX idx_text_obs_content ON text_observations(text_content_id);
