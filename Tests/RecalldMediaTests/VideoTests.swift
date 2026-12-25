@@ -48,10 +48,15 @@ struct VideoTests {
     }
 
     @Test func nv12ThumbnailsPreserveAspectAndLumaAcrossSizes() throws {
+        try checkLuma(format: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, black: 0, white: 255)
+        try checkLuma(format: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, black: 16, white: 235)
+    }
+
+    private func checkLuma(format: OSType, black: Int, white: Int) throws {
         let scaler = ThumbnailScaler()
         for height in [540, 542, 540] {
             var attributes = CVPixelBufferCreationAttributes(
-                pixelFormatType: .init(rawValue: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+                pixelFormatType: .init(rawValue: format),
                 size: CVImageSize(width: 960, height: height))
             attributes.backing = .memory
             var pixels = try CVMutablePixelBuffer(attributes)
@@ -70,8 +75,8 @@ struct VideoTests {
             let canvas = try StillStore.canvas(width: 480, height: preview.height)
             canvas.draw(preview, in: CGRect(x: 0, y: 0, width: 480, height: preview.height))
             let row = try #require(canvas.data).assumingMemoryBound(to: UInt8.self)
-            #expect(row[120 * 4] < 8)
-            #expect(row[360 * 4] > 247)
+            #expect(abs(Int(row[120 * 4]) - black) < 8)
+            #expect(abs(Int(row[360 * 4]) - white) < 8)
         }
     }
 

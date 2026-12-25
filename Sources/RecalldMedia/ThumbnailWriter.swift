@@ -50,10 +50,12 @@ final class ThumbnailScaler {
             try VideoError.check(VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &session))
         }
         guard let session else { throw VideoError.missingSample }
-        // NV12 requires even dimensions. Preserve the original integer aspect-ratio rounding
-        // for odd-height thumbnails by transferring straight into a thumbnail-sized RGB buffer.
+        // Memory-backed NV12 can transfer successfully yet render black during
+        // deferred YUV conversion without IOSurface support. Convert directly
+        // to thumbnail-sized RGB in that case and for odd heights (NV12 is even).
         var target: CVPixelBuffer?
-        let destinationFormat = height.isMultiple(of: 2) ? format : kCVPixelFormatType_32BGRA
+        let surfaceBacked = pixels.withUnsafeBuffer { CVPixelBufferGetIOSurface($0) != nil }
+        let destinationFormat = height.isMultiple(of: 2) && surfaceBacked ? format : kCVPixelFormatType_32BGRA
         try VideoError.check(CVPixelBufferCreate(nil, width, height, destinationFormat, nil, &target))
         guard let target else { throw VideoError.missingSample }
         try pixels.withUnsafeBuffer { source in
