@@ -571,3 +571,5 @@ WHEN old.status<>new.status OR old.asr_status<>new.asr_status BEGIN
     UPDATE backlog_counts SET audio=audio+1
         WHERE state=new.asr_status AND new.status IN ('finalized','recovered');
 END;
+
+CREATE INDEX idx_capture_gaps_open ON capture_gaps(pipeline, reason) WHERE ended_at_ms IS NULL;
