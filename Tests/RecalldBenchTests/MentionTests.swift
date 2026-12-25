@@ -1,0 +1,141 @@
+import Foundation
+import GRDB
+import Testing
+
+@testable import RecalldCore
+
+private func mentions(_ db: Database, _ request: Request, baseline: Bool) throws -> [Row] {
+    let person = request.args["person"]?.string
+    let cursor: RowCursor
+    if baseline {
+        var f = request.filter(time: "o.captured_at_ms", app: "a.bundle_id")
+        f.clauses.append("o.frame_id <= \(f.bind(request.frozen.max_capture_id))")
+        f.clauses.append("o.published_seq <= \(f.bind(request.frozen.max_published_seq))")
+        let needles = person.map { [$0] } ?? SearchService.errorPatterns.map(\.needle)
+        let like = needles.map { "o.body LIKE \(f.bind("%" + $0 + "%"))" }.joined(separator: " OR ")
+        f.clauses.append("(\(like))")
+        let order = person == nil ? "o.captured_at_ms DESC, o.id DESC" : "o.captured_at_ms DESC LIMIT 60"
+        cursor = try Row.fetchCursor(
+            db,
+            sql: """
+                SELECT o.id AS observation_id, o.frame_id, o.captured_at_ms, o.source_code, o.body,
+                       a.name AS app_name, a.bundle_id, s.window_title, s.url
+                FROM text_observations o
+                JOIN frames r ON r.id = o.frame_id
+                JOIN segments s ON s.id = r.segment_id
+                JOIN apps a ON a.id = o.app_id
+                WHERE \(f.sql) ORDER BY \(order)
+                """, arguments: f.arguments)
+    } else {
+        cursor = try SearchService.mentionRows(db, request, person: person)
+    }
+    var rows: [Row] = []
+    while let row = try cursor.next() { rows.append(row.copy()) }
+    return rows
+}
+
+extension PerformanceTests {
+    @Test func memoryPack() throws {
+        let archive = try PerfArchive.database { try PerfArchive.text($0) }
+        try archive.read { db in
+            for (name, person) in [("errors", nil), ("rare", "Maya"), ("absent", "יונתן"), ("common", "team")] {
+                let request = try PerfArchive.request(
+                    db, person == nil ? .errorsSeen : .personTimeline,
+                    args: person.map { ["person": .string($0)] } ?? [:])
+                try Bench.compare(
+                    "memory-\(name)",
+                    before: { try mentions(db, request, baseline: true) },
+                    after: { try mentions(db, request, baseline: false) })
+            }
+        }
+    }
+}
+
+struct MentionParityTests {
+    @Test func sparseAndDenseMatchOnAllSignaturesAndContinuationBytes() throws {
+        let store = try DatabaseStore(RecalldPaths(home: RecalldPaths.testScratch()), readOnly: false)
+        let service = SearchService(store: store)
+        let signatures = SearchService.errorPatterns.map(\.needle)
+        #expect(signatures.count == 14)
+        let names = [
+            "Maya", "מאיה", "ac\"me", "ab", "מ", "M%ya", "M_ya", "%", "שלום Team", "xéz", "xe\u{301}z",
+            "x\"\u{301}z", "never-seen", "OR NOT", "א👩‍💻ב",
+        ]
+        let body = names.dropLast(3).joined(separator: " ") + " א👩‍💻ב"
+        try store.pool.write { db in
+            try PerfArchive.frames(db, count: 200, pending: 0, perSegment: 6)
+            for (offset, signature) in (signatures + ["SQLITEX", "No issue"]).enumerated() {
+                try ArchiveIngest.publish(
+                    db, frameID: Int64(offset + 1),
+                    observation: Observation(
+                        .visionOCR,
+                        "\(signature) \(offset) \n\(body)\n" + String(repeating: "א", count: 515)))
+            }
+            try db.execute(
+                sql: """
+                    INSERT INTO meetings(id,started_at_ms,title,source_bundle_id) VALUES(1,123,'Meeting','app.1');
+                    INSERT INTO meeting_participants VALUES(1,'Maya');
+                    INSERT INTO transcript_chunks(meeting_id,started_at_ms,ended_at_ms,published_seq,channel,speaker_label,
+                        language,engine,text) VALUES(1,124,125,1,'system','Maya','he','fixture','מאיה');
+                    """)
+        }
+        let requests = try store.pool.read { db in
+            try ([nil] + names.map(Optional.some)).map { person -> Request in
+                var args: Object = ["limit": .int(3), "max_chars": .int(500)]
+                if let person { args["person"] = .string(person) }
+                return try PerfArchive.request(db, person == nil ? .errorsSeen : .personTimeline, args: args)
+            }
+        }
+        func pages(_ request: Request) throws -> [Data] {
+            var result: [Data] = []
+            var args = request.args
+            for _ in 0..<100 {
+                let page = try service.call(request.tool, args)
+                result.append(try encoded(page))
+                guard let cursor = page["next_cursor"]?.string else { return result }
+                args["cursor"] = .string(cursor)
+            }
+            throw ArchiveError.invalid
+        }
+        let sparse = try requests.map(pages)
+        #expect(sparse[0].count > 14)
+        // Later publication must affect density, never eligibility on the frozen pages.
+        try store.pool.write { db in
+            for i in 30...170 {
+                try ArchiveIngest.publish(db, frameID: Int64(i), observation: Observation(.visionOCR, "Panic: " + body))
+            }
+        }
+        for (i, request) in requests.enumerated() {
+            let dense = try pages(request)
+            #expect(dense == sparse[i])
+        }
+    }
+
+    @Test func tiedTimesAndScopeKeepTheOriginalOrder() throws {
+        let archive = try PerfArchive.database { db in
+            try PerfArchive.text(db, count: 360)
+            try db.execute(
+                sql: """
+                    UPDATE text_observations SET body='Maya',captured_at_ms=999 WHERE frame_id%9=0;
+                    UPDATE text_observations SET body='Panic: שגיאה' WHERE frame_id%7=0;
+                    """)
+        }
+        for analyzed in [false, true] {
+            if analyzed { try archive.write { try $0.execute(sql: "ANALYZE") } }
+            try archive.read { db in
+                for scope in [Scope(), Scope(apps: ["app.2", "app.3"]), Scope(apps: []), Scope(since: 1000)] {
+                    for (tool, args) in [
+                        (ToolName.errorsSeen, Object()), (.personTimeline, ["person": .string("Maya")]),
+                        (.personTimeline, ["person": .string("team")]),
+                    ] {
+                        let request = try PerfArchive.request(
+                            db, tool, args: args, scope: scope, ceiling: 310, published: 280)
+                        let reference = try mentions(db, request, baseline: true)
+                        let result = try mentions(db, request, baseline: false)
+                        #expect(result == reference)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -102,18 +102,13 @@ public enum ExtractiveMeetingBriefer {
 }
 
 extension SearchService {
-    func recentContext(_ db: Database, _ request: Request, _ page: inout Page) throws {
-        let minutes = request.args["minutes"]?.int ?? 10
-        let cutoff = max(request.scope.since ?? .min, request.frozen.now - minutes * 60_000)
-        var events: [(time: Int64, item: Object)] = []
-
-        // 1. Recent screen observations (including background call / watched windows), preferring AX verbatim.
+    static func recentScreenRows(_ db: Database, _ request: Request, cutoff: Int64) throws -> [Row] {
         var sf = Filter()
         sf.allow("a.bundle_id", request.scope.apps)
         sf.clauses.append("o.captured_at_ms >= \(sf.bind(cutoff))")
         sf.clauses.append("o.frame_id <= \(sf.bind(request.frozen.max_capture_id))")
         sf.clauses.append("o.published_seq <= \(sf.bind(request.frozen.max_published_seq))")
-        let screenRows = try Row.fetchAll(
+        return try Row.fetchAll(
             db,
             sql: """
                 SELECT o.frame_id, o.captured_at_ms, o.source_code, o.body,
@@ -128,6 +123,15 @@ extension SearchService {
                 ORDER BY o.captured_at_ms DESC, o.source_code ASC, o.id DESC
                 LIMIT 120
                 """, arguments: sf.arguments)
+    }
+
+    func recentContext(_ db: Database, _ request: Request, _ page: inout Page) throws {
+        let minutes = request.args["minutes"]?.int ?? 10
+        let cutoff = max(request.scope.since ?? .min, request.frozen.now - minutes * 60_000)
+        var events: [(time: Int64, item: Object)] = []
+
+        // 1. Recent screen observations (including background call / watched windows), preferring AX verbatim.
+        let screenRows = try Self.recentScreenRows(db, request, cutoff: cutoff)
         var seenFrame: Set<Int64> = []
         var seenSegmentText: Set<String> = []
         for row in screenRows {
@@ -289,21 +293,23 @@ extension SearchService {
         _ = try page.append(item, fields: ["summary", "title"])
     }
 
-    func errorsSeen(_ db: Database, _ request: Request, _ page: inout Page) throws {
+    static let errorPatterns: [(label: String, needle: String)] = [
+        ("compiler_error", "error["), ("fatal_error", "fatal error:"), ("swift_error", ": error:"),
+        ("panic", "panic:"), ("exception", "Exception"), ("traceback", "Traceback (most recent call last)"),
+        ("http_5xx", "HTTP/1.1 5"), ("status_5xx", "status 50"), ("k8s_crash", "CrashLoopBackOff"),
+        ("k8s_oom", "OOMKilled"), ("sqlite_error", "SQLITE_"), ("segfault", "Segmentation fault"),
+        ("test_failed", "Expectation failed"), ("build_failed", "Build failed"),
+    ]
+
+    static func mentionRows(_ db: Database, _ request: Request, person: String?) throws -> RowCursor {
         var f = request.filter(time: "o.captured_at_ms", app: "a.bundle_id")
         f.clauses.append("o.frame_id <= \(f.bind(request.frozen.max_capture_id))")
         f.clauses.append("o.published_seq <= \(f.bind(request.frozen.max_published_seq))")
-        let patterns: [(label: String, needle: String)] = [
-            ("compiler_error", "error["), ("fatal_error", "fatal error:"), ("swift_error", ": error:"),
-            ("panic", "panic:"), ("exception", "Exception"), ("traceback", "Traceback (most recent call last)"),
-            ("http_5xx", "HTTP/1.1 5"), ("status_5xx", "status 50"), ("k8s_crash", "CrashLoopBackOff"),
-            ("k8s_oom", "OOMKilled"), ("sqlite_error", "SQLITE_"), ("segfault", "Segmentation fault"),
-            ("test_failed", "Expectation failed"), ("build_failed", "Build failed"),
-        ]
-        let likeClause = patterns.map { "o.body LIKE \(f.bind("%" + $0.needle + "%"))" }.joined(separator: " OR ")
-        f.clauses.append("(\(likeClause))")
-
-        let rows = try Row.fetchCursor(
+        let needles = person.map { [$0] } ?? errorPatterns.map(\.needle)
+        let like = needles.map { "o.body LIKE \(f.bind("%" + $0 + "%"))" }.joined(separator: " OR ")
+        f.clauses.append("(\(like))")
+        let order = person == nil ? "o.captured_at_ms DESC, o.id DESC" : "o.captured_at_ms DESC LIMIT 60"
+        return try Row.fetchCursor(
             db,
             sql: """
                 SELECT o.id AS observation_id, o.frame_id, o.captured_at_ms, o.source_code, o.body,
@@ -312,9 +318,13 @@ extension SearchService {
                 JOIN frames r ON r.id = o.frame_id
                 JOIN segments s ON s.id = r.segment_id
                 JOIN apps a ON a.id = o.app_id
-                WHERE \(f.sql)
-                ORDER BY o.captured_at_ms DESC, o.id DESC
+                WHERE \(f.sql) ORDER BY \(order)
                 """, arguments: f.arguments)
+    }
+
+    func errorsSeen(_ db: Database, _ request: Request, _ page: inout Page) throws {
+        let patterns = Self.errorPatterns
+        let rows = try Self.mentionRows(db, request, person: nil)
         var seenSignature: Set<String> = []
         var index = 0
         while let row = try rows.next() {
@@ -420,23 +430,9 @@ extension SearchService {
         }
 
         // 3. On-screen mentions (Slack, WhatsApp, Email, Zoom, etc.).
-        var of = request.filter(time: "o.captured_at_ms", app: "a.bundle_id")
-        of.clauses.append("o.frame_id <= \(of.bind(request.frozen.max_capture_id))")
-        of.clauses.append("o.published_seq <= \(of.bind(request.frozen.max_published_seq))")
-        of.clauses.append("o.body LIKE \(of.bind(like))")
-        let screenRows = try Row.fetchAll(
-            db,
-            sql: """
-                SELECT o.id AS observation_id, o.frame_id, o.captured_at_ms, o.body,
-                       a.name AS app_name, a.bundle_id, s.window_title, s.url
-                FROM text_observations o
-                JOIN frames r ON r.id = o.frame_id
-                JOIN segments s ON s.id = r.segment_id
-                JOIN apps a ON a.id = o.app_id
-                WHERE \(of.sql) ORDER BY o.captured_at_ms DESC LIMIT 60
-                """, arguments: of.arguments)
+        let screenRows = try Self.mentionRows(db, request, person: person)
         var seenScreenSegment: Set<String> = []
-        for row in screenRows {
+        while let row = try screenRows.next() {
             let t: Int64 = row["captured_at_ms"]
             let body: String = row["body"] ?? ""
             let appName: String = row["app_name"] ?? ""
@@ -470,22 +466,7 @@ extension SearchService {
         }
     }
 
-    func semanticSearch(_ db: Database, _ request: Request, _ page: inout Page) throws {
-        let query = (request.args["query"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { throw ArchiveError.invalid }
-        let queryVec = CrossLingualEmbedder.embed(query)
-
-        struct Candidate {
-            let kind: String
-            let id: Int64
-            let time: Int64
-            let score: Float
-            let item: Object
-        }
-        var ranked: [Candidate] = []
-        var coveredKeys: Set<String> = []
-
-        // 1. Score precomputed vectors in semantic_vectors (fast scan), enforcing --apps scope.
+    static func vectorRows(_ db: Database, _ request: Request) throws -> [Row] {
         var vf = Filter()
         if request.start != .min { vf.clauses.append("sv.captured_at_ms >= \(vf.bind(request.start))") }
         if request.end != .max { vf.clauses.append("sv.captured_at_ms < \(vf.bind(request.end))") }
@@ -517,13 +498,32 @@ extension SearchService {
                     """)
             }
         }
-        let vecRows = try Row.fetchAll(
+        return try Row.fetchAll(
             db,
             sql: """
                 SELECT sv.item_kind, sv.item_id, sv.captured_at_ms, sv.dim, sv.vector_blob, sv.snippet
                 FROM semantic_vectors sv WHERE \(vf.sql)
                 ORDER BY sv.captured_at_ms DESC LIMIT 2500
                 """, arguments: vf.arguments)
+    }
+
+    func semanticSearch(_ db: Database, _ request: Request, _ page: inout Page) throws {
+        let query = (request.args["query"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { throw ArchiveError.invalid }
+        let queryVec = CrossLingualEmbedder.embed(query)
+
+        struct Candidate {
+            let kind: String
+            let id: Int64
+            let time: Int64
+            let score: Float
+            let item: Object
+        }
+        var ranked: [Candidate] = []
+        var coveredKeys: Set<String> = []
+
+        // 1. Score precomputed vectors in semantic_vectors (fast scan), enforcing --apps scope.
+        let vecRows = try Self.vectorRows(db, request)
         for row in vecRows {
             let dim: Int = row["dim"]
             guard let blob = row["vector_blob"] as Data?, let vec = SemanticVectorCodec.decode(blob, dim: dim) else {
