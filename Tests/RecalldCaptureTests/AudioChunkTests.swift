@@ -29,7 +29,11 @@ struct AudioChunkTests {
         let writer = AudioChunkWriter(store: store, encoding: aac ? .aac : .pcm)
         try await writer.append(tone(.system, start: 0), meetingID: nil)
         try await writer.append(tone(.mic, start: 300), meetingID: nil)
-        try await writer.append(tone(.system, start: 1000), meetingID: nil)
+        // Reuse the converter for repeated sizes, then shrink and grow across a short packet.
+        try await writer.append(tone(.system, start: 1000, ms: 400), meetingID: nil)
+        try await writer.append(tone(.system, start: 1400, ms: 400), meetingID: nil)
+        try await writer.append(tone(.system, start: 1800, ms: 50), meetingID: nil)
+        try await writer.append(tone(.system, start: 1850, ms: 150), meetingID: nil)
         try await writer.append(tone(.system, start: 2300, rate: 44_100), meetingID: nil)
         try await writer.append(tone(.mic, start: 1550, dropped: true), meetingID: nil)
         try await writer.seal()

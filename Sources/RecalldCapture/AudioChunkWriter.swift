@@ -200,6 +200,10 @@ public actor AudioChunkWriter {
         let startMS: Int64
         let inputFormat: AVAudioFormat
         let converter: AVAudioConverter?
+        // Track is isolated to the writer. Both calls consume the buffers synchronously,
+        // and each new track gets fresh storage on a format, route or meeting transition.
+        private var converterInput: AVAudioPCMBuffer?
+        private var converterOutput: AVAudioPCMBuffer?
         var frames: Int64 = 0
         var expectedNS: Int64 { startNS + frames * 1_000_000_000 / Int64(rate) }
         var endMS: Int64 { startMS + frames * 1000 / Int64(rate) }
@@ -227,21 +231,25 @@ public actor AudioChunkWriter {
 
         func append(_ samples: [Float]) throws {
             if let converter {
-                guard
-                    let input = AVAudioPCMBuffer(
-                        pcmFormat: inputFormat, frameCapacity: AVAudioFrameCount(samples.count)),
-                    let channel = input.floatChannelData?[0]
-                else { throw ArchiveError.invalid }
-                input.frameLength = AVAudioFrameCount(samples.count)
+                let frames = AVAudioFrameCount(samples.count)
+                if converterInput?.frameCapacity != frames {
+                    converterInput = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frames)
+                }
+                guard let input = converterInput, let channel = input.floatChannelData?[0] else {
+                    throw ArchiveError.invalid
+                }
+                input.frameLength = frames
                 samples.withUnsafeBufferPointer { source in
                     guard let base = source.baseAddress else { return }
                     channel.update(from: base, count: samples.count)
                 }
                 let ratio = file.processingFormat.sampleRate / inputFormat.sampleRate
                 let capacity = max(1, AVAudioFrameCount((Double(samples.count) * ratio).rounded(.up)) + 64)
-                guard let output = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: capacity) else {
-                    throw ArchiveError.invalid
+                if converterOutput?.frameCapacity != capacity {
+                    converterOutput = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: capacity)
                 }
+                guard let output = converterOutput else { throw ArchiveError.invalid }
+                output.frameLength = 0
                 var supplied = false
                 var convertError: NSError?
                 let status = converter.convert(to: output, error: &convertError) { _, outStatus in
