@@ -44,11 +44,13 @@ jobs:
         run: shellcheck scripts/*.sh
 
   # Runs on a single GitHub-hosted macOS 27.0.1 arm64 image (`xcode-27`, GA Oct 2026)
-  # so CI needs only one macOS runner per push and reuses the compiled build for TLA+/DST.
+  # with cached SwiftPM compiled Debug artifacts so PRs verify all unit/UI/E2E tests,
+  # TLA+ formal models, DST traces, and bundle invariants in ~3–5 minutes.
+  # Heavy ASAN/TSAN and Release bundle verification runs in `.github/workflows/sanitizers.yml`.
   verify-macos:
     name: Verify macOS (Xcode 27)
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
@@ -78,13 +80,16 @@ jobs:
           path: Vendor/onnxruntime.xcframework
           key: ${{ runner.os }}-onnxruntime-${{ hashFiles('scripts/setup-vendor.sh') }}
 
-      - name: Cache SwiftPM downloads
+      - name: Cache SwiftPM build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/Library/Caches/org.swift.swiftpm
-          key: ${{ runner.os }}-swiftpm-xcode27-${{ hashFiles('Package.resolved') }}
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            .build
+          key: ${{ runner.os }}-swiftbuild-debug-xcode27-${{ hashFiles('Package.resolved', 'Package.swift') }}-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-swiftpm-xcode27-
+            ${{ runner.os }}-swiftbuild-debug-xcode27-${{ hashFiles('Package.resolved', 'Package.swift') }}-
+            ${{ runner.os }}-swiftbuild-debug-xcode27-
 
       - name: Cache TLA+ tools
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -116,8 +121,8 @@ jobs:
             brew install ffmpeg
           fi
 
-      - name: Run full CI verification suite
-        run: ./scripts/ci-verify.sh
+      - name: Run fast CI verification suite (tests, debug bundle, BlackBox E2E)
+        run: ./scripts/ci-verify.sh --fast
 
       - name: Run TLA+ model checking and DST trace verification
         run: TLA2TOOLS_JAR="$HOME/.tla/tla2tools.jar" ./scripts/check-formal.sh
