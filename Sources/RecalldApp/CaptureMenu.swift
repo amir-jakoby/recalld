@@ -193,7 +193,7 @@ final class CaptureMenu: NSObject, ObservableObject {
         let processed = backlog.completedWork
         guard active, backlog.pictures > 0 || backlog.audio > 0 else {
             lastIndexSample = nil
-            indexingRateFPS = nil
+            if indexingRateFPS != nil { indexingRateFPS = nil }
             return
         }
         if let prev = lastIndexSample {
@@ -202,7 +202,8 @@ final class CaptureMenu: NSObject, ObservableObject {
             if dt >= 0.8 && delta >= 0 {
                 let instant = Double(delta) / dt
                 if let current = indexingRateFPS {
-                    indexingRateFPS = current * 0.65 + instant * 0.35
+                    let next = current * 0.65 + instant * 0.35
+                    if next != current { indexingRateFPS = next }
                 } else if instant > 0 {
                     indexingRateFPS = instant
                 }
