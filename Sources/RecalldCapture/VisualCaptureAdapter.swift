@@ -28,6 +28,7 @@ public final class VisualCaptureAdapter: VisualCapturing {
     private var sink: AsyncStream<CapturedFrame>.Continuation?
     private var exclusions = CaptureExclusions()
     private var selected: Selection?
+    private var bundleByPID: [pid_t: String] = [:]
     private var generation: UInt64 = 0
 
     public nonisolated init(framesPerSecond: Double = 0.5) {
@@ -65,24 +66,28 @@ public final class VisualCaptureAdapter: VisualCapturing {
         // Avoid hammering WindowServer with SCShareableContent on every app switch when the
         // active display did not change and no exclusion filters could have shifted.
         if current != nil, let selected, selected.display == active,
-            exclusions.bundles.isEmpty, exclusions.titlePatterns.isEmpty
+            exclusions.bundles.isEmpty, !exclusions.hasWindowFilters
         {
             return
         }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first(where: { $0.displayID == active }) ?? content.displays.first
         else { throw VisualCaptureError.noDisplay }
+        bundleByPID = Dictionary(
+            content.applications.map { ($0.processID, $0.bundleIdentifier) },
+            uniquingKeysWith: { first, _ in first })
         let blocked = content.applications.filter {
             $0.processID == getpid() || exclusions.bundles.contains($0.bundleIdentifier)
         }
         let blockedPIDs = Set(blocked.map(\.processID))
         let titled = content.windows.filter { window in
-            guard let title = window.title, !exclusions.titlePatterns.isEmpty else { return false }
-            return exclusions.excludes(bundle: "", title: title)
+            guard let title = window.title, exclusions.hasWindowFilters else { return false }
+            let bundle = window.owningApplication?.bundleIdentifier ?? ""
+            return exclusions.excludes(bundle: bundle, title: title)
         }
         let filter: SCContentFilter
         let processSet: Set<pid_t>
-        if exclusions.titlePatterns.isEmpty {
+        if !exclusions.hasWindowFilters {
             filter = SCContentFilter(display: display, excludingApplications: blocked, exceptingWindows: [])
             processSet = blockedPIDs
         } else {
@@ -144,14 +149,16 @@ public final class VisualCaptureAdapter: VisualCapturing {
         for window in windows {
             let id = window[kCGWindowNumber as String] as? Int ?? 0
             let name = window[kCGWindowName as String] as? String ?? ""
-            // A window may have just changed its title. Do not expose the
-            // intervening frame between a title change and filter refresh.
-            if !exclusions.titlePatterns.isEmpty && !selection.windows.contains(CGWindowID(clamping: id))
-                && exclusions.excludes(bundle: "", title: name)
+            let ownerPID = window[kCGWindowOwnerPID as String] as? pid_t ?? 0
+            let ownerBundle = ownerPID == pid ? bundle : (bundleByPID[ownerPID] ?? "")
+            // A window may have just changed its title (or entered Incognito/Private mode).
+            // Do not expose the intervening frame between a title change and filter refresh.
+            if exclusions.hasWindowFilters && !selection.windows.contains(CGWindowID(clamping: id))
+                && exclusions.excludes(bundle: ownerBundle, title: name)
             {
                 return
             }
-            if windowID == 0, window[kCGWindowOwnerPID as String] as? pid_t == pid,
+            if windowID == 0, ownerPID == pid,
                 window[kCGWindowLayer as String] as? Int == 0
             {
                 windowID = id

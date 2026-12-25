@@ -18,6 +18,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var captureEnabled = false
     public var indexWhilePaused = true
     public var autoTranscribeDuringCalls = true
+    /// Skip private / incognito windows in Chrome, Safari, Dia, Arc, Brave, Edge, Firefox, etc.
+    public var excludePrivateBrowsing = true
     public var hebrewAppBundles = AppSettings.hebrewApps
     /// Opt-in. The helper stores only metadata about MCP calls unless this is on.
     public var auditLogRawQueries = false
@@ -46,6 +48,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         captureEnabled = read(.captureEnabled, captureEnabled)
         indexWhilePaused = read(.indexWhilePaused, indexWhilePaused)
         autoTranscribeDuringCalls = read(.autoTranscribeDuringCalls, autoTranscribeDuringCalls)
+        excludePrivateBrowsing = read(.excludePrivateBrowsing, excludePrivateBrowsing)
         hebrewAppBundles = read(.hebrewAppBundles, hebrewAppBundles)
         auditLogRawQueries = read(.auditLogRawQueries, auditLogRawQueries)
         auditRetentionDays = read(.auditRetentionDays, auditRetentionDays)

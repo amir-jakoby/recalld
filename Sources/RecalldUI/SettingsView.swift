@@ -109,7 +109,7 @@ public struct SettingsView: View {
                     switch pane {
                     case .general: GeneralSettings(store: store, hotKeys: hotKeys)
                     case .capture: CaptureSettings(store: store, installer: installer)
-                    case .exclusions: ExclusionSettings(model: exclusions)
+                    case .exclusions: ExclusionSettings(store: store, model: exclusions)
                     case .storage: StorageSettings(store: store)
                     case .audit: AuditSettings(store: store)
                     }
@@ -443,15 +443,28 @@ private struct RunningAppMenu: View {
 // MARK: Exclusions
 
 private struct ExclusionSettings: View {
+    @ObservedObject var store: SettingsStore
     @ObservedObject var model: ExclusionsModel
     @State private var kind = ExclusionRule.Kind.bundleID
     @State private var pattern = ""
 
     var body: some View {
         Form {
+            Section("Private browsing") {
+                Toggle(
+                    "Skip incognito & private browser windows",
+                    isOn: Binding(
+                        get: { store.settings.excludePrivateBrowsing },
+                        set: { value in store.update { $0.excludePrivateBrowsing = value } }
+                    )
+                )
+                Note(
+                    "Automatically skips private and incognito windows in Dia, Chrome, Safari, Arc, Brave, Edge, Firefox, Comet, and other browsers using window titles and Accessibility chrome."
+                )
+            }
             Section {
                 if model.rules.isEmpty {
-                    Note("Nothing is excluded. Recalld records every app and window except its own.")
+                    Note("No custom rules. Add specific apps or window-title patterns below.")
                 }
                 ForEach(model.rules) { rule in
                     HStack {
@@ -470,6 +483,8 @@ private struct ExclusionSettings: View {
                         RemoveButton { model.remove(rule) }
                     }
                 }
+            } header: {
+                Text("Custom rules")
             } footer: {
                 Text("A change takes effect within seconds while capture runs. What is already stored stays.")
             }

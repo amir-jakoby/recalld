@@ -35,6 +35,7 @@ struct SettingsStoreTests {
         #expect(!store.settings.captureEnabled)
         #expect(store.settings.indexWhilePaused)
         #expect(store.settings.autoTranscribeDuringCalls)
+        #expect(store.settings.excludePrivateBrowsing)
         #expect(!store.settings.auditLogRawQueries && store.settings.auditRetentionDays == 30)
         #expect(store.settings.hotKey == .standard && store.settings.backupDestinationPath == nil)
         // Reading defaults writes nothing.
@@ -48,6 +49,7 @@ struct SettingsStoreTests {
             $0.captureEnabled = true
             $0.indexWhilePaused = false
             $0.autoTranscribeDuringCalls = false
+            $0.excludePrivateBrowsing = false
             $0.hebrewAppBundles = ["com.example.chat", "com.example.chat"]
             $0.auditLogRawQueries = true
             $0.auditRetentionDays = 7
@@ -61,6 +63,7 @@ struct SettingsStoreTests {
         #expect(next.settings == store.settings)
         #expect(next.settings.captureEnabled)
         #expect(!next.settings.indexWhilePaused)
+        #expect(!next.settings.excludePrivateBrowsing)
         #expect(next.settings.meetingLanguage == .he && next.settings.backupDestinationPath == "/Volumes/גיבוי Backup")
         #expect(try mode(database.paths.settings) == 0o600)
 
