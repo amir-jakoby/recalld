@@ -490,40 +490,96 @@ extension SearchService {
         if request.start != .min { vf.clauses.append("sv.captured_at_ms >= \(vf.bind(request.start))") }
         if request.end != .max { vf.clauses.append("sv.captured_at_ms < \(vf.bind(request.end))") }
         vf.clauses.append("sv.model = \(vf.bind(CrossLingualEmbedder.modelID))")
-        if let apps = request.scope.apps {
-            if apps.isEmpty {
-                vf.clauses.append("0")
-            } else {
-                let frameList = apps.map { vf.bind($0) }.joined(separator: ",")
-                let transcriptList = apps.map { vf.bind($0) }.joined(separator: ",")
-                let briefList = apps.map { vf.bind($0) }.joined(separator: ",")
-                vf.clauses.append(
-                    """
-                    (
-                        (sv.item_kind = 'frame' AND EXISTS (
-                            SELECT 1 FROM frames f JOIN segments s ON s.id = f.segment_id
-                            JOIN apps a ON a.id = s.app_id
-                            WHERE f.id = sv.item_id AND a.bundle_id IN (\(frameList))
-                        ))
-                        OR (sv.item_kind = 'transcript' AND EXISTS (
-                            SELECT 1 FROM transcript_chunks t LEFT JOIN meetings m ON m.id = t.meeting_id
-                            WHERE t.id = sv.item_id AND m.source_bundle_id IN (\(transcriptList))
-                        ))
-                        OR (sv.item_kind = 'brief' AND EXISTS (
-                            SELECT 1 FROM meetings m
-                            WHERE m.id = sv.item_id AND m.source_bundle_id IN (\(briefList))
-                        ))
-                    )
-                    """)
-            }
+        let columns = "sv.item_kind, sv.item_id, sv.captured_at_ms, sv.dim, sv.vector_blob, sv.snippet"
+        func fetch(_ filter: Filter, timeIndex: Bool = false) throws -> [Row] {
+            let access = timeIndex ? "INDEXED BY idx_semantic_vectors_time" : ""
+            return try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT \(columns) FROM semantic_vectors sv \(access) WHERE \(filter.sql)
+                    ORDER BY sv.captured_at_ms DESC LIMIT \(timeIndex ? 2501 : 2500)
+                    """, arguments: filter.arguments)
         }
-        return try Row.fetchAll(
-            db,
-            sql: """
-                SELECT sv.item_kind, sv.item_id, sv.captured_at_ms, sv.dim, sv.vector_blob, sv.snippet
-                FROM semantic_vectors sv WHERE \(vf.sql)
-                ORDER BY sv.captured_at_ms DESC LIMIT 2500
-                """, arguments: vf.arguments)
+        guard let apps = request.scope.apps else { return try fetch(vf) }
+        guard !apps.isEmpty else { return [] }
+
+        var owned = vf
+        let bundles = apps.map { owned.bind($0) }.joined(separator: ",")
+        let frameList = apps.map { vf.bind($0) }.joined(separator: ",")
+        let transcriptList = apps.map { vf.bind($0) }.joined(separator: ",")
+        let briefList = apps.map { vf.bind($0) }.joined(separator: ",")
+        vf.clauses.append(
+            """
+            (
+                (sv.item_kind = 'frame' AND EXISTS (
+                    SELECT 1 FROM frames f JOIN segments s ON s.id = f.segment_id
+                    JOIN apps a ON a.id = s.app_id
+                    WHERE f.id = sv.item_id AND a.bundle_id IN (\(frameList))
+                ))
+                OR (sv.item_kind = 'transcript' AND EXISTS (
+                    SELECT 1 FROM transcript_chunks t LEFT JOIN meetings m ON m.id = t.meeting_id
+                    WHERE t.id = sv.item_id AND m.source_bundle_id IN (\(transcriptList))
+                ))
+                OR (sv.item_kind = 'brief' AND EXISTS (
+                    SELECT 1 FROM meetings m
+                    WHERE m.id = sv.item_id AND m.source_bundle_id IN (\(briefList))
+                ))
+            )
+            """)
+
+        // One app can own the entire history. Cap the number of frame probes
+        // before choosing an owner-driven plan, independent of planner statistics.
+        let manyFrames =
+            try apps.count > 4
+            || Int.fetchOne(
+                db,
+                sql: """
+                    SELECT 1 FROM apps a CROSS JOIN segments s ON s.app_id=a.id
+                    CROSS JOIN frames f ON f.segment_id=s.id
+                    WHERE a.bundle_id IN (\(apps.map { _ in "?" }.joined(separator: ","))) LIMIT 1 OFFSET 8192
+                    """, arguments: StatementArguments(apps)) != nil
+        var rows: [Row]
+        if !manyFrames {
+            // Drive small scopes from their owners. Sort only IDs and times across
+            // all three kinds, then load embeddings for the global shortlist.
+            rows = try Row.fetchAll(
+                db,
+                sql: """
+                    WITH authorized AS MATERIALIZED (
+                        SELECT sv.id,sv.captured_at_ms FROM apps a
+                        CROSS JOIN segments s ON s.app_id=a.id CROSS JOIN frames f ON f.segment_id=s.id
+                        CROSS JOIN semantic_vectors sv ON sv.item_kind='frame' AND sv.item_id=f.id
+                        WHERE a.bundle_id IN (\(bundles)) AND \(owned.sql)
+                        UNION ALL
+                        SELECT sv.id,sv.captured_at_ms FROM meetings m
+                        CROSS JOIN transcript_chunks t ON t.meeting_id=m.id
+                        CROSS JOIN semantic_vectors sv ON sv.item_kind='transcript' AND sv.item_id=t.id
+                        WHERE m.source_bundle_id IN (\(bundles)) AND \(owned.sql)
+                        UNION ALL
+                        SELECT sv.id,sv.captured_at_ms FROM meetings m
+                        CROSS JOIN semantic_vectors sv ON sv.item_kind='brief' AND sv.item_id=m.id
+                        WHERE m.source_bundle_id IN (\(bundles)) AND \(owned.sql)
+                        ORDER BY captured_at_ms DESC LIMIT 2501
+                    )
+                    SELECT \(columns) FROM authorized v CROSS JOIN semantic_vectors sv ON sv.id=v.id
+                    ORDER BY v.captured_at_ms DESC
+                    """, arguments: owned.arguments)
+        } else {
+            // For dense scopes SQLite already uses chronological access after
+            // ANALYZE. Before statistics, avoid a full multi-index OR and sort.
+            if try db.tableExists("sqlite_stat1") { return try fetch(vf) }
+            rows = try fetch(vf, timeIndex: true)
+        }
+        // The original order has no secondary key. Defer to it for ties, including
+        // a tie across the cutoff, to preserve ranking and pagination exactly.
+        var previous: Int64?
+        for row in rows {
+            let time: Int64 = row[2]
+            if previous == time { return try fetch(vf) }
+            previous = time
+        }
+        if rows.count == 2501 { rows.removeLast() }
+        return rows
     }
 
     func semanticSearch(_ db: Database, _ request: Request, _ page: inout Page) throws {

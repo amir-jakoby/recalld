@@ -72,6 +72,16 @@ extension PerformanceTests {
                 }
             }
         }
+        // A single app can own the whole archive. Permissions alone do not
+        // imply that an ownership-driven scan is selective.
+        try archive.write { try $0.execute(sql: "UPDATE segments SET app_id=1; ANALYZE") }
+        try archive.read { db in
+            let request = try PerfArchive.request(
+                db, .semanticSearch, args: ["query": .string("migration")], scope: Scope(apps: ["app.1"]))
+            try Bench.compare(
+                "vectors-dominant", before: { try oldVectors(db, request) },
+                after: { try SearchService.vectorRows(db, request) })
+        }
     }
 }
 
@@ -111,6 +121,82 @@ struct ScopedSemanticParityTests {
                         let after = try SearchService.vectorRows(db, request)
                         #expect(before == after)
                     }
+                }
+            }
+        }
+    }
+}
+
+extension ScopedSemanticParityTests {
+    @Test func globalLimitIncludesAuthorizedTranscriptAndBriefWithDistinctTimes() throws {
+        let queue = try PerfArchive.database { db in
+            try seedVectors(db, count: 2_600)
+            try db.execute(
+                sql: """
+                    UPDATE segments SET app_id=1;
+                    INSERT INTO meetings(id,started_at_ms,source_bundle_id) VALUES(1,1,'app.1'),(2,2,'app.2');
+                    INSERT INTO transcript_chunks(id,meeting_id,started_at_ms,ended_at_ms,published_seq,channel,
+                        language,engine,text) VALUES(1,1,1,1,1,'system','he','fixture','מבחן'),
+                        (2,2,2,2,2,'mic','en','fixture','private'),(3,NULL,3,3,3,'mic','en','fixture','orphan');
+                    INSERT INTO semantic_vectors(item_kind,item_id,captured_at_ms,model,dim,vector_blob,snippet)
+                    SELECT k,id,\(PerfArchive.epoch)+6000000+id+offset,model,dim,vector_blob,k||id
+                    FROM semantic_vectors CROSS JOIN (SELECT 'transcript' k,10 AS offset UNION ALL SELECT 'brief',20)
+                    WHERE id<=4;
+                    """)
+        }
+        try queue.read { db in
+            for scope in [["app.1"], ["app.1", "app.1", "absent", "test", "example"]] {
+                let request = try PerfArchive.request(
+                    db, .semanticSearch, args: ["query": .string("migration")], scope: Scope(apps: scope))
+                let reference = try oldVectors(db, request)
+                let rows = try SearchService.vectorRows(db, request)
+                #expect(rows == reference)
+                #expect(rows.count == 2_500)
+                #expect(rows.prefix(2).map { $0["snippet"] as String } == ["brief1", "transcript1"])
+            }
+        }
+    }
+}
+
+extension PerformanceTests {
+    /// 900k frames plus 99k transcript chunks and 1k briefs. Authorized
+    /// populations range from zero to the whole archive, with distinct times.
+    @Test(.enabled(if: Bench.stress)) func semanticMillion() throws {
+        let queue = try PerfArchive.database { db in
+            try seedVectors(db, count: 900_000)
+            try db.execute(
+                sql: """
+                    INSERT INTO apps VALUES(21,'app.21','Rare',0);
+                    UPDATE segments SET app_id=21 WHERE app_id=20 AND id<=200;
+                    WITH RECURSIVE m(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM m WHERE i<1000)
+                    INSERT INTO meetings(id,started_at_ms,source_bundle_id)
+                    SELECT i,\(PerfArchive.epoch)+i*2000+2,'app.'||CASE WHEN i=20 THEN 21 ELSE 1+(i-1)%20 END FROM m;
+                    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<99000)
+                    INSERT INTO transcript_chunks(id,meeting_id,started_at_ms,ended_at_ms,published_seq,channel,
+                        language,engine,text)
+                    SELECT i,1+(i-1)/99,\(PerfArchive.epoch)+i*2000+1,\(PerfArchive.epoch)+i*2000+2,
+                        i,'system','he','fixture','מבחן' FROM n;
+                    INSERT INTO semantic_vectors(item_kind,item_id,captured_at_ms,model,dim,vector_blob,snippet)
+                    SELECT 'brief',m.id,m.started_at_ms,sv.model,sv.dim,sv.vector_blob,'Brief '||m.id
+                    FROM meetings m JOIN semantic_vectors sv ON sv.id=m.id;
+                    INSERT INTO semantic_vectors(item_kind,item_id,captured_at_ms,model,dim,vector_blob,snippet)
+                    SELECT 'transcript',t.id,t.started_at_ms,sv.model,sv.dim,sv.vector_blob,'Speech '||t.id
+                    FROM transcript_chunks t JOIN semantic_vectors sv ON sv.id=t.id;
+                    """)
+        }
+        for stats in [false, true] {
+            if stats { try queue.write { try $0.execute(sql: "ANALYZE") } }
+            try queue.read { db in
+                let cases = [
+                    ("none", ["absent"]), ("0.1pct", ["app.21"]), ("5pct", ["app.2"]),
+                    ("50pct", (1...10).map { "app.\($0)" }), ("all", (1...21).map { "app.\($0)" }),
+                ]
+                for (name, apps) in cases {
+                    let request = try PerfArchive.request(
+                        db, .semanticSearch, args: ["query": .string("migration")], scope: Scope(apps: apps))
+                    try Bench.compare(
+                        "million-\(name)-stats-\(stats)", before: { try oldVectors(db, request) },
+                        after: { try SearchService.vectorRows(db, request) })
                 }
             }
         }
