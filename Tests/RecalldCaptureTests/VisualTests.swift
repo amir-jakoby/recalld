@@ -1,0 +1,93 @@
+import CoreMedia
+import CoreVideo
+import Foundation
+import RecalldCore
+import RecalldMedia
+import ScreenCaptureKit
+import Testing
+
+@testable import RecalldCapture
+
+func capturePixels(yuv: Bool = false) throws -> CVReadOnlyPixelBuffer {
+    let format = yuv ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+    var attributes = CVPixelBufferCreationAttributes(
+        pixelFormatType: .init(rawValue: format),
+        size: CVImageSize(width: 320, height: 180), bytesPerRowAlignment: 256)
+    attributes.backing = .memory
+    var pixels = try CVMutablePixelBuffer(attributes)
+    pixels.accessUnsafeMutableRawPlaneBytes { planes in
+        for (index, plane) in planes.enumerated() {
+            plane.bytes.initializeMemory(as: UInt8.self, repeating: UInt8(110 + index))
+        }
+    }
+    return CVReadOnlyPixelBuffer(pixels)
+}
+
+func captureFrame(
+    _ index: Int64, pixels: CVReadOnlyPixelBuffer, bundle: String = "dev.test",
+    title: String = "", keyboard: Bool = false
+) -> CapturedFrame {
+    let frame = Frame(
+        timeMS: 10_000 + index * 2000, monotonicNS: index * 2_000_000_000,
+        display: Display(uuid: "fixture", width: pixels.size.width, height: pixels.size.height, scale: 2),
+        bundle: bundle, app: "Synthetic", title: title, window: 1)
+    return CapturedFrame(frame: frame, displayID: 22, pid: 111, pixels: pixels, hebrewKeyboard: keyboard)
+}
+
+struct VisualTests {
+    @Test func streamRateAndDirtyRegionRules() throws {
+        #expect(VisualCaptureAdapter.effectiveRate(0.5) == 0.5)
+        #expect(VisualCaptureAdapter.effectiveRate(2) == 1)
+        #expect(VisualCaptureAdapter.effectiveRate(.nan) == 0.5)
+        let rect = CGRect(x: 1, y: 5, width: 10, height: 20)
+        #expect(ScreenBuffer.rects([NSValue(rect: rect)]) == [rect])
+        #expect(ScreenBuffer.rects([rect.dictionaryRepresentation]) == [rect])
+        #expect(!ScreenBuffer.changed(status: .idle, dirty: [rect], first: true))
+        #expect(!ScreenBuffer.changed(status: .complete, dirty: [], first: false))
+        #expect(ScreenBuffer.changed(status: .complete, dirty: [], first: true))
+        #expect(ScreenBuffer.changed(status: .complete, dirty: nil, first: false))
+        #expect(ScreenBuffer.changed(status: .complete, dirty: [rect], first: false))
+    }
+
+    @Test(arguments: [false, true]) func ownershipAndAdoption(yuv: Bool) throws {
+        let pixels = try capturePixels(yuv: yuv)
+        let sample = CMReadySampleBuffer(pixelBuffer: pixels, presentationTimeStamp: .zero)
+        let adopted = try #require(sample.withUnsafeSampleBuffer { ScreenBuffer.adopt($0) })
+        #expect(adopted.presentationTimeStamp == .zero)
+        let copy = try adopted.content.ownedCopy()
+        #expect(copy.pixelFormatType == pixels.pixelFormatType)
+        #expect(copy.size == pixels.size)
+        #expect((copy.withUnsafeBackingIOSurfaceIfPresent { _ in true } ?? false) == false)
+        let correct = copy.accessUnsafeRawPlaneBytes { output in
+            pixels.accessUnsafeRawPlaneBytes { source in
+                zip(source, output).allSatisfy { a, b in
+                    a.bytes.baseAddress != b.bytes.baseAddress && a.bytes[0] == b.bytes[0]
+                        && a.bytes[179 * a.properties.bytesPerRow / (a.properties.size.height == 180 ? 1 : 2)]
+                            == b.bytes[179 * b.properties.bytesPerRow / (b.properties.size.height == 180 ? 1 : 2)]
+                }
+            }
+        }
+        #expect(correct)
+    }
+
+    @Test func liveRingEvictionAndLatest() throws {
+        let pixels = try capturePixels()
+        let ring = LiveFrameRing()
+        #expect(ring.capacity == 3)
+        for id in 1...10 { ring.insert(captureFrame(Int64(id), pixels: pixels), id: Int64(id)) }
+        #expect(ring.latest?.id == 10)
+        #expect(ring.snapshot(id: 7) == nil)
+        #expect(ring.snapshot(id: 8)?.pixels === pixels)
+        #expect(ring.newestFirst.map(\.id) == [10, 9, 8])
+        ring.clear()
+        #expect(ring.latest == nil)
+    }
+
+    @Test func axVisibleCapAtScalarBoundary() {
+        let prefix = String(repeating: "a", count: 65535)
+        #expect(AXLiteAdapter.capped(prefix + "א") == prefix)
+        #expect(AXLiteAdapter.capped(prefix + "b") == prefix + "b")
+        #expect(AXLiteAdapter.capped(prefix + "🤔x") == prefix)
+        #expect(AXLiteAdapter.capped("שלום e\u{301}").utf8.elementsEqual("שלום e\u{301}".utf8))
+    }
+}

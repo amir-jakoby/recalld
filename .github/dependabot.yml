@@ -1,0 +1,34 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns:
+          - "*"
+    labels:
+      - "dependencies"
+      - "ci"
+
+  - package-ecosystem: "swift"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+      semver-minor-days: 7
+      semver-patch-days: 7
+    ignore:
+      # Exact-pinned in Package.swift (link-bundle.sh patches swift-sdk 1.0.0 SSE source)
+      - dependency-name: "swift-sdk"
+      - dependency-name: "argmax-oss-swift"
+    labels:
+      - "dependencies"
+      - "swift"

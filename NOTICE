@@ -1,0 +1,17 @@
+recalld
+Copyright 2026 Amir Jakoby and recalld contributors
+
+This product includes or depends on open-source software developed by third parties.
+See THIRD_PARTY_LICENSES.md for applicable copyright and license notices:
+
+- GRDB.swift (MIT License) — https://github.com/groue/GRDB.swift
+- Model Context Protocol Swift SDK (Apache-2.0 and MIT dual/mixed components; see upstream LICENSE) — https://github.com/modelcontextprotocol/swift-sdk
+- Argmax OSS Swift / WhisperKit & SpeakerKit (MIT License) — https://github.com/argmaxinc/argmax-oss-swift
+- ONNX Runtime (MIT License) — https://github.com/microsoft/onnxruntime
+
+Optional on-device model weights downloaded separately out-of-process via `scripts/fetch-models.sh`
+(not bundled in this repository or release binaries; subject to each upstream model card):
+- Rivok/paddleocr-hebrew (Apache-2.0) — https://huggingface.co/Rivok/paddleocr-hebrew
+- ivrit-ai/whisper-large-v3-turbo CoreML conversion (MIT / Apache-2.0; see upstream model card) — https://huggingface.co/eranshir/ivrit-ai-whisper-large-v3-turbo-coreml
+- openai/whisper-large-v3-turbo CoreML & OpenAI whisper-large-v3 tokenizer (MIT License) — https://huggingface.co/argmaxinc/whisperkit-coreml & https://huggingface.co/openai/whisper-large-v3
+- argmaxinc/speakerkit-coreml diarization models (CC-BY-4.0; attribution to Argmax, Inc. and upstream pyannote/WeSpeaker authors) — https://huggingface.co/argmaxinc/speakerkit-coreml

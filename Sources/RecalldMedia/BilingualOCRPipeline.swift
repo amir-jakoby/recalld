@@ -1,0 +1,282 @@
+import Accelerate
+import Carbon.HIToolbox
+import CoreGraphics
+import Foundation
+import RecalldCore
+import Synchronization
+
+public struct OCRHints: Sendable {
+    public var hebrewKeyboard: Bool
+    public var hebrewApp: Bool
+    public var hebrewScript: Bool
+    public var alwaysBilingual: Bool
+    public var needsHebrew: Bool { alwaysBilingual || hebrewKeyboard || hebrewApp || hebrewScript }
+
+    public init(
+        title: String = "", axText: String = "", hebrewKeyboard: Bool = false,
+        hebrewApp: Bool = false, alwaysBilingual: Bool = false
+    ) {
+        self.hebrewKeyboard = hebrewKeyboard
+        self.hebrewApp = hebrewApp
+        self.alwaysBilingual = alwaysBilingual
+        hebrewScript =
+            title.unicodeScalars.contains(where: HebrewPostProcessor.isHebrewBlock)
+            || axText.unicodeScalars.contains(where: HebrewPostProcessor.isHebrewBlock)
+    }
+
+    /// Read this at capture time. Input source may have changed by the time OCR runs.
+    @MainActor public static func currentKeyboardIsHebrew() -> Bool {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+            let value = TISGetInputSourceProperty(source, kTISPropertyInputSourceLanguages)
+        else { return false }
+        let languages = Unmanaged<CFArray>.fromOpaque(value).takeUnretainedValue() as? [String]
+        return languages?.contains { $0 == "he" || $0.hasPrefix("he-") } == true
+    }
+}
+
+public protocol ScreenTextExtracting: Sendable {
+    func warmUp() async
+    func hasHebrewModel() async -> Bool
+    func recognize(_ image: CGImage, hints: OCRHints) async -> OCRExtraction
+    func releaseMemory() async
+}
+
+extension ScreenTextExtracting {
+    public func hasHebrewModel() async -> Bool { true }
+    public func releaseMemory() async {}
+}
+
+public struct VisionPassResult: Sendable {
+    public let observation: Observation
+    public let preparedImage: CGImage
+    public let latinRegions: [CGRect]
+    public let latinWords: [CGRect]
+    public let strictASCII: [CGRect]
+}
+
+/// Optional fast-path interface allowing `ArchiveIndexer` to decouple Vision ANE workers
+/// from Rivok CPU lanes during high-throughput AC catch-up with zero head-of-line blocking.
+public protocol DecoupledScreenTextExtracting: ScreenTextExtracting {
+    var hebrewLaneCount: Int { get }
+    func recognizeVisionOnly(_ image: CGImage, maxWidth: Int) async -> VisionPassResult?
+    func recognizeHebrew(_ visionPass: VisionPassResult, forceFull: Bool) async -> Observation?
+}
+
+public struct OCRExtraction: Sendable {
+    public let observations: [Observation]
+    public let failed: Bool
+    public init(_ observations: [Observation], failed: Bool = false) {
+        self.observations = observations
+        self.failed = failed
+    }
+}
+
+public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
+    private let vision = VisionOCREngine()
+    private let workers: [HebrewWorker]
+    private let laneCounter = LaneCounter()
+    public var hebrewLaneCount: Int { workers.count }
+
+    public init(models: LocalModels, nrtrHebrewOnlyGate: Bool = true) {
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        let lanes = min(4, max(2, cores / 4))
+        workers = (0..<lanes).map { _ in HebrewWorker(models: models, gated: nrtrHebrewOnlyGate) }
+    }
+
+    public func warmUp() async { await vision.warmUp() }
+    public func hasHebrewModel() async -> Bool { await workers[0].available }
+    public func releaseMemory() async {
+        for worker in workers { await worker.unload() }
+    }
+
+    /// Distinguishes genuine Hebrew text on screen (>= 1 word with >= 3 Hebrew letters, or
+    /// >= 2 distinct Hebrew tokens) from isolated 2-letter UI/icon artifacts.
+    public static func hasConfirmedHebrew(_ observation: Observation) -> Bool {
+        var twoLetterTokens = 0
+        for token in observation.text.split(whereSeparator: { $0.isWhitespace || $0.isPunctuation }) {
+            let heCount = token.unicodeScalars.count(where: HebrewPostProcessor.isHebrewBlock)
+            if heCount >= 3 { return true }
+            if heCount >= 2 { twoLetterTokens += 1 }
+        }
+        return twoLetterTokens >= 2
+    }
+
+    public func recognizeVisionOnly(_ image: CGImage, maxWidth: Int) async -> VisionPassResult? {
+        if Task.isCancelled { return nil }
+        let prepared: CGImage =
+            if image.width > maxWidth {
+                (try? StillStore.resized(image, width: maxWidth, interpolation: .medium)) ?? image
+            } else {
+                image
+            }
+        guard let res = try? await vision.recognizeWithCoverage(prepared, maxWidth: maxWidth) else { return nil }
+        if Task.isCancelled { return nil }
+        return VisionPassResult(
+            observation: res.observation, preparedImage: prepared,
+            latinRegions: res.latinRegions, latinWords: res.latinWords, strictASCII: res.strictASCII)
+    }
+
+    public func recognizeHebrew(_ visionPass: VisionPassResult, forceFull: Bool) async -> Observation? {
+        if Task.isCancelled { return nil }
+        let hebrew = workers[laneCounter.next() % workers.count]
+        guard let detection = try? await hebrew.detect(visionPass.preparedImage) else { return nil }
+        if Task.isCancelled { return nil }
+        return try? await hebrew.recognize(
+            detection, latinRegions: visionPass.latinRegions, latinWords: visionPass.latinWords,
+            strictASCII: visionPass.strictASCII, forceFull: forceFull)
+    }
+
+    public func recognize(_ image: CGImage, hints: OCRHints) async -> OCRExtraction {
+        // A structured child keeps indexing cancellation attached to the inference work.
+        await withTaskGroup(of: OCRExtraction.self) { group in
+            group.addTask(priority: .utility) { await extract(image, hints: hints) }
+            return await group.next() ?? OCRExtraction([])
+        }
+    }
+
+    private func extract(_ image: CGImage, hints: OCRHints) async -> OCRExtraction {
+        if Task.isCancelled { return OCRExtraction([]) }
+        let hebrew = workers[laneCounter.next() % workers.count]
+        let forceFull = hints.hebrewApp || hints.hebrewKeyboard || hints.hebrewScript
+        let maxWidth = forceFull ? 2048 : 1920
+        // Resize oversized Retina screenshots once so Vision and Rivok do not each pay for a
+        // separate CoreGraphics resample pass or hold duplicate full-resolution buffers.
+        let prepared: CGImage =
+            if image.width > maxWidth {
+                (try? StillStore.resized(image, width: maxWidth, interpolation: .medium)) ?? image
+            } else {
+                image
+            }
+        // Overlap single-threaded CPU FP32 detection with Vision ANE (~190ms hidden inside Vision).
+        // Either tier can still succeed alone.
+        async let visionResult = try? vision.recognizeWithCoverage(prepared, maxWidth: maxWidth)
+        let detection = hints.needsHebrew ? try? await hebrew.detect(prepared) : nil
+        let primary = await visionResult
+        if Task.isCancelled { return OCRExtraction([]) }
+        let mixed: Observation?
+        if let detection {
+            mixed = try? await hebrew.recognize(
+                detection, latinRegions: primary?.latinRegions ?? [], latinWords: primary?.latinWords ?? [],
+                strictASCII: primary?.strictASCII ?? [], forceFull: forceFull)
+        } else {
+            mixed = nil
+        }
+        if Task.isCancelled { return OCRExtraction([], failed: false) }
+        return OCRExtraction(
+            [primary?.observation, mixed].compactMap { $0 },
+            failed: primary == nil || (hints.needsHebrew && mixed == nil))
+    }
+
+    private final class LaneCounter: Sendable {
+        private let counter = Mutex(0)
+        func next() -> Int {
+            counter.withLock { value in
+                let current = value
+                value &+= 1
+                return current
+            }
+        }
+    }
+
+    private actor HebrewWorker {
+        let models: LocalModels
+        let gated: Bool
+        var engine: RivokOCR?
+        var available: Bool { engine != nil || models.rivokReady }
+
+        init(models: LocalModels, gated: Bool) {
+            self.models = models
+            self.gated = gated
+        }
+
+        func unload() {
+            engine = nil
+        }
+
+        func detect(_ image: CGImage) throws -> RivokOCR.Detection {
+            try Task.checkCancellation()
+            if engine == nil {
+                guard models.rivokReady else { throw ModelError.notProvisioned(models.rivok.lastPathComponent) }
+                var config = RivokOCRConfiguration.word
+                config.ctc = "server-svtrv2/ctc.int8.onnx"
+                config.nrtrHebrewOnlyGate = gated
+                // Round-2 Autoresearch-proven config:
+                // - maxNRTRFallbacks = 0 keeps 99.6% HE recall while freeing 95 MB RAM/lane + ~200ms/frame.
+                // - batchSize = 1 is 2.1× faster than batchSize = 4 on Apple Silicon CPU INT8 SVTRv2.
+                // - hebrewProbeCount = 8 spatially stratified across screen zones with strict confidence gate.
+                config.maxNRTRFallbacks = 0
+                config.hebrewProbeCount = 8
+                config.maxSide = 960
+                config.maxWidth = 256
+                config.batchSize = 1
+                config.concurrentBatches = min(3, max(2, ProcessInfo.processInfo.activeProcessorCount / 5))
+                engine = try RivokOCR(
+                    runtime: OrtRuntime(intraOpThreads: 1), modelsDirectory: models.rivok.path, configuration: config)
+            }
+            guard let engine else { throw ModelError.inferenceFailed }
+            return try engine.detect(BGRImage(image))
+        }
+
+        func recognize(
+            _ detection: RivokOCR.Detection, latinRegions: [CGRect], latinWords: [CGRect],
+            strictASCII: [CGRect], forceFull: Bool
+        ) throws -> Observation {
+            try Task.checkCancellation()
+            guard let engine else { throw ModelError.inferenceFailed }
+            let lines = try engine.read(
+                detection, latinRegions: latinRegions, latinWords: latinWords,
+                strictASCII: strictASCII, forceFull: forceFull
+            ).lines
+            return RivokOCR.observation(lines, width: detection.image.width, height: detection.image.height)
+        }
+    }
+}
+
+extension BGRImage {
+    init(_ image: CGImage) throws {
+        let width = image.width
+        let height = image.height
+        let space = image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpaceCreateDeviceRGB()
+        var bgrx = [UInt8](repeating: 0, count: width * height * 4)
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
+        try bgrx.withUnsafeMutableBytes { buffer in
+            guard
+                let context = CGContext(
+                    data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                    space: space, bitmapInfo: bitmapInfo)
+            else { throw ArchiveError.damaged }
+            context.interpolationQuality = .none
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        var bgr = [UInt8](repeating: 0, count: width * height * 3)
+        let error: vImage_Error = bgrx.withUnsafeMutableBytes { srcBytes in
+            bgr.withUnsafeMutableBytes { dstBytes in
+                var src = vImage_Buffer(
+                    data: srcBytes.baseAddress, height: vImagePixelCount(height),
+                    width: vImagePixelCount(width), rowBytes: width * 4)
+                var dst = vImage_Buffer(
+                    data: dstBytes.baseAddress, height: vImagePixelCount(height),
+                    width: vImagePixelCount(width), rowBytes: width * 3)
+                // Little-endian noneSkipFirst stores [B, G, R, X]; stripping byte 3 yields [B, G, R].
+                return vImageConvert_RGBA8888toRGB888(&src, &dst, vImage_Flags(kvImageNoFlags))
+            }
+        }
+        guard error == kvImageNoError else { throw ArchiveError.damaged }
+        self.init(width: width, height: height, data: bgr)
+    }
+}
+
+extension RivokOCR {
+    static func observation(_ lines: [OCRLine], width: Int, height: Int) -> Observation {
+        .lines(
+            lines.map { line in
+                let b = line.box
+                return (
+                    line.text,
+                    CGRect(
+                        x: Double(b.x1) / Double(width), y: Double(b.y1) / Double(height),
+                        width: Double(b.x2 - b.x1) / Double(width), height: Double(b.y2 - b.y1) / Double(height))
+                )
+            }, source: .paddleOCRHe)
+    }
+}

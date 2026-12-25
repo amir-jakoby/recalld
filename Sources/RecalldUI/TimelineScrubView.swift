@@ -1,0 +1,985 @@
+import AppKit
+import QuartzCore
+
+/// Pure timeline math. The playhead is fixed at the horizontal center and time moves under
+/// it, so `centerMS` is the scrubbed instant and one number, `secondsPerPoint`, is the zoom.
+public struct TimelineLayout: Equatable, Sendable {
+    /// 20 ms per point: a 1,000-point strip shows 20 seconds.
+    public static let minSecondsPerPoint = 0.02
+    /// 400 s per point: the same strip shows a little over four and a half days.
+    public static let maxSecondsPerPoint = 400.0
+    /// A static screen produces no frames. Tint that long past the last one, then stop claiming.
+    public static let quietTailMS: Int64 = 120_000
+
+    public var centerMS: Double
+    public private(set) var secondsPerPoint: Double
+    public var width: Double
+
+    public init(centerMS: Double, secondsPerPoint: Double = 1.5, width: Double) {
+        self.centerMS = centerMS
+        self.secondsPerPoint = Self.clamp(secondsPerPoint)
+        self.width = width
+    }
+
+    private static func clamp(_ value: Double) -> Double {
+        guard value.isFinite else { return 1.5 }
+        return min(maxSecondsPerPoint, max(minSecondsPerPoint, value))
+    }
+
+    private var msPerPoint: Double { secondsPerPoint * 1000 }
+
+    public func timeMS(atX x: Double) -> Int64 { Int64((centerMS + (x - width / 2) * msPerPoint).rounded()) }
+    public func x(forTimeMS time: Int64) -> Double { width / 2 + (Double(time) - centerMS) / msPerPoint }
+    public var visibleRange: ClosedRange<Int64> { timeMS(atX: 0)...max(timeMS(atX: 0), timeMS(atX: width)) }
+
+    /// A positive delta drags the strip to the right, which brings earlier time to the playhead.
+    public mutating func scroll(byPoints delta: Double) { centerMS -= delta * msPerPoint }
+
+    public mutating func setZoom(secondsPerPoint value: Double) { secondsPerPoint = Self.clamp(value) }
+
+    /// Normalized logarithmic zoom position: `0` at max zoom-in (20s), `1` at max zoom-out (4.5d).
+    public var zoomProgress: Double {
+        let lo = log(Self.minSecondsPerPoint)
+        let hi = log(Self.maxSecondsPerPoint)
+        return min(1, max(0, (log(secondsPerPoint) - lo) / (hi - lo)))
+    }
+
+    /// Continuous `0...1` progress within the current ruler step, for smoothly emerging sub-ticks.
+    public var vernierProgress: Double {
+        guard let idx = Self.steps.firstIndex(of: tickSeconds), idx > 0 else { return 1 }
+        let stepSpacing = tickSeconds / secondsPerPoint
+        let ratio = tickSeconds / Self.steps[idx - 1]
+        // At stepSpacing == 96 we just switched to this step (0.0); at 96 * ratio we are about to subdivide (1.0).
+        return min(1, max(0, (stepSpacing - 96) / max(1, 96 * (ratio - 1))))
+    }
+
+    /// Human-readable label of the currently visible time window (e.g. `"45s"`, `"12m"`, `"2.5h"`, `"2d"`).
+    public var spanLabel: String {
+        let seconds = secondsPerPoint * max(1, width)
+        if seconds < 90 { return "\(Int(seconds.rounded()))s" }
+        if seconds < 5400 { return "\(Int((seconds / 60).rounded()))m" }
+        if seconds < 129_600 {
+            let hours = seconds / 3600
+            return hours < 10 ? String(format: "%.1fh", hours) : "\(Int(hours.rounded()))h"
+        }
+        let days = seconds / 86400
+        return String(format: "%.1fd", days)
+    }
+
+    /// Pinch gesture. The instant under `anchorX` stays under the fingers.
+    public mutating func zoom(magnification: Double, anchorX: Double) {
+        let anchor = centerMS + (anchorX - width / 2) * msPerPoint
+        secondsPerPoint = Self.clamp(secondsPerPoint / max(0.2, 1 + magnification))
+        centerMS = anchor - (anchorX - width / 2) * msPerPoint
+    }
+
+    /// Sets `secondsPerPoint` while keeping the instant under `anchorX` pinned in place.
+    public mutating func setZoomAnchored(secondsPerPoint value: Double, anchorX: Double) {
+        let anchor = centerMS + (anchorX - width / 2) * msPerPoint
+        secondsPerPoint = Self.clamp(value)
+        centerMS = anchor - (anchorX - width / 2) * msPerPoint
+    }
+
+    public mutating func clampCenter(to bounds: ClosedRange<Int64>?) {
+        guard let bounds else { return }
+        centerMS = min(Double(bounds.upperBound), max(Double(bounds.lowerBound), centerMS))
+    }
+
+    public struct Span: Equatable, Sendable {
+        public let x0, x1: Double
+        public let bundleID, appName: String
+        /// The app stayed in front with nothing new to capture.
+        public let quiet: Bool
+    }
+
+    /// App-colored spans clipped to the strip. Several segments inside one point collapse into
+    /// the first, so the result never grows past a few entries per point however far zoomed out.
+    public func spans(_ segments: [TimelineSegment], gaps: [TimelineGap]) -> [Span] {
+        var result: [Span] = []
+        var column = -Double.infinity
+        func append(_ span: Span) {
+            // Active spans are at least a point and a half wide, so "narrow" means under two.
+            if span.x1 - span.x0 < 2 {
+                guard span.x0.rounded(.down) > column else { return }
+                column = span.x0.rounded(.down)
+            }
+            result.append(span)
+        }
+        for (index, segment) in segments.enumerated() {
+            let start = x(forTimeMS: segment.startMS)
+            guard start <= width else { break }
+            let end = max(x(forTimeMS: segment.endMS), start + 1.5)
+            // The tint ends at the next visit, at a known gap, or after the quiet limit.
+            var limit = segment.endMS + Self.quietTailMS
+            if index + 1 < segments.count { limit = min(limit, segments[index + 1].startMS) }
+            // Gaps arrive ordered by start. Find the first one that begins after this visit.
+            var low = 0
+            var high = gaps.count
+            while low < high {
+                let middle = (low + high) / 2
+                if gaps[middle].startMS < segment.endMS { low = middle + 1 } else { high = middle }
+            }
+            if low < gaps.count { limit = min(limit, gaps[low].startMS) }
+            let tail = x(forTimeMS: limit)
+            if end >= 0 {
+                append(
+                    Span(
+                        x0: max(0, start), x1: min(width, end), bundleID: segment.bundleID,
+                        appName: segment.appName, quiet: false))
+            }
+            if tail - end >= 1, tail >= 0, end <= width {
+                append(
+                    Span(
+                        x0: max(0, end), x1: min(width, tail), bundleID: segment.bundleID,
+                        appName: segment.appName, quiet: true))
+            }
+        }
+        return result
+    }
+
+    public struct Band: Equatable, Sendable {
+        public let x0, x1: Double
+        public let reason: String
+    }
+
+    /// Hatched intervals in which capture was off. An open gap runs to `nowMS`.
+    public func bands(_ gaps: [TimelineGap], nowMS: Int64) -> [Band] {
+        gaps.compactMap { gap in
+            let x0 = max(0, x(forTimeMS: gap.startMS))
+            let x1 = min(width, x(forTimeMS: max(gap.startMS, gap.endMS ?? nowMS)))
+            return x1 - x0 >= 0.5 ? Band(x0: x0, x1: x1, reason: gap.reason) : nil
+        }
+    }
+
+    /// Merges consecutive gaps that have no captured segment between them (e.g. a brief restart
+    /// between two low-battery or paused gaps) and any bands within 2 pt horizontally, so each
+    /// continuous capture-off stretch draws a single centered `"Capture off"` label.
+    public func mergedGapBands(_ gaps: [TimelineGap], segments: [TimelineSegment], nowMS: Int64) -> [Band] {
+        let sorted = gaps.sorted { $0.startMS < $1.startMS }
+        var coalesced: [(startMS: Int64, endMS: Int64, reason: String)] = []
+        for gap in sorted {
+            let start = gap.startMS
+            let end = max(start, gap.endMS ?? nowMS)
+            if let last = coalesced.last {
+                let hasSegmentBetween =
+                    start > last.endMS
+                    && segments.contains { $0.endMS > last.endMS && $0.startMS < start }
+                if !hasSegmentBetween {
+                    coalesced[coalesced.count - 1].endMS = max(last.endMS, end)
+                    continue
+                }
+            }
+            coalesced.append((start, end, gap.reason))
+        }
+        var projected: [Band] = []
+        for item in coalesced {
+            let x0 = max(0, x(forTimeMS: item.startMS))
+            let x1 = min(width, x(forTimeMS: item.endMS))
+            guard x1 - x0 >= 0.5 else { continue }
+            if let last = projected.last, x0 <= last.x1 + 2 {
+                projected[projected.count - 1] = Band(x0: last.x0, x1: max(last.x1, x1), reason: last.reason)
+            } else {
+                projected.append(Band(x0: x0, x1: x1, reason: item.reason))
+            }
+        }
+        return projected
+    }
+
+    static let steps: [Double] = [
+        1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172_800, 604_800,
+    ]
+
+    /// The smallest round step that keeps labels at least 96 points apart.
+    public var tickSeconds: Double { Self.steps.first { $0 / secondsPerPoint >= 96 } ?? 604_800 }
+
+    public struct Tick: Equatable, Sendable {
+        public let x: Double
+        public let timeMS: Int64
+    }
+
+    /// How many unlabeled marks divide one labeled step, so that each lands on a round time too.
+    public var tickDivisions: Int {
+        switch tickSeconds {
+        case 15, 30, 900, 1800, 10800: 3
+        case 60, 3600, 21600: 6
+        case 2, 120, 7200, 43200, 86400, 172_800: 4
+        case 604_800: 7
+        default: 5
+        }
+    }
+
+    /// Ticks on round local times. Hour and day steps align to the zone, not to UTC.
+    public func ticks(zoneOffsetSeconds: Int = TimeZone.current.secondsFromGMT()) -> [Tick] {
+        marks(every: tickSeconds, zoneOffsetSeconds: zoneOffsetSeconds, limit: 64)
+    }
+
+    /// The marks between two labels. Labeled instants are part of the result.
+    public func minorTicks(zoneOffsetSeconds: Int = TimeZone.current.secondsFromGMT()) -> [Tick] {
+        marks(every: tickSeconds / Double(tickDivisions), zoneOffsetSeconds: zoneOffsetSeconds, limit: 448)
+    }
+
+    private func marks(every seconds: Double, zoneOffsetSeconds: Int, limit: Int) -> [Tick] {
+        let step = max(1, Int64(seconds * 1000))
+        let offset = Int64(zoneOffsetSeconds) * 1000
+        let range = visibleRange
+        var time = ((range.lowerBound + offset) / step) * step - offset
+        var ticks: [Tick] = []
+        while time <= range.upperBound && ticks.count < limit {
+            if time >= range.lowerBound { ticks.append(Tick(x: x(forTimeMS: time), timeMS: time)) }
+            time += step
+        }
+        return ticks
+    }
+}
+
+/// The scrub strip. Trackpad scroll events only accumulate a delta. One display-link tick per
+/// refresh applies it, redraws the handful of visible spans and reports a single scrub
+/// position, so a 120 Hz display gets 120 updates and a burst of events never queues work.
+///
+/// The playhead is the committed instant. A pointer that only hovers moves the skimmer, a ghost
+/// line with its own report, and leaves the playhead alone until a click or a drag.
+public final class TimelineScrubView: NSView {
+    /// Ruler, segment lane and meeting row.
+    public static let preferredHeight: CGFloat = 86
+    private static let laneTop: CGFloat = 31
+    private static let laneHeight: CGFloat = 34
+    private static let badgeFrame = (y: CGFloat(5), height: CGFloat(18))
+
+    public struct Skim: Equatable, Sendable {
+        /// Where the ghost line stands, in view coordinates.
+        public let x: Double
+        /// The instant a click there would open.
+        public let timeMS: Int64
+    }
+
+    public var onScrub: ((_ timeMS: Int64, _ direction: Int) -> Void)?
+    public var onJump: ((Int64) -> Void)?
+    public var onSkim: ((Skim?) -> Void)?
+    /// Where the pointer really is. The ghost stops at the ends of the archive, the pointer does not.
+    private var pointerX: Double?
+    public private(set) var skim: Skim? {
+        didSet {
+            guard skim != oldValue else { return }
+            ghost.isHidden = skim == nil
+            if let skim {
+                ghost.frame = CGRect(
+                    x: (skim.x - 0.5).rounded(), y: Self.laneTop - 8, width: 1, height: Self.laneHeight + 12)
+            }
+            onSkim?(skim)
+        }
+    }
+    public var onVisibleRange: ((ClosedRange<Int64>) -> Void)?
+    public private(set) var layout = TimelineLayout(centerMS: 0, width: 0)
+    /// Longest main-thread tick since the strip last went idle, in milliseconds.
+    public private(set) var worstTickMS = 0.0
+    public var data: TimelineData? {
+        didSet {
+            layout.clampCenter(to: data?.bounds)
+            needsDisplay = true
+        }
+    }
+    public var nowMS: () -> Int64 = { Int64(Date.now.timeIntervalSince1970 * 1000) }
+
+    private var link: CADisplayLink?
+    private var pendingScroll = 0.0
+    private var pendingZoom = 0.0
+    private var zoomAnchor = 0.0
+    private var zoomTargetLogSPP: Double?
+    private var zoomVelocity = 0.0
+    private var zoomActive = false
+    private var zoomIdleTimer = 0.0
+    private var lastGestureTimestamp = -1.0
+    /// Optical zoom feedback intensity (`0...1`), driving anchor reticle, focal sheen, and scale pill.
+    private var zoomVisual = 0.0
+    private var zoomHold = 0.0
+    private var lastDetentStep: Double?
+    private var target: Double?
+    private var direction = 0
+    private var idle = 0
+    private var lastTick = 0.0
+    private var dragOrigin: CGFloat?
+    private var dragged = false
+    private var labels: [String: NSAttributedString] = [:]
+    private let ghost = NSView()
+    /// Extra glow after a jump, from 1 down to 0.
+    private var pulse = 0.0
+
+    public override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        layout.width = frame.width
+        ghost.wantsLayer = true
+        ghost.isHidden = true
+        addSubview(ghost)
+        addTrackingArea(
+            NSTrackingArea(
+                rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                owner: self))
+        setAccessibilityElement(true)
+        setAccessibilityRole(.slider)
+        setAccessibilityLabel("Timeline")
+        viewDidChangeEffectiveAppearance()
+    }
+
+    @available(*, unavailable)
+    public required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    public override var isFlipped: Bool { true }
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    // The ghost line never takes a click from the strip.
+    public override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
+
+    public override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            ghost.layer?.backgroundColor = HUDTheme.primaryText.withAlphaComponent(0.45).cgColor
+        }
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        link?.invalidate()
+        link = nil
+        guard let window else { return }
+        let link = window.displayLink(target: self, selector: #selector(step(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.isPaused = true
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    public override func setFrameSize(_ size: NSSize) {
+        super.setFrameSize(size)
+        layout.width = size.width
+        needsDisplay = true
+    }
+
+    /// Centers the playhead on an instant. A short hop glides unless motion is reduced. A
+    /// jump of more than a strip and a half lands at once, since the content in between
+    /// would only blur past. So does any move while the panel is hidden: it opens settled.
+    public func setCenter(_ timeMS: Int64, animated: Bool) {
+        let distance = abs(layout.x(forTimeMS: timeMS) - layout.width / 2)
+        let glides = animated && !HUDTheme.reduceMotion && link != nil && window?.isVisible == true
+        if glides && distance > 0.5 && distance < layout.width * 1.5 {
+            target = Double(timeMS)
+            wake()
+        } else {
+            target = nil
+            layout.centerMS = Double(timeMS)
+            layout.clampCenter(to: data?.bounds)
+            needsDisplay = true
+            refreshSkim()
+            onVisibleRange?(layout.visibleRange)
+        }
+    }
+
+    /// Shows `seconds` of history across the strip.
+    public func setVisibleSeconds(_ seconds: Double, animated: Bool = false, anchorX: Double? = nil) {
+        let targetSPP = min(
+            TimelineLayout.maxSecondsPerPoint,
+            max(TimelineLayout.minSecondsPerPoint, seconds / max(1, layout.width)))
+        if animated && !HUDTheme.reduceMotion && link != nil && window?.isVisible == true {
+            zoomAnchor = clampedAnchorX(anchorX ?? layout.width / 2)
+            zoomTargetLogSPP = log(targetSPP)
+            zoomVelocity = 0
+            zoomHold = 0.55
+            zoomVisual = max(zoomVisual, 0.85)
+            wake()
+            return
+        }
+        zoomTargetLogSPP = nil
+        zoomVelocity = 0
+        if let anchorX {
+            layout.setZoomAnchored(secondsPerPoint: targetSPP, anchorX: clampedAnchorX(anchorX))
+        } else {
+            layout.setZoom(secondsPerPoint: targetSPP)
+        }
+        needsDisplay = true
+        refreshSkim()
+        onVisibleRange?(layout.visibleRange)
+    }
+
+    /// Smoothly zooms by a multiplicative factor (`> 1` zooms in, `< 1` zooms out).
+    public func zoomBy(factor: Double, anchorX: Double? = nil) {
+        guard factor > 0, factor.isFinite else { return }
+        let baseSPP = zoomTargetLogSPP.map(exp) ?? layout.secondsPerPoint
+        let nextSeconds = (baseSPP / factor) * max(1, layout.width)
+        setVisibleSeconds(nextSeconds, animated: true, anchorX: anchorX ?? layout.width / 2)
+    }
+
+    /// Resets the timeline zoom to a comfortable 15-minute window centered on the playhead.
+    public func resetZoom() {
+        setVisibleSeconds(900, animated: true, anchorX: layout.width / 2)
+    }
+
+    /// Two-finger double-tap smart zoom: smoothly toggles between macro (2h) and micro (2m) views.
+    public func smartZoom(atX x: Double? = nil) {
+        let currentSpan = layout.secondsPerPoint * max(1, layout.width)
+        let targetSpan: Double = currentSpan > 600 ? 120 : 7200
+        setVisibleSeconds(targetSpan, animated: true, anchorX: x ?? layout.width / 2)
+    }
+
+    private func clampedAnchorX(_ x: Double) -> Double {
+        min(max(0, layout.width), max(0, x))
+    }
+
+    private func anchorX(forWindowPoint windowPoint: NSPoint) -> Double {
+        let localX = convert(windowPoint, from: nil).x
+        if localX < 0 || localX > layout.width { return layout.width / 2 }
+        return localX
+    }
+
+    private func anchorX(for event: NSEvent) -> Double {
+        anchorX(forWindowPoint: event.locationInWindow)
+    }
+
+    /// Called by `HUDPanel` so trackpad pinch works anywhere over the HUD, not only inside the strip.
+    func handlePanelMagnify(_ event: NSEvent) {
+        guard event.timestamp != lastGestureTimestamp else { return }
+        lastGestureTimestamp = event.timestamp
+        applyZoomGesture(magnification: event.magnification, anchorX: anchorX(for: event), phase: event.phase)
+    }
+
+    /// Called by `HUDPanelController`'s global monitor when the HUD is non-activating over another app.
+    func handleExternalMagnify(
+        magnification: Double, windowPoint: NSPoint, phase: NSEvent.Phase, timestamp: TimeInterval
+    ) {
+        guard timestamp != lastGestureTimestamp else { return }
+        lastGestureTimestamp = timestamp
+        applyZoomGesture(
+            magnification: magnification, anchorX: anchorX(forWindowPoint: windowPoint), phase: phase)
+    }
+
+    /// Called by `HUDPanel` for two-finger double-tap smart zoom anywhere over the HUD.
+    func handlePanelSmartMagnify(_ event: NSEvent) {
+        guard event.timestamp != lastGestureTimestamp else { return }
+        lastGestureTimestamp = event.timestamp
+        smartZoom(atX: anchorX(for: event))
+    }
+
+    /// Called by `HUDPanelController`'s global monitor for two-finger double-tap smart zoom.
+    func handleExternalSmartMagnify(windowPoint: NSPoint, timestamp: TimeInterval) {
+        guard timestamp != lastGestureTimestamp else { return }
+        lastGestureTimestamp = timestamp
+        smartZoom(atX: anchorX(forWindowPoint: windowPoint))
+    }
+
+    /// Called by `HUDPanel` for `Option + scroll` precision zooming anywhere over the HUD.
+    func handleOptionScrollZoom(_ event: NSEvent) {
+        guard event.momentumPhase.isEmpty else { return }
+        let delta =
+            abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX)
+            ? event.scrollingDeltaY : event.scrollingDeltaX
+        guard delta != 0 else { return }
+        let mag = (event.hasPreciseScrollingDeltas ? delta * 0.008 : delta * 0.08)
+        applyZoomGesture(magnification: mag, anchorX: anchorX(for: event), phase: event.phase)
+    }
+
+    private static let hapticScaleBoundaries: Set<Double> = [10, 30, 60, 300, 900, 3600, 21600, 86400]
+
+    private func maybeFireZoomHaptic() {
+        let step = layout.tickSeconds
+        defer { lastDetentStep = step }
+        guard let previous = lastDetentStep, previous != step,
+            Self.hapticScaleBoundaries.contains(step) || Self.hapticScaleBoundaries.contains(previous),
+            window?.isVisible == true
+        else { return }
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+
+    private func applyZoomGesture(magnification: Double, anchorX: Double, phase: NSEvent.Phase) {
+        skim(toX: nil)
+        zoomAnchor = clampedAnchorX(anchorX)
+        zoomIdleTimer = 0
+        if phase == .began {
+            zoomActive = true
+            zoomVelocity = 0
+            zoomTargetLogSPP = log(layout.secondsPerPoint)
+            lastDetentStep = layout.tickSeconds
+        } else if phase == .changed {
+            zoomActive = true
+        }
+        // Keep headless tests (`link == nil`) completely synchronous and exact.
+        if link == nil || HUDTheme.reduceMotion {
+            pendingZoom += magnification
+            apply(elapsed: 0)
+            return
+        }
+        let gain = 1.65
+        let factor = max(0.25, 1 + magnification * gain)
+        let deltaLog = -log(factor)
+        let currentTarget = zoomTargetLogSPP ?? log(layout.secondsPerPoint)
+        let minLog = log(TimelineLayout.minSecondsPerPoint)
+        let maxLog = log(TimelineLayout.maxSecondsPerPoint)
+        // Subtle rubber-band resistance beyond min/max limits, springing cleanly back on release.
+        let overshootMargin = 0.22
+        let proposed = currentTarget + deltaLog
+        if proposed < minLog {
+            let over = minLog - proposed
+            zoomTargetLogSPP = minLog - min(overshootMargin, over * 0.35)
+        } else if proposed > maxLog {
+            let over = proposed - maxLog
+            zoomTargetLogSPP = maxLog + min(overshootMargin, over * 0.35)
+        } else {
+            zoomTargetLogSPP = proposed
+        }
+        zoomVelocity = zoomVelocity * 0.5 + deltaLog * 14
+        zoomVisual = min(1, zoomVisual + 0.35)
+        zoomHold = 0.50
+        if phase == .ended || phase == .cancelled {
+            finishActiveZoom()
+        }
+        wake()
+    }
+
+    private func finishActiveZoom() {
+        zoomActive = false
+        let minLog = log(TimelineLayout.minSecondsPerPoint)
+        let maxLog = log(TimelineLayout.maxSecondsPerPoint)
+        let currentTarget = zoomTargetLogSPP ?? log(layout.secondsPerPoint)
+        zoomTargetLogSPP = min(maxLog, max(minLog, currentTarget + zoomVelocity * 0.045))
+        zoomVelocity = 0
+        zoomHold = 0.48
+    }
+
+    private func wake() {
+        idle = 0
+        guard let link, link.isPaused else { return }
+        lastTick = 0
+        worstTickMS = 0
+        link.isPaused = false
+    }
+
+    // MARK: Skimming
+
+    /// Puts the ghost line at `x`, or removes it. It stops at the first and last captured
+    /// instant, because that is where a click would land.
+    func skim(toX x: Double?) {
+        pointerX = x
+        guard let x, layout.width > 0, data != nil else {
+            skim = nil
+            return
+        }
+        let time = clamped(layout.timeMS(atX: min(layout.width, max(0, x))))
+        skim = Skim(x: min(layout.width, max(0, layout.x(forTimeMS: time))), timeMS: time)
+    }
+
+    /// The strip moved under a resting pointer.
+    private func refreshSkim() { if skim != nil { skim(toX: pointerX) } }
+
+    private func clamped(_ time: Int64) -> Int64 {
+        guard let bounds = data?.bounds else { return time }
+        return min(bounds.upperBound, max(bounds.lowerBound, time))
+    }
+
+    public override func mouseMoved(with event: NSEvent) {
+        skim(toX: convert(event.locationInWindow, from: nil).x)
+    }
+
+    public override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    public override func mouseExited(with event: NSEvent) { skim(toX: nil) }
+
+    // MARK: Input
+
+    public override func scrollWheel(with event: NSEvent) {
+        var delta =
+            abs(event.scrollingDeltaX) >= abs(event.scrollingDeltaY) ? event.scrollingDeltaX : event.scrollingDeltaY
+        if !event.hasPreciseScrollingDeltas { delta *= 10 }
+        guard delta != 0 else { return }
+        skim(toX: nil)
+        pendingScroll += delta
+        if link == nil { apply(elapsed: 0) } else { wake() }
+    }
+
+    public override func magnify(with event: NSEvent) {
+        applyZoomGesture(magnification: event.magnification, anchorX: anchorX(for: event), phase: event.phase)
+    }
+
+    public override func smartMagnify(with event: NSEvent) {
+        smartZoom(atX: anchorX(for: event))
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        dragOrigin = convert(event.locationInWindow, from: nil).x
+        dragged = false
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        guard let origin = dragOrigin else { return }
+        let x = convert(event.locationInWindow, from: nil).x
+        if !dragged && abs(x - origin) < 3 { return }
+        dragged = true
+        skim(toX: nil)
+        pendingScroll += event.deltaX
+        if link == nil { apply(elapsed: 0) } else { wake() }
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        defer { dragOrigin = nil }
+        guard let origin = dragOrigin, !dragged else { return }
+        let time = clamped(layout.timeMS(atX: origin))
+        // Committed: the ghost becomes the playhead.
+        skim(toX: nil)
+        setCenter(time, animated: true)
+        if link != nil, !HUDTheme.reduceMotion {
+            pulse = 1
+            wake()
+        }
+        onJump?(time)
+    }
+
+    // MARK: Display link
+
+    @objc private func step(_ link: CADisplayLink) {
+        let began = CACurrentMediaTime()
+        let elapsed = lastTick == 0 ? link.duration : min(0.1, link.timestamp - lastTick)
+        lastTick = link.timestamp
+        if apply(elapsed: elapsed) {
+            idle = 0
+        } else {
+            idle += 1
+            if idle > 8 { link.isPaused = true }
+        }
+        worstTickMS = max(worstTickMS, (CACurrentMediaTime() - began) * 1000)
+    }
+
+    /// Applies everything that accumulated since the last refresh. Returns false when idle.
+    @discardableResult
+    private func apply(elapsed: Double) -> Bool {
+        var moved = false
+        var scrubbed = false
+        var animatingVisual = false
+        if pendingZoom != 0 {
+            layout.zoom(magnification: pendingZoom, anchorX: zoomAnchor)
+            pendingZoom = 0
+            moved = true
+        }
+        if zoomActive && elapsed > 0 {
+            zoomIdleTimer += elapsed
+            // Safety release if a global gesture monitor never receives an `.ended` event.
+            if zoomIdleTimer > 0.22 { finishActiveZoom() }
+        }
+        if let targetLog = zoomTargetLogSPP {
+            let minLog = log(TimelineLayout.minSecondsPerPoint)
+            let maxLog = log(TimelineLayout.maxSecondsPerPoint)
+            let goalLog = zoomActive ? targetLog : min(maxLog, max(minLog, targetLog))
+            let currentLog = log(layout.secondsPerPoint)
+            let diff = goalLog - currentLog
+            let ease = elapsed == 0 ? 1 : (1 - exp(-elapsed * 26))
+            let nextLog: Double
+            if abs(diff) < 0.0012 || elapsed == 0 {
+                nextLog = min(maxLog, max(minLog, goalLog))
+                if !zoomActive { zoomTargetLogSPP = nil }
+            } else {
+                nextLog = currentLog + diff * ease
+            }
+            let clampedNext = min(
+                TimelineLayout.maxSecondsPerPoint, max(TimelineLayout.minSecondsPerPoint, exp(nextLog)))
+            if clampedNext != layout.secondsPerPoint {
+                layout.setZoomAnchored(secondsPerPoint: clampedNext, anchorX: zoomAnchor)
+                maybeFireZoomHaptic()
+                moved = true
+            }
+        }
+        if zoomActive || zoomTargetLogSPP != nil {
+            let next = min(1, zoomVisual + (elapsed == 0 ? 1 : elapsed * 8))
+            if next != zoomVisual {
+                zoomVisual = next
+                animatingVisual = true
+            }
+        } else if zoomHold > 0 {
+            zoomHold = max(0, zoomHold - elapsed)
+            animatingVisual = true
+        } else if zoomVisual > 0 {
+            zoomVisual = max(0, zoomVisual - elapsed * 3.2)
+            animatingVisual = true
+        }
+        if pendingScroll != 0 {
+            direction = pendingScroll > 0 ? -1 : 1
+            layout.scroll(byPoints: pendingScroll)
+            pendingScroll = 0
+            target = nil
+            moved = true
+            scrubbed = true
+        }
+        if let goal = target {
+            let remaining = goal - layout.centerMS
+            let ease = 1 - exp(-elapsed * 22)
+            if abs(remaining) / (layout.secondsPerPoint * 1000) < 0.5 || elapsed == 0 {
+                layout.centerMS = goal
+                target = nil
+            } else {
+                layout.centerMS += remaining * ease
+            }
+            moved = true
+        }
+        if pulse > 0 {
+            pulse = max(0, pulse - elapsed / 0.5)
+            animatingVisual = true
+        }
+        if animatingVisual { needsDisplay = true }
+        guard moved else { return animatingVisual || pulse > 0 }
+        let before = layout.centerMS
+        layout.clampCenter(to: data?.bounds)
+        if layout.centerMS != before { target = nil }
+        needsDisplay = true
+        refreshSkim()
+        if scrubbed { onScrub?(Int64(layout.centerMS.rounded()), direction) }
+        onVisibleRange?(layout.visibleRange)
+        return true
+    }
+
+    // MARK: Drawing
+
+    private func label(_ text: String, _ color: NSColor, _ font: NSFont) -> NSAttributedString {
+        let key = text + "\u{1}" + font.fontName + "\(font.pointSize)" + "\(ObjectIdentifier(color).hashValue)"
+        if let cached = labels[key] { return cached }
+        if labels.count > 400 { labels.removeAll(keepingCapacity: true) }
+        let value = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+        labels[key] = value
+        return value
+    }
+
+    private func tickLabel(_ time: Int64) -> String {
+        let step = layout.tickSeconds
+        let date = Date(timeIntervalSince1970: Double(time) / 1000)
+        if step >= 86400 { return date.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated)) }
+        let clock = HUDTheme.time(time)
+        return step >= 60 ? String(clock.prefix(5)) : clock
+    }
+
+    public override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext, layout.width > 0 else { return }
+        context.setFillColor(HUDTheme.shellSolid.cgColor)
+        context.fill([bounds])
+        let lane = CGRect(x: 1, y: Self.laneTop, width: max(0, bounds.width - 2), height: Self.laneHeight)
+        context.setFillColor(HUDTheme.lane.cgColor)
+        context.fill([lane])
+        let now = nowMS()
+        let caption = caption(gap: data?.gap(at: Int64(layout.centerMS), nowMS: now))
+        if let data {
+            drawRuler(context, lane: lane, avoiding: caption.bubble)
+            drawGaps(context, lane: lane, data: data, now: now)
+            drawSegments(context, lane: lane, data: data)
+            drawMeetings(context, lane: lane, data: data, now: now)
+        }
+        if zoomVisual > 0.01 {
+            drawZoomLens(context, lane: lane, avoiding: caption.bubble)
+        }
+        drawPlayhead(context, lane: lane, caption: caption)
+    }
+
+    /// Optical vernier ruler: minor ticks grow smoothly in height and opacity as you zoom in,
+    /// handing off seamlessly to major ticks like a precision lens ring.
+    private func drawRuler(_ context: CGContext, lane: CGRect, avoiding bubble: CGRect) {
+        let edge = lane.minY - 3
+        let vernier = layout.vernierProgress
+        let minorHeight = (3.0 + 3.0 * vernier).rounded()
+        let minorAlpha = 0.35 + 0.65 * vernier
+        context.setFillColor(HUDTheme.tickMinor.withAlphaComponent(minorAlpha).cgColor)
+        context.fill(
+            layout.minorTicks().map { CGRect(x: $0.x.rounded(), y: edge - minorHeight, width: 1, height: minorHeight) })
+        for tick in layout.ticks() {
+            let x = tick.x.rounded()
+            context.setFillColor(HUDTheme.tickMajor.cgColor)
+            context.fill([CGRect(x: x, y: edge - 7, width: 1, height: 7)])
+            context.setFillColor(HUDTheme.hairline.cgColor)
+            context.fill([CGRect(x: x, y: lane.minY, width: 1, height: lane.height)])
+            let text = label(tickLabel(tick.timeMS), HUDTheme.secondaryText, HUDTheme.digits(10))
+            let size = text.size()
+            let frame = CGRect(x: (x - size.width / 2).rounded(), y: 6, width: size.width, height: 12)
+            // The playhead badge wins where the two would collide.
+            guard frame.minX > 8, frame.maxX < bounds.width - 8,
+                !frame.intersects(bubble.insetBy(dx: -8, dy: 0))
+            else { continue }
+            text.draw(at: frame.origin)
+        }
+    }
+
+    /// Restrained industrial optical zoom feedback: focal lens sheen pinned under your fingers,
+    /// razor-thin anchor reticle, and a sleek floating scale meter pill (`2m span`) that fades out cleanly.
+    private func drawZoomLens(_ context: CGContext, lane: CGRect, avoiding bubble: CGRect) {
+        let alpha = CGFloat(zoomVisual)
+        let ax = clampedAnchorX(zoomAnchor).rounded()
+
+        // 1. Subtle horizontal focal sheen expanding symmetrically from the pinch anchor
+        let colors =
+            [
+                HUDTheme.accent.withAlphaComponent(0.14 * alpha).cgColor,
+                HUDTheme.accent.withAlphaComponent(0.0).cgColor,
+            ] as CFArray
+        if let grad = CGGradient(colorsSpace: nil, colors: colors, locations: [0, 1]) {
+            context.saveGState()
+            context.clip(to: lane)
+            let radius = max(56, min(140, lane.width * 0.16))
+            context.drawRadialGradient(
+                grad,
+                startCenter: CGPoint(x: ax, y: lane.midY), startRadius: 0,
+                endCenter: CGPoint(x: ax, y: lane.midY), endRadius: radius,
+                options: [])
+            context.restoreGState()
+        }
+
+        // 2. Optical anchor reticle hairline + top/bottom micro-caliper ticks (when away from center playhead)
+        let centerX = (bounds.width / 2).rounded()
+        if abs(ax - centerX) > 6 {
+            context.setFillColor(HUDTheme.accent.withAlphaComponent(0.55 * alpha).cgColor)
+            context.fill([CGRect(x: ax - 0.5, y: lane.minY - 4, width: 1, height: lane.height + 8)])
+            context.setFillColor(HUDTheme.accent.withAlphaComponent(0.85 * alpha).cgColor)
+            context.fill([
+                CGRect(x: ax - 3, y: lane.minY - 4, width: 6, height: 1),
+                CGRect(x: ax - 3, y: lane.maxY + 3, width: 6, height: 1),
+            ])
+        }
+
+        // 3. Sleek floating Scale Pill at top-right of timeline (shows exact span + log zoom track)
+        let spanText = label(
+            layout.spanLabel + " span", HUDTheme.primaryText.withAlphaComponent(alpha), HUDTheme.digits(10, .semibold))
+        let textSize = spanText.size()
+        let meterW: CGFloat = 38
+        let pillW = textSize.width.rounded(.up) + meterW + 22
+        let pillH: CGFloat = 18
+        let pillRect = CGRect(x: bounds.width - pillW - 10, y: Self.badgeFrame.y, width: pillW, height: pillH)
+        guard !pillRect.intersects(bubble.insetBy(dx: -8, dy: 0)) else { return }
+
+        context.saveGState()
+        context.setAlpha(alpha)
+        HUDTheme.drawSurface(
+            pillRect, radius: 5, fill: HUDTheme.raised, rim: HUDTheme.accent.withAlphaComponent(0.45),
+            lit: false, in: context)
+        spanText.draw(at: CGPoint(x: pillRect.minX + 8, y: pillRect.midY - textSize.height / 2))
+
+        // Tiny logarithmic scale track (left = 20s zoom-in, right = 4.5d zoom-out)
+        let trackX = pillRect.maxX - meterW - 8
+        let trackY = pillRect.midY
+        context.setFillColor(HUDTheme.hairline.cgColor)
+        context.fill([CGRect(x: trackX, y: trackY - 0.75, width: meterW, height: 1.5)])
+        let pos = CGFloat(1.0 - layout.zoomProgress)  // right = zoomed in, left = zoomed out
+        let fillW = max(2, meterW * pos)
+        context.setFillColor(HUDTheme.accent.cgColor)
+        context.fill([CGRect(x: trackX, y: trackY - 0.75, width: fillW, height: 1.5)])
+        let dotX = trackX + fillW
+        context.fillEllipse(in: CGRect(x: dotX - 2.5, y: trackY - 2.5, width: 5, height: 5))
+        context.restoreGState()
+    }
+
+    /// Known capture gaps are shown as an honest quiet recess — no noisy diagonal hatch.
+    /// Consecutive gaps with no captured segment between them are merged first so one continuous
+    /// empty stretch never draws duplicate `"Capture off"` labels.
+    private func drawGaps(_ context: CGContext, lane: CGRect, data: TimelineData, now: Int64) {
+        let merged = layout.mergedGapBands(data.gaps, segments: data.segments, nowMS: now)
+        let text = label("Capture off", HUDTheme.tertiaryText, HUDTheme.font(10, .regular))
+        let size = text.size()
+        var lastLabelRight: CGFloat = -.infinity
+        for band in merged {
+            let rect = CGRect(x: band.x0, y: lane.minY, width: band.x1 - band.x0, height: lane.height)
+            context.setFillColor(HUDTheme.shellSolid.cgColor)
+            context.fill([rect])
+            // Choose whichever side of the playhead (left or right) fits the label cleanly
+            // without crossing the playhead needle or colliding with an earlier label.
+            let playGap: CGFloat = 18
+            let leftSpan = CGRect(
+                x: rect.minX, y: 0, width: max(0, min(rect.maxX, bounds.midX - playGap) - rect.minX), height: 1)
+            let rightStart = max(rect.minX, bounds.midX + playGap)
+            let rightSpan = CGRect(x: rightStart, y: 0, width: max(0, rect.maxX - rightStart), height: 1)
+            let candidate = leftSpan.width >= rightSpan.width ? leftSpan : rightSpan
+            guard candidate.width >= size.width + 24 else { continue }
+            let drawX = (candidate.midX - size.width / 2).rounded()
+            guard drawX >= lastLabelRight + 16 else { continue }
+            text.draw(at: CGPoint(x: drawX, y: lane.midY - size.height / 2))
+            lastLabelRight = drawX + size.width
+        }
+    }
+
+    /// Calm monochrome graphite blocks with 1px borders; the segment under the playhead
+    /// lifts subtly with a crisp blue bottom hairline.
+    private func drawSegments(_ context: CGContext, lane: CGRect, data: TimelineData) {
+        let playX = bounds.width / 2
+        for span in layout.spans(data.segments, gaps: data.gaps) {
+            let width = span.x1 - span.x0
+            let rect = CGRect(x: span.x0, y: lane.minY, width: width > 3 ? width - 1 : width, height: lane.height)
+            let isUnderPlayhead = !span.quiet && rect.minX <= playX && playX <= rect.maxX
+            let fill =
+                span.quiet
+                ? HUDTheme.timelineBlockQuiet
+                : (isUnderPlayhead ? HUDTheme.timelineBlockActive : HUDTheme.timelineBlock)
+            guard rect.width >= 6 else {
+                context.setFillColor(fill.cgColor)
+                context.fill([rect])
+                continue
+            }
+            HUDTheme.drawSurface(rect, radius: 4, fill: fill, rim: HUDTheme.timelineBorder, lit: false, in: context)
+            if isUnderPlayhead {
+                context.setFillColor(HUDTheme.accent.cgColor)
+                context.fill([CGRect(x: rect.minX + 1, y: rect.maxY - 2, width: max(0, rect.width - 2), height: 1.5)])
+            }
+            if !span.quiet && rect.width >= 44 {
+                let text = label(
+                    span.appName, isUnderPlayhead ? HUDTheme.primaryText : HUDTheme.secondaryText,
+                    HUDTheme.font(10, .medium))
+                text.draw(
+                    with: CGRect(x: rect.minX + 7, y: lane.minY + 11, width: rect.width - 12, height: 14),
+                    options: [.truncatesLastVisibleLine, .usesLineFragmentOrigin])
+            }
+        }
+    }
+
+    /// Meetings run below the lane as a restrained blue hairline with their title.
+    private func drawMeetings(_ context: CGContext, lane: CGRect, data: TimelineData, now: Int64) {
+        let centerMS = Int64(layout.centerMS)
+        for meeting in data.meetings {
+            let x0 = max(0, layout.x(forTimeMS: meeting.startMS))
+            let x1 = min(bounds.width, layout.x(forTimeMS: meeting.endMS ?? now))
+            guard x1 > x0 else { continue }
+            let active = meeting.startMS <= centerMS && centerMS <= (meeting.endMS ?? now)
+            let bar = CGRect(x: x0, y: lane.maxY + 4, width: max(3, x1 - x0 - 1), height: active ? 2 : 1.5)
+            context.setFillColor((active ? HUDTheme.accent : HUDTheme.tertiaryText).cgColor)
+            context.addPath(CGPath(roundedRect: bar, cornerWidth: 1, cornerHeight: 1, transform: nil))
+            context.fillPath()
+            let title = meeting.title.isEmpty ? "Recorded Call" : meeting.title
+            let next = data.meetings.lazy.map { self.layout.x(forTimeMS: $0.startMS) }.filter { $0 > x0 + 1 }.min()
+            let room = min(bounds.width, next ?? bounds.width) - x0 - 8
+            guard room >= 60 else { continue }
+            label(
+                HUDTheme.isolate(title), active ? HUDTheme.primaryText : HUDTheme.secondaryText,
+                HUDTheme.font(9.5, active ? .medium : .regular)
+            ).draw(
+                with: CGRect(x: x0 + 1, y: bar.maxY + 2, width: room, height: 12),
+                options: [.truncatesLastVisibleLine, .usesLineFragmentOrigin])
+        }
+    }
+
+    /// The instant under the playhead, and why nothing was captured there when that is known.
+    private func caption(gap: TimelineGap?) -> (text: NSAttributedString, bubble: CGRect) {
+        var string = HUDTheme.stamp(Int64(layout.centerMS))
+        if let gap { string += " · capture off (" + gap.reason.replacingOccurrences(of: "_", with: " ") + ")" }
+        let text = label(string, HUDTheme.primaryText, HUDTheme.digits(11, .semibold))
+        let width = text.size().width.rounded(.up) + 18
+        return (
+            text,
+            CGRect(
+                x: ((bounds.width - width) / 2).rounded(), y: Self.badgeFrame.y, width: width,
+                height: Self.badgeFrame.height)
+        )
+    }
+
+    /// Crisp industrial blue hairline needle + clean floating timecode badge (zero bloom).
+    private func drawPlayhead(
+        _ context: CGContext, lane: CGRect, caption: (text: NSAttributedString, bubble: CGRect)
+    ) {
+        let x = (bounds.width / 2).rounded()
+        let top = caption.bubble.maxY
+        context.setFillColor(HUDTheme.playhead.cgColor)
+        context.fill([CGRect(x: x - 0.75, y: top, width: 1.5, height: lane.maxY + 4 - top)])
+
+        HUDTheme.drawSurface(
+            caption.bubble, radius: 5, fill: HUDTheme.raised, rim: HUDTheme.timelineBorder, lit: false, in: context)
+        let size = caption.text.size()
+        caption.text.draw(
+            at: CGPoint(
+                x: caption.bubble.midX - size.width / 2,
+                y: caption.bubble.minY + ((caption.bubble.height - size.height) / 2).rounded()))
+    }
+}

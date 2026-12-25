@@ -1,0 +1,37 @@
+name: Bug Report
+description: Report a bug in Recalld (app, HUD, capture, OCR/ASR, CLI, or MCP server)
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! **Never paste sensitive personal screenshots, passwords, or private transcripts into public issues.**
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps or synthetic fixture command (e.g., `RECALLD_HOME=$(mktemp -d) .build/debug/Recalld --hud-fixture demo`).
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: macOS, Apple Silicon & Xcode/Swift version
+      placeholder: "e.g., macOS 27.0.1, M3 Max, Swift 6.4 (Xcode 27.0)"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `recalld doctor --json` (redacted if needed)
+      render: json
+    validations:
+      required: false

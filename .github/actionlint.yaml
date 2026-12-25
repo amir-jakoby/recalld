@@ -1,0 +1,6 @@
+# `xcode-27` is an official GitHub-hosted macOS 27.0.1 arm64 runner image
+# (GA Oct 15, 2026 — actions/runner-images#15397). It is registered here solely
+# because older actionlint binaries predate GitHub's xcode-27 label list.
+self-hosted-runner:
+  labels:
+    - xcode-27

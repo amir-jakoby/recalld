@@ -1,0 +1,208 @@
+import Foundation
+import MCP
+import RecalldCore
+import RecalldMedia
+
+struct Options {
+    var values: [String: String] = [:]
+    var positional = [String]()
+    var verify = false
+    var json = false
+    var logQueries = false
+    var scope = Scope()
+    var client = "local"
+    /// nil follows the app's setting.
+    var retention: Int?
+
+    init(_ args: [String]) throws {
+        var iter = args.makeIterator()
+        let aliases = [
+            "app": "app_name", "meeting": "meeting_id", "window": "window_seconds", "start": "start_iso",
+            "end": "end_iso", "timestamp": "timestamp_iso",
+        ]
+        while let token = iter.next() {
+            switch token {
+            case "--verify":
+                guard !verify else { throw ArchiveError.invalid }
+                verify = true
+            case "--json": json = true
+            case "--log-queries": logQueries = true
+            case "--today":
+                values["start_iso"] = Calendar.current.startOfDay(for: .now).ISO8601Format()
+                values["end_iso"] = Timestamp.iso(Timestamp.now)
+            default:
+                if token.hasPrefix("--") {
+                    guard let value = iter.next(), !value.isEmpty, !value.hasPrefix("--") else {
+                        throw ArchiveError.invalid
+                    }
+                    let flag = String(token.dropFirst(2)).replacingOccurrences(of: "-", with: "_")
+                    let key = aliases[flag] ?? flag
+                    guard values[key] == nil else { throw ArchiveError.invalid }
+                    values[key] = value
+                } else {
+                    positional.append(token)
+                }
+            }
+        }
+        client = values.removeValue(forKey: "client") ?? "local"
+        let since = try values.removeValue(forKey: "since").map { try Timestamp.since($0) }
+        let apps = values.removeValue(forKey: "apps")?.components(separatedBy: ",")
+        guard apps?.contains("") != true else { throw ArchiveError.invalid }
+        scope = Scope(since: since, apps: apps)
+        if let days = values.removeValue(forKey: "audit_days") {
+            guard let n = Int(days), AuditPolicy.days.contains(n) else { throw ArchiveError.invalid }
+            retention = n
+        }
+    }
+
+    func arguments(_ tool: ToolName) throws -> Object {
+        var fields = values
+        if let first = positional.first {
+            let key: String
+            switch tool {
+            case .frame, .screenshot: key = "frame_id"
+            case .transcript, .meetingBrief: key = "meeting_id"
+            case .search, .semanticSearch: key = "query"
+            case .personTimeline: key = "person"
+            default: throw ArchiveError.invalid
+            }
+            guard fields[key] == nil, positional.count == 1 else { throw ArchiveError.invalid }
+            fields[key] = first
+        }
+        if tool == .timeline {
+            fields["start_iso"] = fields["start_iso"] ?? Timestamp.iso(scope.since ?? Timestamp.now - 14_400_000)
+            fields["end_iso"] = fields["end_iso"] ?? Timestamp.iso(Timestamp.now)
+        }
+        var obj: Object = [:]
+        let schema = tool.schema["properties"]?.object
+        for (key, value) in fields {
+            switch schema?[key]?.object?["type"]?.string {
+            case "integer":
+                guard let n = Int64(value) else { throw ArchiveError.invalid }
+                obj[key] = .int(n)
+            case "array":
+                obj[key] = .array(
+                    try value.components(separatedBy: ",").map { part in
+                        if key != "crop" { return .string(part) }
+                        guard let d = Double(part) else { throw ArchiveError.invalid }
+                        return .double(d)
+                    })
+            case "string": obj[key] = .string(value)
+            default: throw ArchiveError.invalid
+            }
+        }
+        return obj
+    }
+}
+
+@main
+enum RecalldTool {
+    static let commands: [String: ToolName] = [
+        "status": .status, "activity": .activity, "search": .search, "timeline": .timeline,
+        "frame": .frame, "screenshot": .screenshot, "meetings": .meetings, "transcript": .transcript,
+        "recent": .recentContext, "brief": .meetingBrief, "errors": .errorsSeen,
+        "person": .personTimeline, "semantic": .semanticSearch,
+    ]
+
+    static func main() async {
+        do {
+            try MediaRuntime.prepare()
+            let args = Array(CommandLine.arguments.dropFirst())
+            guard let command = args.first else { throw ArchiveError.invalid }
+            var options = try Options(Array(args.dropFirst()))
+            guard !options.verify || command == "doctor" else { throw ArchiveError.invalid }
+            let paths = try RecalldPaths.resolve()
+            if command == "replay" || command == "bench" {
+                try runWriter(command, options)
+                return
+            }
+            if command == "mcp" {
+                guard options.values.isEmpty && options.positional.isEmpty else { throw ArchiveError.invalid }
+                let service = try? SearchService(
+                    store: DatabaseStore(paths), scope: options.scope, media: MediaArchiveReader())
+                let audit = try AuditStore(paths) { [options] in
+                    let saved = HelperSettings.load(paths).audit
+                    return AuditPolicy(
+                        logQueries: options.logQueries || saved.logQueries,
+                        retentionDays: options.retention ?? saved.retentionDays)
+                }
+                let server = try await MemoryServer(
+                    service: service, audit: audit, client: options.client, scope: options.scope
+                ).server()
+                try await server.start(transport: StdioTransport())
+                try await server.waitUntilFinished()
+                return
+            }
+            if command == "doctor" {
+                guard options.values.isEmpty && options.positional.isEmpty else { throw ArchiveError.invalid }
+                let result = try Doctor.run(paths, scope: options.scope, verify: options.verify)
+                try emit(result, json: options.json)
+                if result["healthy"] != .bool(true) { exit(1) }
+                return
+            }
+            guard let tool = commands[command] ?? ToolName(rawValue: command) else { throw ArchiveError.invalid }
+            let output = tool == .screenshot ? options.values.removeValue(forKey: "output") : nil
+            let service = try SearchService(
+                store: DatabaseStore(paths), scope: options.scope, media: MediaArchiveReader())
+            var result = try await service.callAsync(tool, options.arguments(tool))
+            if let output, let image = result.removeValue(forKey: "image_base64")?.string,
+                let data = Data(base64Encoded: image)
+            {
+                let file = URL(filePath: output)
+                try data.write(to: file, options: .withoutOverwriting)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            }
+            try emit(result, json: options.json)
+        } catch {
+            let code = (error as? ArchiveError ?? .unavailable).rawValue
+            let message = Data("{\"error\":\"\(code)\"}\n".utf8)
+            if CommandLine.arguments.dropFirst().first != "mcp" && CommandLine.arguments.contains("--json") {
+                FileHandle.standardOutput.write(message)
+            } else {
+                FileHandle.standardError.write(message)
+            }
+            exit(1)
+        }
+    }
+
+    static func emit(_ result: Object, json: Bool) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = json ? [.sortedKeys] : [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        FileHandle.standardOutput.write(try encoder.encode(result) + Data([10]))
+    }
+
+    // Synthetic writes are performed only by the sibling app executable in an explicit scratch home.
+    static func runWriter(_ command: String, _ options: Options) throws {
+        guard let executable = Bundle.main.executableURL, ProcessInfo.processInfo.environment["RECALLD_HOME"] != nil,
+            options.scope.apps == nil, options.scope.since == nil, options.positional.count <= 1
+        else { throw ArchiveError.invalid }
+        let directory = executable.resolvingSymlinksInPath().deletingLastPathComponent()
+        let app =
+            directory.lastPathComponent == "Helpers"
+            ? directory.deletingLastPathComponent().appending(path: "MacOS") : directory
+        let process = Process()
+        process.executableURL = app.appending(path: "Recalld")
+        if command == "bench" {
+            guard options.positional.first ?? "search" == "search", options.values.keys.allSatisfy({ $0 == "docs" })
+            else { throw ArchiveError.invalid }
+            var env = ProcessInfo.processInfo.environment
+            let scratch = URL.temporaryDirectory.appending(path: UUID().uuidString)
+            env["RECALLD_HOME"] = scratch.path
+            process.environment = env
+            process.arguments = ["--bench", options.values["docs"] ?? "1000"]
+            defer { try? FileManager.default.removeItem(at: scratch) }
+            try process.run()
+            process.waitUntilExit()
+        } else {
+            guard options.values.keys.allSatisfy({ ["source", "speed"].contains($0) }),
+                options.values["speed"] ?? "unlimited" == "unlimited",
+                let source = options.values["source"] ?? options.positional.first.map({ "fixture:" + $0 }),
+                source.hasPrefix("fixture:")
+            else { throw ArchiveError.invalid }
+            process.arguments = ["--source", source]
+            try process.run()
+            process.waitUntilExit()
+        }
+        if process.terminationStatus != 0 { throw ArchiveError.unavailable }
+    }
+}

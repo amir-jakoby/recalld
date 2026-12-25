@@ -1,0 +1,60 @@
+[
+  {
+    "frame": {
+      "frame": {
+        "timeMS": 1700000000000,
+        "monotonicNS": 0,
+        "display": {
+          "uuid": "screen2",
+          "width": 1280,
+          "height": 720,
+          "scale": 2
+        },
+        "bundle": "test.Terminal",
+        "app": "Terminal",
+        "title": "Terminal demo",
+        "window": 1,
+        "url": "https://example.test/repo/issues/42"
+      }
+    }
+  },
+  {
+    "observation": {
+      "frame": 0,
+      "value": {
+        "source": 1,
+        "text": "value = 41",
+        "lines": []
+      }
+    }
+  },
+  {
+    "frame": {
+      "frame": {
+        "timeMS": 1700000002000,
+        "monotonicNS": 2000000000,
+        "display": {
+          "uuid": "screen2",
+          "width": 1280,
+          "height": 720,
+          "scale": 2
+        },
+        "bundle": "test.Terminal",
+        "app": "Terminal",
+        "title": "Terminal demo",
+        "window": 1,
+        "url": "https://example.test/repo/issues/42"
+      }
+    }
+  },
+  {
+    "observation": {
+      "frame": 1,
+      "value": {
+        "source": 1,
+        "text": "value = 42",
+        "lines": []
+      }
+    }
+  }
+]

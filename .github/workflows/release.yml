@@ -1,0 +1,244 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Dry-run version tag (e.g., v0.1.0); builds unsigned in a read-only job and never publishes"
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Read-only dry-run build (no deployment environment, no signing secrets, no publish).
+  dry-run:
+    name: Dry-Run Unsigned Release Build
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: xcode-27
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode 27 toolchain
+        run: |
+          if [[ -d /Applications/Xcode_27.0.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.0.app
+          elif [[ -d /Applications/Xcode_27.1.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.1.app
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Setup vendored ONNX Runtime and ffmpeg
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          ./scripts/setup-vendor.sh
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            brew install ffmpeg
+          fi
+
+      - name: Verify bundle and black-box E2E suite (unsigned dry-run)
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          VERSION="${INPUT_TAG:-v0.1.0-dryrun}"
+          VERSION="${VERSION#v}"
+          ./scripts/check-invariants.sh
+          swift format lint --strict --recursive Sources Tests Package.swift
+          stage_app="$RUNNER_TEMP/Recalld.app"
+          ./scripts/bundle.sh --prod --release --unsigned-ci --version "$VERSION" --build "$RUN_NUMBER" --out "$stage_app"
+          ./scripts/verify-bundle.sh --unsigned-ci --objects .build/out/Intermediates.noindex/recalld.build "$stage_app"
+          for doc in LICENSE NOTICE THIRD_PARTY_LICENSES.md; do
+            test -f "$stage_app/Contents/Resources/$doc"
+          done
+          RECALLD_HOME="$(mktemp -d)" RECALLD_E2E_BUNDLE="$stage_app" swift test --filter RecalldBlackBoxE2ETests
+
+  # Privileged tag release: runs ONLY on pushed v* tags inside the protected `release` environment,
+  # and fails closed unless all Apple Developer ID signing and notarization secrets are configured.
+  publish:
+    name: Build, Sign, Notarize & Publish macOS Release
+    if: github.event_name == 'push'
+    runs-on: xcode-27
+    environment: release
+    timeout-minutes: 60
+    permissions:
+      contents: write # Create and publish the GitHub Release and upload signed artifacts
+      id-token: write # Mint OIDC token for SLSA build provenance attestation
+      attestations: write # Publish SLSA provenance attestations for release artifacts
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require complete signing and notarization secrets
+        env:
+          DEVELOPER_ID_CERT_BASE64: ${{ secrets.DEVELOPER_ID_CERT_BASE64 }}
+          DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+          DEVELOPER_ID_IDENTITY: ${{ secrets.DEVELOPER_ID_IDENTITY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          NOTARY_PRIVATE_KEY_BASE64: ${{ secrets.NOTARY_PRIVATE_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          for var in DEVELOPER_ID_CERT_BASE64 DEVELOPER_ID_CERT_PASSWORD DEVELOPER_ID_IDENTITY \
+                     NOTARY_KEY_ID NOTARY_ISSUER_ID NOTARY_PRIVATE_KEY_BASE64; do
+            if [[ -z "${!var}" ]]; then
+              echo "Refusing to publish unsigned or un-notarized release: missing secret $var" >&2
+              exit 1
+            fi
+          done
+
+      - name: Select Xcode 27 toolchain
+        run: |
+          if [[ -d /Applications/Xcode_27.0.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.0.app
+          elif [[ -d /Applications/Xcode_27.1.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.1.app
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Setup vendored ONNX Runtime and ffmpeg
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          ./scripts/setup-vendor.sh
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            brew install ffmpeg
+          fi
+
+      - name: Gate release on invariants, formatting, and tests
+        run: |
+          ./scripts/check-invariants.sh
+          swift format lint --strict --recursive Sources Tests Package.swift
+          RECALLD_HOME="$(mktemp -d)" swift test
+
+      - name: Build, sign, notarize, verify, and package Recalld.app
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+          DEVELOPER_ID_CERT_BASE64: ${{ secrets.DEVELOPER_ID_CERT_BASE64 }}
+          DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+          DEVELOPER_ID_IDENTITY: ${{ secrets.DEVELOPER_ID_IDENTITY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          NOTARY_PRIVATE_KEY_BASE64: ${{ secrets.NOTARY_PRIVATE_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          TAG="${REF_NAME}"
+          VERSION="${TAG#v}"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          mkdir -p dist
+
+          KEYCHAIN="$RUNNER_TEMP/release.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 32)"
+          P12_PATH="$RUNNER_TEMP/dev-id.p12"
+          P8_PATH="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s' "$DEVELOPER_ID_CERT_BASE64" | base64 --decode > "$P12_PATH"
+          printf '%s' "$NOTARY_PRIVATE_KEY_BASE64" | base64 --decode > "$P8_PATH"
+          chmod 600 "$P12_PATH" "$P8_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security import "$P12_PATH" -k "$KEYCHAIN" -P "$DEVELOPER_ID_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN"
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+
+          RECALLD_SIGN_IDENTITY="$DEVELOPER_ID_IDENTITY" \
+            ./scripts/bundle.sh --prod --release --version "$VERSION" --build "$RUN_NUMBER"
+          ./scripts/verify-bundle.sh --objects .build/out/Intermediates.noindex/recalld.build build/Recalld.app
+          for doc in LICENSE NOTICE THIRD_PARTY_LICENSES.md; do
+            test -f "build/Recalld.app/Contents/Resources/$doc"
+          done
+          RECALLD_HOME="$(mktemp -d)" RECALLD_E2E_BUNDLE="$PWD/build/Recalld.app" \
+            swift test --filter RecalldBlackBoxE2ETests
+
+          NOTARY_ZIP="$RUNNER_TEMP/Recalld-notary.zip"
+          ditto -c -k --keepParent build/Recalld.app "$NOTARY_ZIP"
+          xcrun notarytool submit "$NOTARY_ZIP" \
+            --key "$P8_PATH" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait
+          xcrun stapler staple build/Recalld.app
+          xcrun stapler validate build/Recalld.app
+
+          ZIP_PATH="dist/Recalld-${VERSION}-arm64.zip"
+          DMG_PATH="dist/Recalld-${VERSION}-arm64.dmg"
+          ditto -c -k --keepParent build/Recalld.app "$ZIP_PATH"
+
+          DMG_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$DMG_STAGE"' EXIT
+          ditto build/Recalld.app "$DMG_STAGE/Recalld.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create -volname "Recalld ${VERSION}" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
+          codesign --force --timestamp --sign "$DEVELOPER_ID_IDENTITY" "$DMG_PATH"
+          xcrun notarytool submit "$DMG_PATH" \
+            --key "$P8_PATH" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait
+          xcrun stapler staple "$DMG_PATH"
+          xcrun stapler validate "$DMG_PATH"
+
+          (cd dist && shasum -a 256 Recalld-* > SHA256SUMS.txt)
+
+      - name: Clean up ephemeral signing material
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/release.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/dev-id.p12" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/Recalld-notary.zip"
+
+      - name: Attest release artifacts
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/Recalld-*.dmg
+            dist/Recalld-*.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish immutable-safe GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          cat > "$NOTES_FILE" <<'EOF'
+          Verify downloaded artifacts with:
+          ```bash
+          shasum -a 256 -c SHA256SUMS.txt
+          gh attestation verify Recalld-*.dmg --repo amir-jakoby/recalld
+          ```
+          EOF
+          gh release create "$RELEASE_TAG" \
+            dist/Recalld-*.dmg dist/Recalld-*.zip dist/SHA256SUMS.txt \
+            --title "Recalld ${RELEASE_TAG}" \
+            --notes-file "$NOTES_FILE" \
+            --generate-notes \
+            --draft
+          gh release edit "$RELEASE_TAG" --draft=false

@@ -1,0 +1,59 @@
+[
+  {
+    "frame": {
+      "frame": {
+        "timeMS": 1700000000000,
+        "monotonicNS": 0,
+        "display": {
+          "uuid": "screen2",
+          "width": 1280,
+          "height": 720,
+          "scale": 2
+        },
+        "bundle": "test.Slack",
+        "app": "Slack",
+        "title": "Slack demo",
+        "window": 1,
+        "url": ""
+      }
+    }
+  },
+  {
+    "observation": {
+      "frame": 0,
+      "value": {
+        "source": 2,
+        "text": "האם ה-deploy מוכן? 🚀",
+        "lines": [
+          {
+            "start": 0,
+            "length": 31,
+            "minX": 5000,
+            "minY": 5000,
+            "maxX": 60000,
+            "maxY": 9000
+          }
+        ]
+      }
+    }
+  },
+  {
+    "observation": {
+      "frame": 0,
+      "value": {
+        "source": 0,
+        "text": "deploy",
+        "lines": [
+          {
+            "start": 0,
+            "length": 6,
+            "minX": 5000,
+            "minY": 5000,
+            "maxX": 60000,
+            "maxY": 9000
+          }
+        ]
+      }
+    }
+  }
+]

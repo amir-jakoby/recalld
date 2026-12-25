@@ -1,0 +1,15 @@
+.DS_Store
+.build/
+.swiftpm/
+build/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.db
+*.db-wal
+*.db-shm
+*.mp4
+*.mov
+*.heic
+.env
+Vendor/onnxruntime.xcframework

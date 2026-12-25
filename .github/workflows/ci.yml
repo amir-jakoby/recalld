@@ -1,0 +1,182 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  fast-checks:
+    name: Fast Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check source invariants and schema parity
+        run: ./scripts/check-invariants.sh
+
+      - name: Verify canonical Apache-2.0 LICENSE
+        run: |
+          echo "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30  LICENSE" | sha256sum -c -
+
+      - name: Lint shell scripts
+        run: shellcheck scripts/*.sh
+
+  # Runs on GitHub-hosted macOS 27.0.1 arm64 image (`xcode-27`, GA Oct 2026).
+  verify-macos:
+    name: Verify macOS (Xcode 27)
+    runs-on: xcode-27
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode 27 toolchain
+        run: |
+          if [[ -d /Applications/Xcode_27.0.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.0.app
+          elif [[ -d /Applications/Xcode_27.1.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.1.app
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Cache ONNX Runtime vendor framework
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: Vendor/onnxruntime.xcframework
+          key: ${{ runner.os }}-onnxruntime-${{ hashFiles('scripts/setup-vendor.sh') }}
+
+      - name: Cache SwiftPM downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-swiftpm-xcode27-${{ hashFiles('Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-swiftpm-xcode27-
+
+      - name: Setup vendored ONNX Runtime
+        run: ./scripts/setup-vendor.sh
+
+      - name: Install ffmpeg for media verification
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            brew install ffmpeg
+          fi
+
+      - name: Run full CI verification suite
+        run: ./scripts/ci-verify.sh
+
+      - name: Smoke test CLI replay, search, and doctor
+        run: |
+          RECALLD_HOME="$(mktemp -d)"
+          export RECALLD_HOME
+          trap 'rm -rf "$RECALLD_HOME"' EXIT
+          .build/debug/recalld-cli replay terminal-compiler-error --json >/dev/null
+          .build/debug/recalld-cli replay bilingual-meeting --json >/dev/null
+          en_out="$(.build/debug/recalld-cli search 'error[E0382]' --json)"
+          grep -q 'E0382' <<<"$en_out"
+          he_out="$(.build/debug/recalld-cli search 'שלום' --json)"
+          grep -q 'שלום' <<<"$he_out"
+          .build/debug/recalld-cli transcript --meeting 1 --json >/dev/null
+          doc_out="$(.build/debug/recalld-cli doctor --verify --json || true)"
+          python3 -c 'import json, sys; d = json.loads(sys.stdin.read()); assert d["integrity"]["ok"] is True, d' <<<"$doc_out"
+
+  formal-tlc:
+    name: Formal TLA+ & DST
+    runs-on: xcode-27
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode 27 toolchain
+        run: |
+          if [[ -d /Applications/Xcode_27.0.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.0.app
+          elif [[ -d /Applications/Xcode_27.1.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.1.app
+          fi
+          swift --version
+
+      - name: Cache ONNX Runtime vendor framework
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: Vendor/onnxruntime.xcframework
+          key: ${{ runner.os }}-onnxruntime-${{ hashFiles('scripts/setup-vendor.sh') }}
+
+      - name: Cache SwiftPM downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-swiftpm-xcode27-${{ hashFiles('Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-swiftpm-xcode27-
+
+      - name: Cache TLA+ tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.tla
+          key: tla2tools-v1.8.0
+
+      - name: Download and verify tla2tools.jar
+        env:
+          TLA_URL: https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          TLA_SHA256: 9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1
+        run: |
+          mkdir -p "$HOME/.tla"
+          jar="$HOME/.tla/tla2tools.jar"
+          if [[ ! -f "$jar" ]] || ! echo "${TLA_SHA256}  ${jar}" | shasum -a 256 -c -; then
+            curl -fsSL --retry 3 -o "$jar" "$TLA_URL"
+            echo "${TLA_SHA256}  ${jar}" | shasum -a 256 -c -
+          fi
+
+      - name: Setup vendor and resolve Swift packages
+        run: |
+          ./scripts/setup-vendor.sh
+          swift package resolve
+
+      - name: Run TLA+ model checking and DST trace verification
+        run: TLA2TOOLS_JAR="$HOME/.tla/tla2tools.jar" ./scripts/check-formal.sh

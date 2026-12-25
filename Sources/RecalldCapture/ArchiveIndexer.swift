@@ -1,0 +1,1504 @@
+import CoreGraphics
+import CoreVideo
+import Foundation
+import GRDB
+import RecalldCore
+import RecalldMedia
+import Synchronization
+
+/// The database is the queue. At most one OCR job and one ASR job are in
+/// flight. Re-read the newest eligible row after each job, including after
+/// wake. A missed notification or a restart never loses queued work.
+actor ArchiveIndexer {
+    private let store: DatabaseStore
+    private let frames: LiveFrameRing
+    private let decoder = HEVCDecoder()
+    private let ocr: any ScreenTextExtracting
+    private let speech: any MeetingTranscribing
+    private let diarizer: any MeetingDiarizing
+    private let briefer: any MeetingBriefing
+    /// Serialize heavy ML work so OCR (Vision/Rivok), ASR (Whisper CoreML), and speaker
+    /// diarization (SpeakerKit) never compete simultaneously for CPU, ANE, and unified memory.
+    private let inferenceGate = OperationGate()
+    private let adaptivePacing: Bool
+    private var dynamicPicturePace: Duration
+    private var dynamicAudioPace: Duration
+    private let pictureStartDelay: Duration
+    private let audioStartDelay: Duration
+    private let deduplicatePictures: Bool
+    private var lastVisual: VisualFingerprint?
+    private var segmentVisuals: [Int64: (timeMS: Int64, fp: VisualFingerprint)] = [:]
+    private var appLumaLRU: [String: [(timeMS: Int64, grid: LumaGrid)]] = [:]
+    private var windowHebrewState: [String: (lastProbeMS: Int64, confirmedHe: Bool)] = [:]
+    private var parentObservations: [String: [TextSource: Observation]] = [:]
+    private var meetingHebrewStreak: [Int64: Int] = [:]
+    private var enabled = false
+    private var picturesEnabled = false
+    private var forceDrainPictures = false
+    private var forceDrainAudio = false
+    private var forcedAudioMeetingID: Int64?
+    private var picturesActive: Bool { (enabled && picturesEnabled) || forceDrainPictures }
+    private var audioActive: Bool { enabled || forcedAudioMeetingID != nil || forceDrainAudio }
+    private var audioPriority = false
+    private var audioWaiters: [CheckedContinuation<Void, Never>] = []
+    private var pictures: Task<Void, Never>?
+    private var audio: Task<Void, Never>?
+    private var revision = 0
+    private var ocrError: String?
+    private var speechError: String?
+    var lastError: String? { ocrError ?? speechError }
+
+    init(
+        store: DatabaseStore, frames: LiveFrameRing, ocr: any ScreenTextExtracting, speech: any MeetingTranscribing,
+        diarizer: any MeetingDiarizing = NoSpeakerDiarizer(),
+        briefer: any MeetingBriefing = LocalMeetingBriefer(),
+        picturePace: Duration = .zero, pictureStartDelay: Duration = .zero, audioStartDelay: Duration = .zero,
+        deduplicatePictures: Bool = false, adaptivePacing: Bool = false
+    ) {
+        self.store = store
+        self.frames = frames
+        self.ocr = ocr
+        self.speech = speech
+        self.diarizer = diarizer
+        self.briefer = briefer
+        self.adaptivePacing = adaptivePacing
+        self.dynamicPicturePace = picturePace
+        self.dynamicAudioPace = picturePace
+        self.pictureStartDelay = pictureStartDelay
+        self.audioStartDelay = audioStartDelay
+        self.deduplicatePictures = deduplicatePictures
+    }
+
+    func setPace(picture: Duration, audio: Duration) {
+        guard adaptivePacing else { return }
+        dynamicPicturePace = picture
+        dynamicAudioPace = audio
+    }
+
+    func setEnabled(_ value: Bool, pictures: Bool? = nil) {
+        let nextPictures = value && (pictures ?? value)
+        guard value != enabled || nextPictures != picturesEnabled else { return }
+        let wasEnabled = enabled
+        let wasPictures = picturesEnabled
+        enabled = value
+        picturesEnabled = nextPictures
+        if nextPictures {
+            schedulePictures()
+        } else if wasPictures && !forceDrainPictures {
+            self.pictures?.cancel()
+            appLumaLRU.removeAll()
+            windowHebrewState.removeAll()
+            parentObservations.removeAll()
+            let pendingPictures = self.pictures
+            Task(priority: .background) { [weak self, ocr] in
+                await pendingPictures?.value
+                if await self?.picturesActive == false { await ocr.releaseMemory() }
+            }
+        }
+        if value {
+            scheduleAudio()
+        } else if wasEnabled && forcedAudioMeetingID == nil && !forceDrainAudio {
+            audio?.cancel()
+            setAudioPriority(false)
+            let pendingAudio = audio
+            Task(priority: .background) { [weak self, speech, diarizer] in
+                await pendingAudio?.value
+                let isInactive = await self?.audioActive == false
+                if isInactive {
+                    await speech.releaseMemory()
+                    await diarizer.releaseMemory()
+                }
+            }
+        }
+    }
+
+    func schedulePictures() {
+        guard picturesActive else { return }
+        revision &+= 1
+        if pictures == nil {
+            pictures = Task(priority: .utility) { [weak self] in await self?.runPictures() }
+        }
+    }
+
+    func scheduleAudio() {
+        guard audioActive else { return }
+        revision &+= 1
+        if audio == nil {
+            audio = Task(priority: .utility) { [weak self] in await self?.runAudio() }
+        }
+    }
+
+    /// One-shot user-triggered drain ("Index Now"): runs both OCR and audio transcription until
+    /// all currently pending items finish, even while paused by battery saver or Low Power Mode,
+    /// then releases model memory automatically when background indexing is off.
+    func forceIndexNow() async {
+        forceDrainPictures = true
+        forceDrainAudio = true
+        revision &+= 1
+        if pictures == nil {
+            pictures = Task(priority: .userInitiated) { [weak self] in await self?.runPictures() }
+        }
+        if audio == nil {
+            audio = Task(priority: .userInitiated) { [weak self] in await self?.runAudio() }
+        }
+    }
+
+    /// Runs transcription immediately for a specific meeting, even if background indexing is
+    /// currently paused (for example in Low Power Mode). Automatically releases models once
+    /// that meeting's audio queue drains.
+    func forceTranscribe(meetingID: Int64) async {
+        _ = try? await store.pool.write { db in
+            try db.execute(
+                sql: """
+                    UPDATE audio_segments SET asr_status='pending'
+                    WHERE meeting_id=? AND asr_status='failed' AND status IN ('finalized','recovered')
+                      AND ended_at_ms IS NOT NULL
+                    """, arguments: [meetingID])
+        }
+        forcedAudioMeetingID = meetingID
+        revision &+= 1
+        if audio == nil {
+            audio = Task(priority: .userInitiated) { [weak self] in await self?.runAudio() }
+        }
+    }
+
+    private func setAudioPriority(_ active: Bool) {
+        guard audioPriority != active else { return }
+        audioPriority = active
+        if !active {
+            let waiters = audioWaiters
+            audioWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
+        }
+    }
+
+    private func waitForAudioPriority() async {
+        while audioPriority && picturesActive && !Task.isCancelled {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    if audioPriority && picturesActive && !Task.isCancelled {
+                        audioWaiters.append(continuation)
+                    } else {
+                        continuation.resume()
+                    }
+                }
+            } onCancel: {
+                Task { await self.wakeAudioWaiters() }
+            }
+        }
+    }
+
+    private func wakeAudioWaiters() {
+        let waiters = audioWaiters
+        audioWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    func waitUntilIdle() async {
+        await pictures?.value
+        await audio?.value
+    }
+
+    private struct ImageJob: Sendable {
+        let id: Int64
+        let segmentID: Int64
+        let chunkID: Int64
+        let capturedAtMS: Int64
+        let bundleID: String
+        let windowTitle: String
+        let path: String
+        let index: Int
+        let sync: HEVCDecoder.SyncPoint?
+        let open: Bool
+        let hints: OCRHints
+    }
+
+    private static let videoCallBundles: Set<String> = [
+        "us.zoom.xos", "com.apple.FaceTime", "com.microsoft.teams2", "com.microsoft.teams",
+    ]
+
+    /// Video-call and video-player bundles where smooth camera/video motion should only trigger OCR
+    /// when sharp text-like edges shift (e.g. slide change or screen share) or cooldown expires.
+    private static let motionMediaBundles: Set<String> = [
+        "us.zoom.xos", "com.apple.FaceTime", "com.microsoft.teams2", "com.microsoft.teams",
+        "com.apple.QuickTimePlayerX", "org.videolan.vlc", "io.iina.iina",
+    ]
+
+    /// Apps whose primary content is routinely Hebrew; always run exhaustive Rivok without early-exit probing.
+    private static let alwaysFullHebrewBundles: Set<String> = [
+        "net.whatsapp.WhatsApp", "ru.keepcoder.Telegram", "com.apple.MobileSMS",
+    ]
+
+    private func nextImageBatch(hebrewReady: Bool, limit: Int, chronologicalGOPs: Bool = false) async throws
+        -> [ImageJob]
+    {
+        let oldest = frames.newestFirst.last?.id ?? Int64.max
+        let gopOrder = chronologicalGOPs ? "ASC" : "DESC"
+        return try await store.pool.read { db in
+            // Newest movie chunk first; inside each chunk decode strictly forward (frame_index ASC)
+            // so HEVCDecoder streams each GOP linearly in O(N) hardware passes.
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT f.id,f.segment_id,f.media_chunk_id,f.captured_at_ms,f.frame_index,f.hebrew_hint,
+                        a.bundle_id,m.file_rel_path,m.status,s.window_title,ax.body,
+                        keyframe.frame_index AS sync_index,keyframe.pts_ns AS sync_pts
+                    FROM frames f JOIN media_chunks m ON m.id=f.media_chunk_id
+                    JOIN segments s ON s.id=f.segment_id
+                    JOIN apps a ON a.id=s.app_id
+                    LEFT JOIN frames keyframe ON keyframe.media_chunk_id=m.id
+                        AND keyframe.frame_index=f.preceding_sync_idx AND keyframe.is_keyframe=1
+                    LEFT JOIN text_observations ax ON ax.id=4*f.id+1
+                    WHERE f.ocr_status='pending'
+                      AND (? OR f.hebrew_hint=0 OR NOT EXISTS (SELECT 1 FROM text_observations WHERE id=4*f.id))
+                      AND (m.status IN ('finalized','recovered')
+                      OR (m.status='open' AND f.id>=?))
+                    ORDER BY f.media_chunk_id DESC, coalesce(f.preceding_sync_idx, 0) \(gopOrder), f.frame_index ASC
+                    LIMIT ?
+                    """, arguments: [hebrewReady, oldest, max(1, limit)])
+            return rows.map { row in
+                var sync: HEVCDecoder.SyncPoint?
+                if let index: Int = row["sync_index"], let pts: Int64 = row["sync_pts"] {
+                    sync = HEVCDecoder.SyncPoint(index: index, ptsNS: pts)
+                }
+                let bundle: String = row["bundle_id"]
+                let title: String = row["window_title"] ?? ""
+                let hebrewFlag: Bool = row["hebrew_hint"]
+                return ImageJob(
+                    id: row["id"], segmentID: row["segment_id"], chunkID: row["media_chunk_id"],
+                    capturedAtMS: row["captured_at_ms"],
+                    bundleID: bundle, windowTitle: title, path: row["file_rel_path"],
+                    index: row["frame_index"] ?? 0,
+                    sync: sync, open: row["status"] as String == "open",
+                    hints: OCRHints(
+                        title: title, axText: row["body"] ?? "",
+                        hebrewApp: Self.alwaysFullHebrewBundles.contains(bundle),
+                        alwaysBilingual: hebrewFlag))
+            }
+        }
+    }
+
+    private func isDuplicateFrame(_ job: ImageJob, fingerprint: VisualFingerprint?) -> Bool {
+        guard let fingerprint else { return false }
+        if let lastVisual, lastVisual.matches(fingerprint) { return true }
+        guard let prevForSegment = segmentVisuals[job.segmentID] else { return false }
+        let ratio = prevForSegment.fp.changedRatio(against: fingerprint)
+        let dt = abs(job.capturedAtMS - prevForSegment.timeMS)
+        if prevForSegment.fp.matches(fingerprint) || (ratio < 0.015 && dt < 45_000) { return true }
+        if Self.videoCallBundles.contains(job.bundleID), dt < 30_000, ratio < 0.14 { return true }
+        return false
+    }
+
+    private func rememberVisual(_ job: ImageJob, fingerprint: VisualFingerprint?) {
+        guard let fingerprint else { return }
+        lastVisual = fingerprint
+        if segmentVisuals.count >= 24 && segmentVisuals[job.segmentID] == nil {
+            if let oldestKey = segmentVisuals.min(by: { $0.value.timeMS < $1.value.timeMS })?.key {
+                segmentVisuals.removeValue(forKey: oldestKey)
+            }
+        }
+        segmentVisuals[job.segmentID] = (job.capturedAtMS, fingerprint)
+    }
+
+    private func runPictures() async {
+        defer {
+            pictures = nil
+            if Task.isCancelled && picturesActive { schedulePictures() }
+        }
+        if pictureStartDelay > .zero && !forceDrainPictures {
+            // Let Start Capture (SCStream + popover transition) settle before decoding movies and
+            // loading Vision/Rivok models so foreground Metal apps never miss a drawable.
+            do { try await Task.sleep(for: pictureStartDelay) } catch { return }
+        }
+        while picturesActive && !Task.isCancelled {
+            let version = revision
+            do {
+                let hebrewReady = await ocr.hasHebrewModel()
+                let fastCatchUp = (adaptivePacing && dynamicPicturePace <= .milliseconds(40)) || forceDrainPictures
+                if fastCatchUp, deduplicatePictures, hebrewReady,
+                    let decoupled = ocr as? any DecoupledScreenTextExtracting
+                {
+                    let jobs = try await nextImageBatch(hebrewReady: true, limit: 180, chronologicalGOPs: true)
+                    guard !jobs.isEmpty else {
+                        if version == revision {
+                            if forceDrainPictures {
+                                forceDrainPictures = false
+                                if !(enabled && picturesEnabled) { await ocr.releaseMemory() }
+                            }
+                            break
+                        }
+                        continue
+                    }
+                    guard picturesActive && !Task.isCancelled else { break }
+                    let movJobs = jobs.filter { !$0.open && $0.path.hasSuffix(".mov") && $0.sync != nil }
+                    if !movJobs.isEmpty {
+                        try await runFastCatchUpBatch(jobs: movJobs, decoupled: decoupled)
+                        if dynamicPicturePace > .zero && !forceDrainPictures {
+                            try? await Task.sleep(for: dynamicPicturePace)
+                        }
+                        continue
+                    }
+                }
+                let batchLimit = fastCatchUp ? 12 : 1
+                let jobs = try await nextImageBatch(hebrewReady: hebrewReady, limit: batchLimit)
+                guard !jobs.isEmpty else {
+                    if version == revision {
+                        if forceDrainPictures {
+                            forceDrainPictures = false
+                            if !(enabled && picturesEnabled) { await ocr.releaseMemory() }
+                        }
+                        break
+                    }
+                    continue
+                }
+                guard picturesActive && !Task.isCancelled else { break }
+
+                var skipped: [(id: Int64, hebrew: Bool)] = []
+                var failedIDs: [Int64] = []
+                var readyForOCR: [(job: ImageJob, image: CGImage, fingerprint: VisualFingerprint?)] = []
+                let maxConcurrentOCR = fastCatchUp ? 2 : 1
+
+                for job in jobs {
+                    guard picturesActive && !Task.isCancelled else { break }
+                    let image: CGImage
+                    if let live = frames.snapshot(id: job.id) {
+                        image = try live.pixels.cgImage()
+                    } else {
+                        // An open .mov is only readable from the live ring. Retry on seal.
+                        if job.open { continue }
+                        let url = try store.paths.mediaFile(job.path)
+                        do {
+                            if url.pathExtension == "mov" {
+                                image = try await decoder.image(
+                                    file: url, frameIndex: job.index, resolution: .full, precedingSync: job.sync)
+                            } else {
+                                image = try StillStore().image(at: url)
+                            }
+                        } catch is CancellationError {
+                            break
+                        } catch {
+                            failedIDs.append(job.id)
+                            ocrError = "ocr_media_unavailable"
+                            continue
+                        }
+                    }
+                    let fingerprint =
+                        deduplicatePictures
+                        ? VisualFingerprint(image: image, segmentID: job.segmentID, hebrewHint: job.hints.needsHebrew)
+                        : nil
+                    if isDuplicateFrame(job, fingerprint: fingerprint) {
+                        skipped.append((job.id, job.hints.needsHebrew))
+                        continue
+                    }
+                    // Update dedup baseline immediately so subsequent frames in the same GOP
+                    // compare against this queued keyframe and skip without waiting for OCR.
+                    rememberVisual(job, fingerprint: fingerprint)
+                    readyForOCR.append((job, image, fingerprint))
+                    if readyForOCR.count >= maxConcurrentOCR { break }
+                }
+
+                guard picturesActive && !Task.isCancelled else { break }
+
+                if !skipped.isEmpty || !failedIDs.isEmpty {
+                    let skippedBatch = skipped
+                    let failedBatch = failedIDs
+                    try await store.pool.write { db in
+                        for item in skippedBatch {
+                            try db.execute(
+                                sql:
+                                    "UPDATE frames SET ocr_status='skipped',hebrew_hint=? WHERE id=? AND ocr_status='pending'",
+                                arguments: [item.hebrew, item.id])
+                        }
+                        for fid in failedBatch {
+                            try db.execute(
+                                sql: "UPDATE frames SET ocr_status='failed' WHERE id=? AND ocr_status='pending'",
+                                arguments: [fid])
+                        }
+                    }
+                }
+
+                if readyForOCR.isEmpty {
+                    if skipped.isEmpty && failedIDs.isEmpty { break }
+                    continue
+                }
+
+                let workBatch = readyForOCR
+                let outcomes: [(job: ImageJob, fingerprint: VisualFingerprint?, extraction: OCRExtraction)] = await {
+                    await waitForAudioPriority()
+                    guard picturesActive && !Task.isCancelled else { return [] }
+                    await inferenceGate.enter()
+                    defer { inferenceGate.leave() }
+                    guard picturesActive && !Task.isCancelled else { return [] }
+                    if workBatch.count == 1 {
+                        let first = workBatch[0]
+                        return [
+                            (first.job, first.fingerprint, await ocr.recognize(first.image, hints: first.job.hints))
+                        ]
+                    }
+                    return await withTaskGroup(
+                        of: (Int, ImageJob, VisualFingerprint?, OCRExtraction).self
+                    ) { group in
+                        for (idx, item) in workBatch.enumerated() {
+                            group.addTask(priority: .utility) { [ocr] in
+                                let ext = await ocr.recognize(item.image, hints: item.job.hints)
+                                return (idx, item.job, item.fingerprint, ext)
+                            }
+                        }
+                        var collected: [(Int, ImageJob, VisualFingerprint?, OCRExtraction)] = []
+                        for await r in group { collected.append(r) }
+                        return collected.sorted { $0.0 < $1.0 }.map { ($0.1, $0.2, $0.3) }
+                    }
+                }()
+
+                // A paused/cancelled OCR task must leave the frame pending for the next resume
+                // instead of recording a partial or failed status.
+                guard picturesActive && !Task.isCancelled else { break }
+                let (anyWaiting, anyFailed): (Bool, Bool) = try await store.pool.write { db in
+                    var waitingFlag = false
+                    var failedFlag = false
+                    for outcome in outcomes {
+                        let job = outcome.job
+                        let extraction = outcome.extraction
+                        let waiting =
+                            !hebrewReady && job.hints.needsHebrew
+                            && extraction.observations.contains { $0.source == .visionOCR }
+                            && !extraction.observations.contains { $0.source == .paddleOCRHe }
+                        if waiting { waitingFlag = true }
+                        if extraction.failed { failedFlag = true }
+                        guard
+                            try String.fetchOne(
+                                db, sql: "SELECT ocr_status FROM frames WHERE id=?",
+                                arguments: [job.id]) == "pending"
+                        else { continue }
+                        for observation in extraction.observations where observation.source != .axLite {
+                            let id = 4 * job.id + Int64(observation.source.rawValue)
+                            if try Int.fetchOne(
+                                db, sql: "SELECT 1 FROM text_observations WHERE id=?",
+                                arguments: [id]) == nil
+                            {
+                                try ArchiveIngest.publish(db, frameID: job.id, observation: observation)
+                            }
+                        }
+                        if let bestText = extraction.observations.first(where: { !$0.text.isEmpty })?.text {
+                            Self.upsertSemanticVector(
+                                in: db, kind: "frame", itemID: job.id, capturedAtMS: job.capturedAtMS, text: bestText)
+                        }
+                        try db.execute(
+                            sql: "UPDATE frames SET ocr_status=?,hebrew_hint=? WHERE id=?",
+                            arguments: [
+                                waiting ? "pending" : (extraction.failed ? "failed" : "done"),
+                                job.hints.needsHebrew, job.id,
+                            ])
+                    }
+                    return (waitingFlag, failedFlag)
+                }
+                ocrError = anyWaiting ? "rivok_not_provisioned" : (anyFailed ? "ocr_incomplete" : nil)
+                if dynamicPicturePace > .zero {
+                    try? await Task.sleep(for: dynamicPicturePace)
+                }
+            } catch is CancellationError {
+                break
+            } catch {
+                ocrError = "ocr_index_failed"
+                break
+            }
+        }
+    }
+
+    /// High-throughput 3-stage decoupled AC catch-up pipeline:
+    ///   Stage 1: Up to 4 parallel hardware VideoToolbox NV12 GOP decoders -> 5µs LumaGrid dedup,
+    ///            16-entry App-LRU, media edge stability, 4.5s burst settling & Dirty-Tile ROI crop.
+    ///   Stage 2: Parallel Vision ANE pool (never blocked on Rivok!).
+    ///   Stage 3: Parallel Rivok CPU lanes (batchSize=1, maxNRTR=0, window-keyed Hebrew probe).
+    /// Commits all skipped, failed, and indexed observations in a single SQLite WAL transaction.
+    private func runFastCatchUpBatch(jobs: [ImageJob], decoupled: any DecoupledScreenTextExtracting) async throws {
+        await waitForAudioPriority()
+        guard picturesActive && !Task.isCancelled else { return }
+        await inferenceGate.enter()
+        defer { inferenceGate.leave() }
+        guard picturesActive && !Task.isCancelled else { return }
+
+        struct GOPKey: Hashable {
+            let chunkID: Int64
+            let syncIdx: Int
+        }
+        var chunkOrder: [Int64] = []
+        var chunkGOPs: [Int64: [[ImageJob]]] = [:]
+        var gopSeen: [GOPKey: Int] = [:]
+        for job in jobs {
+            guard let sync = job.sync else { continue }
+            if chunkGOPs[job.chunkID] == nil { chunkOrder.append(job.chunkID) }
+            let gk = GOPKey(chunkID: job.chunkID, syncIdx: sync.index)
+            if let idx = gopSeen[gk] {
+                chunkGOPs[job.chunkID]![idx].append(job)
+            } else {
+                let idx = chunkGOPs[job.chunkID, default: []].count
+                gopSeen[gk] = idx
+                chunkGOPs[job.chunkID, default: []].append([job])
+            }
+        }
+        guard !chunkOrder.isEmpty else { return }
+
+        struct VisionWork: Sendable {
+            let job: ImageJob
+            let image: CGImage
+            let roiRect: CGRect?
+            let majorChange: Bool
+        }
+        struct RivokWork: Sendable {
+            let job: ImageJob
+            let roiRect: CGRect?
+            let visionPass: VisionPassResult
+            let forceFull: Bool
+        }
+        struct CompletedFrame: Sendable {
+            let job: ImageJob
+            let roiRect: CGRect?
+            let observations: [Observation]
+            let failed: Bool
+        }
+
+        let paths = store.paths
+        let lru = Mutex(appLumaLRU)
+        let heState = Mutex(windowHebrewState)
+        let skipped = Mutex<[(id: Int64, hebrew: Bool)]>([])
+        let failedIDs = Mutex<[Int64]>([])
+        let completed = Mutex<[CompletedFrame]>([])
+
+        let (visionStream, visionCont) = AsyncStream<VisionWork>.makeStream(bufferingPolicy: .unbounded)
+        let (rivokStream, rivokCont) = AsyncStream<RivokWork>.makeStream(bufferingPolicy: .unbounded)
+        let nextChunk = Mutex(0)
+        let chunks = chunkOrder
+        let byChunk = chunkGOPs
+
+        // Stage 1: Up to 4 parallel hardware VideoToolbox NV12 GOP decoders.
+        let producer = Task(priority: .utility) {
+            await withTaskGroup(of: Void.self) { group in
+                for _ in 0..<min(4, chunks.count) {
+                    group.addTask(priority: .utility) {
+                        let chunkDecoder = HEVCDecoder()
+                        while !Task.isCancelled {
+                            let ci = nextChunk.withLock { c -> Int in
+                                defer { c += 1 }
+                                return c
+                            }
+                            guard ci < chunks.count else { return }
+                            let gopsInChunk = byChunk[chunks[ci]]!
+                            let chunkState = Mutex<
+                                (
+                                    lastBundle: String?, lastOCRGrid: LumaGrid?, lastOCRTime: Int64,
+                                    pendingTail: (ImageJob, LumaGrid, CVReadOnlyPixelBuffer)?
+                                )
+                            >((nil, nil, 0, nil))
+
+                            @Sendable func emit(
+                                _ job: ImageJob, _ pb: CVReadOnlyPixelBuffer, roi: CGRect?, major: Bool
+                            ) {
+                                guard !Task.isCancelled else { return }
+                                guard let fullCG = try? pb.cgImage() else {
+                                    failedIDs.withLock { $0.append(job.id) }
+                                    return
+                                }
+                                if let roi {
+                                    let px = CGRect(
+                                        x: (roi.minX * CGFloat(fullCG.width)).rounded(.down),
+                                        y: (roi.minY * CGFloat(fullCG.height)).rounded(.down),
+                                        width: max(32, (roi.width * CGFloat(fullCG.width)).rounded()),
+                                        height: max(32, (roi.height * CGFloat(fullCG.height)).rounded())
+                                    ).intersection(CGRect(x: 0, y: 0, width: fullCG.width, height: fullCG.height))
+                                    if let cropped = fullCG.cropping(to: px), px.width >= 32, px.height >= 32 {
+                                        let actualROI = CGRect(
+                                            x: px.minX / CGFloat(fullCG.width),
+                                            y: px.minY / CGFloat(fullCG.height),
+                                            width: px.width / CGFloat(fullCG.width),
+                                            height: px.height / CGFloat(fullCG.height))
+                                        visionCont.yield(
+                                            VisionWork(
+                                                job: job, image: cropped, roiRect: actualROI, majorChange: false))
+                                        return
+                                    }
+                                }
+                                visionCont.yield(
+                                    VisionWork(job: job, image: fullCG, roiRect: nil, majorChange: major))
+                            }
+
+                            for gop in gopsInChunk {
+                                guard !Task.isCancelled else { break }
+                                let first = gop[0]
+                                guard let url = try? paths.mediaFile(first.path) else {
+                                    failedIDs.withLock { $0.append(contentsOf: gop.map(\.id)) }
+                                    continue
+                                }
+                                let byIdx = Dictionary(uniqueKeysWithValues: gop.map { ($0.index, $0) })
+                                let targets = Set(gop.map(\.index))
+                                let seenIndices = Mutex<Set<Int>>([])
+                                do {
+                                    try await chunkDecoder.streamGOP(
+                                        file: url, targetIndices: targets, precedingSync: first.sync
+                                    ) { idx, pb in
+                                        guard !Task.isCancelled, let job = byIdx[idx] else { return }
+                                        seenIndices.withLock { _ = $0.insert(idx) }
+                                        guard let grid = LumaGrid(pixelBuffer: pb) else {
+                                            emit(job, pb, roi: nil, major: true)
+                                            return
+                                        }
+                                        enum Action {
+                                            case skip(skippedTail: ImageJob?, isTail: Bool)
+                                            case emitFull(major: Bool, discardedTail: ImageJob?)
+                                            case emitROI(CGRect, discardedTail: ImageJob?)
+                                            case flushAndEmitFull(ImageJob, CVReadOnlyPixelBuffer, Bool)
+                                            case flushTailOnly(ImageJob, CVReadOnlyPixelBuffer)
+                                        }
+                                        let action: Action = chunkState.withLock { st in
+                                            let sameApp = st.lastBundle == job.bundleID
+                                            if sameApp, let prevOCR = st.lastOCRGrid {
+                                                let diff = prevOCR.diff(against: grid)
+                                                let dt = abs(job.capturedAtMS - st.lastOCRTime)
+                                                if diff.changedRatio < 0.020 && dt < 120_000 {
+                                                    return .skip(skippedTail: nil, isTail: false)
+                                                }
+                                                if Self.motionMediaBundles.contains(job.bundleID) {
+                                                    let edgeD = prevOCR.textEdgeDiff(against: grid)
+                                                    if (diff.changedRatio < 0.28 || edgeD < 0.32) && dt < 60_000 {
+                                                        return .skip(skippedTail: nil, isTail: false)
+                                                    }
+                                                }
+                                                if diff.changedRatio < 0.42 && dt < 4_500 {
+                                                    let superseded = st.pendingTail?.0
+                                                    st.pendingTail = (job, grid, pb)
+                                                    return .skip(skippedTail: superseded, isTail: true)
+                                                }
+                                            }
+                                            let lruHit: Bool = lru.withLock { table in
+                                                let entries = table[job.bundleID] ?? []
+                                                for entry in entries
+                                                where abs(job.capturedAtMS - entry.timeMS) < 240_000 {
+                                                    let d = entry.grid.diff(against: grid)
+                                                    if d.changedRatio < 0.020 { return true }
+                                                    if Self.motionMediaBundles.contains(job.bundleID)
+                                                        && entry.grid.textEdgeDiff(against: grid) < 0.32
+                                                    {
+                                                        return true
+                                                    }
+                                                }
+                                                var updated = entries
+                                                updated.append((job.capturedAtMS, grid))
+                                                if updated.count > 16 { updated.removeFirst(updated.count - 16) }
+                                                table[job.bundleID] = updated
+                                                return false
+                                            }
+                                            if lruHit {
+                                                let prevTail = st.pendingTail
+                                                st.lastBundle = job.bundleID
+                                                st.lastOCRGrid = grid
+                                                st.lastOCRTime = job.capturedAtMS
+                                                st.pendingTail = nil
+                                                if let prevTail, prevTail.0.bundleID != job.bundleID {
+                                                    return .flushTailOnly(prevTail.0, prevTail.2)
+                                                }
+                                                return .skip(skippedTail: prevTail?.0, isTail: false)
+                                            }
+
+                                            let flushed = st.pendingTail
+                                            let prevGrid = st.lastOCRGrid
+                                            st.lastBundle = job.bundleID
+                                            st.lastOCRGrid = grid
+                                            st.lastOCRTime = job.capturedAtMS
+                                            st.pendingTail = nil
+
+                                            if sameApp, let prevGrid {
+                                                let diff = prevGrid.diff(against: grid)
+                                                if diff.dirtyArea <= 0.55 && diff.dirtyArea > 0.001 {
+                                                    return .emitROI(diff.dirtyRect, discardedTail: flushed?.0)
+                                                }
+                                                let major = diff.changedRatio >= 0.35
+                                                if let flushed, major {
+                                                    return .flushAndEmitFull(flushed.0, flushed.2, true)
+                                                }
+                                                return .emitFull(major: major, discardedTail: flushed?.0)
+                                            }
+                                            if let flushed {
+                                                return .flushAndEmitFull(flushed.0, flushed.2, true)
+                                            }
+                                            return .emitFull(major: true, discardedTail: nil)
+                                        }
+
+                                        switch action {
+                                        case .skip(let superseded, let isTail):
+                                            skipped.withLock { list in
+                                                if let superseded {
+                                                    list.append((superseded.id, superseded.hints.needsHebrew))
+                                                }
+                                                if !isTail {
+                                                    list.append((job.id, job.hints.needsHebrew))
+                                                }
+                                            }
+                                        case .emitFull(let major, let discardedTail):
+                                            if let discardedTail {
+                                                skipped.withLock {
+                                                    $0.append((discardedTail.id, discardedTail.hints.needsHebrew))
+                                                }
+                                            }
+                                            emit(job, pb, roi: nil, major: major)
+                                        case .emitROI(let rect, let discardedTail):
+                                            if let discardedTail {
+                                                skipped.withLock {
+                                                    $0.append((discardedTail.id, discardedTail.hints.needsHebrew))
+                                                }
+                                            }
+                                            emit(job, pb, roi: rect, major: false)
+                                        case .flushAndEmitFull(let tailJob, let tailPB, let major):
+                                            emit(tailJob, tailPB, roi: nil, major: false)
+                                            emit(job, pb, roi: nil, major: major)
+                                        case .flushTailOnly(let tailJob, let tailPB):
+                                            skipped.withLock { $0.append((job.id, job.hints.needsHebrew)) }
+                                            emit(tailJob, tailPB, roi: nil, major: false)
+                                        }
+                                    }
+                                    // Any requested target missing from a damaged GOP is marked failed.
+                                    let decodedSet = seenIndices.withLock { $0 }
+                                    for job in gop where !decodedSet.contains(job.index) {
+                                        failedIDs.withLock { $0.append(job.id) }
+                                    }
+                                } catch is CancellationError {
+                                    break
+                                } catch {
+                                    let decodedSet = seenIndices.withLock { $0 }
+                                    failedIDs.withLock { list in
+                                        for job in gop where !decodedSet.contains(job.index) {
+                                            list.append(job.id)
+                                        }
+                                    }
+                                }
+                            }
+                            if !Task.isCancelled, let tail = chunkState.withLock({ $0.pendingTail }) {
+                                emit(tail.0, tail.2, roi: nil, major: false)
+                            }
+                        }
+                    }
+                }
+            }
+            visionCont.finish()
+        }
+
+        // Stage 3 (Decoupled): Parallel Rivok CPU lanes draining Hebrew/probed frames asynchronously.
+        let rivokConcurrency = max(1, decoupled.hebrewLaneCount)
+        let rivokStage = Task(priority: .utility) {
+            await withTaskGroup(of: Void.self) { group in
+                var inFlight = 0
+                for await rw in rivokStream {
+                    if Task.isCancelled { break }
+                    if inFlight >= rivokConcurrency {
+                        await group.next()
+                        inFlight -= 1
+                    }
+                    inFlight += 1
+                    group.addTask(priority: .utility) {
+                        let heObs = await decoupled.recognizeHebrew(rw.visionPass, forceFull: rw.forceFull)
+                        if Task.isCancelled { return }
+                        if !rw.forceFull, let heObs {
+                            let heKey = rw.job.bundleID + "|" + rw.job.windowTitle
+                            let confirmed = BilingualOCRPipeline.hasConfirmedHebrew(heObs)
+                            heState.withLock { $0[heKey] = (rw.job.capturedAtMS, confirmed) }
+                        }
+                        let obs: [Observation] =
+                            heObs.map { [rw.visionPass.observation, $0] } ?? [rw.visionPass.observation]
+                        completed.withLock {
+                            $0.append(
+                                CompletedFrame(
+                                    job: rw.job, roiRect: rw.roiRect, observations: obs, failed: heObs == nil))
+                        }
+                    }
+                }
+                await group.waitForAll()
+            }
+        }
+
+        // Stage 2 (Decoupled): Parallel Vision ANE pool (never stalled behind Rivok!).
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        let visionConcurrency = min(8, max(4, cores / 2))
+        await withTaskGroup(of: Void.self) { group in
+            var inFlight = 0
+            for await item in visionStream {
+                if Task.isCancelled || !picturesActive { break }
+                if inFlight >= visionConcurrency {
+                    await group.next()
+                    inFlight -= 1
+                }
+                inFlight += 1
+                group.addTask(priority: .utility) {
+                    let forceFull =
+                        item.job.hints.hebrewApp || item.job.hints.hebrewKeyboard
+                        || item.job.hints.hebrewScript
+                    let maxWidth = forceFull ? 2048 : 1920
+                    guard let visionPass = await decoupled.recognizeVisionOnly(item.image, maxWidth: maxWidth) else {
+                        if !Task.isCancelled {
+                            completed.withLock {
+                                $0.append(
+                                    CompletedFrame(
+                                        job: item.job, roiRect: item.roiRect, observations: [], failed: true))
+                            }
+                        }
+                        return
+                    }
+                    if Task.isCancelled { return }
+                    let shouldRunHe: Bool
+                    if forceFull {
+                        shouldRunHe = true
+                    } else if !item.job.hints.alwaysBilingual {
+                        shouldRunHe = false
+                    } else {
+                        let heKey = item.job.bundleID + "|" + item.job.windowTitle
+                        if item.roiRect != nil {
+                            shouldRunHe = heState.withLock { $0[heKey]?.confirmedHe == true }
+                        } else {
+                            shouldRunHe = heState.withLock { st in
+                                guard let prev = st[heKey] else {
+                                    st[heKey] = (item.job.capturedAtMS, false)
+                                    return true
+                                }
+                                if prev.confirmedHe { return true }
+                                if item.majorChange && abs(item.job.capturedAtMS - prev.lastProbeMS) >= 30_000 {
+                                    st[heKey] = (item.job.capturedAtMS, false)
+                                    return true
+                                }
+                                return false
+                            }
+                        }
+                    }
+                    if shouldRunHe {
+                        rivokCont.yield(
+                            RivokWork(
+                                job: item.job, roiRect: item.roiRect, visionPass: visionPass, forceFull: forceFull))
+                    } else {
+                        completed.withLock {
+                            $0.append(
+                                CompletedFrame(
+                                    job: item.job, roiRect: item.roiRect,
+                                    observations: [visionPass.observation], failed: false))
+                        }
+                    }
+                }
+            }
+            await group.waitForAll()
+        }
+        rivokCont.finish()
+        await producer.value
+        await rivokStage.value
+
+        guard picturesActive && !Task.isCancelled else { return }
+
+        // Persist bounded cross-batch caches back onto the actor.
+        var nextLRU = lru.withLock { $0 }
+        if nextLRU.count > 40 {
+            let keepKeys = nextLRU.sorted { ($0.value.last?.timeMS ?? 0) > ($1.value.last?.timeMS ?? 0) }
+                .prefix(40).map(\.key)
+            nextLRU = nextLRU.filter { keepKeys.contains($0.key) }
+        }
+        appLumaLRU = nextLRU
+
+        var nextHe = heState.withLock { $0 }
+        if nextHe.count > 200 {
+            let keepKeys = nextHe.sorted { $0.value.lastProbeMS > $1.value.lastProbeMS }.prefix(200).map(\.key)
+            nextHe = nextHe.filter { keepKeys.contains($0.key) }
+        }
+        windowHebrewState = nextHe
+
+        // Merge Dirty-Tile ROI observations chronologically with cached parent full-screen lines.
+        let sortedCompleted = completed.withLock { $0 }.sorted {
+            if $0.job.capturedAtMS != $1.job.capturedAtMS { return $0.job.capturedAtMS < $1.job.capturedAtMS }
+            return $0.job.id < $1.job.id
+        }
+        var finalizedOutcomes: [(job: ImageJob, observations: [Observation], failed: Bool)] = []
+        finalizedOutcomes.reserveCapacity(sortedCompleted.count)
+        for item in sortedCompleted {
+            var mergedList: [Observation] = []
+            for obs in item.observations {
+                let finalObs: Observation
+                if let roi = item.roiRect {
+                    let parent = parentObservations[item.job.bundleID]?[obs.source]
+                    finalObs = Observation.mergingROI(obs, roiRect: roi, into: parent)
+                } else {
+                    finalObs = obs
+                }
+                parentObservations[item.job.bundleID, default: [:]][obs.source] = finalObs
+                mergedList.append(finalObs)
+            }
+            finalizedOutcomes.append((item.job, mergedList, item.failed))
+        }
+        while parentObservations.count > 40, let firstKey = parentObservations.keys.first {
+            parentObservations.removeValue(forKey: firstKey)
+        }
+
+        let skippedBatch = skipped.withLock { $0 }
+        let failedBatch = failedIDs.withLock { $0 }
+        let outcomesToWrite = finalizedOutcomes
+
+        let anyFailed: Bool = try await store.pool.write { db in
+            var hadFailure = !failedBatch.isEmpty
+            for item in skippedBatch {
+                try db.execute(
+                    sql:
+                        "UPDATE frames SET ocr_status='skipped',hebrew_hint=? WHERE id=? AND ocr_status='pending'",
+                    arguments: [item.hebrew, item.id])
+            }
+            for fid in failedBatch {
+                try db.execute(
+                    sql: "UPDATE frames SET ocr_status='failed' WHERE id=? AND ocr_status='pending'",
+                    arguments: [fid])
+            }
+            for outcome in outcomesToWrite {
+                let job = outcome.job
+                if outcome.failed { hadFailure = true }
+                guard
+                    try String.fetchOne(
+                        db, sql: "SELECT ocr_status FROM frames WHERE id=?", arguments: [job.id]) == "pending"
+                else { continue }
+                for observation in outcome.observations where observation.source != .axLite {
+                    let id = 4 * job.id + Int64(observation.source.rawValue)
+                    if try Int.fetchOne(
+                        db, sql: "SELECT 1 FROM text_observations WHERE id=?", arguments: [id]) == nil
+                    {
+                        try ArchiveIngest.publish(db, frameID: job.id, observation: observation)
+                    }
+                }
+                if let bestText = outcome.observations.first(where: { !$0.text.isEmpty })?.text {
+                    Self.upsertSemanticVector(
+                        in: db, kind: "frame", itemID: job.id, capturedAtMS: job.capturedAtMS, text: bestText)
+                }
+                try db.execute(
+                    sql: "UPDATE frames SET ocr_status=?,hebrew_hint=? WHERE id=?",
+                    arguments: [outcome.failed ? "failed" : "done", job.hints.needsHebrew, job.id])
+            }
+            return hadFailure
+        }
+        ocrError = anyFailed ? "ocr_incomplete" : nil
+    }
+
+    private struct AudioJob: Sendable {
+        let id: Int64
+        let meeting: Int64?
+        let mode: MeetingLanguageMode
+        let chunk: AudioChunk
+    }
+
+    private func nextAudio() async throws -> AudioJob? {
+        let forced = forcedAudioMeetingID
+        return try await store.pool.read { db in
+            let row: Row?
+            if let forced {
+                row = try Row.fetchOne(
+                    db,
+                    sql: """
+                        SELECT a.*,coalesce(m.language_mode,'auto') AS mode
+                        FROM audio_segments a LEFT JOIN meetings m ON m.id=a.meeting_id
+                        WHERE a.meeting_id=? AND a.asr_status='pending' AND a.status IN ('finalized','recovered')
+                          AND a.ended_at_ms IS NOT NULL ORDER BY a.started_at_ms ASC, a.id ASC LIMIT 1
+                        """, arguments: [forced])
+            } else {
+                // Prioritize real meetings ahead of orphaned background audio segments.
+                row = try Row.fetchOne(
+                    db,
+                    sql: """
+                        SELECT a.*,coalesce(m.language_mode,'auto') AS mode
+                        FROM audio_segments a LEFT JOIN meetings m ON m.id=a.meeting_id
+                        WHERE a.asr_status='pending' AND a.status IN ('finalized','recovered')
+                          AND a.ended_at_ms IS NOT NULL
+                        ORDER BY (a.meeting_id IS NULL) ASC, a.id DESC LIMIT 1
+                        """)
+            }
+            guard let row else { return nil }
+            return AudioJob(
+                id: row["id"], meeting: row["meeting_id"],
+                mode: MeetingLanguageMode(rawValue: row["mode"]) ?? .auto,
+                chunk: AudioChunk(
+                    startMS: row["started_at_ms"], endMS: row["ended_at_ms"],
+                    channel: row["channel"], path: row["file_rel_path"]))
+        }
+    }
+
+    private func runAudio() async {
+        defer {
+            setAudioPriority(false)
+            audio = nil
+            if Task.isCancelled && audioActive { scheduleAudio() }
+        }
+        if audioStartDelay > .zero && forcedAudioMeetingID == nil && !forceDrainAudio {
+            // Let Start Capture (SCStream, audio tap, popover close) settle before kicking off
+            // multi-hundred-MB Whisper CoreML model loading and ANE compilation.
+            do { try await Task.sleep(for: audioStartDelay) } catch { return }
+        }
+        while audioActive && !Task.isCancelled {
+            let version = revision
+            let wasForced = forcedAudioMeetingID
+            let wasForceDrain = forceDrainAudio
+            do {
+                guard let job = try await nextAudio() else {
+                    if wasForced != nil || wasForceDrain {
+                        if wasForced != nil { forcedAudioMeetingID = nil }
+                        if wasForceDrain { forceDrainAudio = false }
+                        await speech.releaseMemory()
+                        await diarizePendingMeetings(forced: true)
+                        await diarizer.releaseMemory()
+                        await generatePendingMeetingBriefs(forced: true)
+                        setAudioPriority(false)
+                        if enabled { continue }
+                        break
+                    }
+                    if version == revision {
+                        // Release Whisper CoreML models once transcription drains, then run
+                        // post-call speaker diarization & local meeting briefs on finished meetings.
+                        await speech.releaseMemory()
+                        await diarizePendingMeetings()
+                        await diarizer.releaseMemory()
+                        await generatePendingMeetingBriefs()
+                        setAudioPriority(false)
+                        break
+                    }
+                    continue
+                }
+                guard audioActive && !Task.isCancelled else { break }
+                // Prioritize real meeting transcription over OCR so finished calls become searchable
+                // promptly, without letting orphaned background audio starve screen OCR.
+                let prioritize = job.meeting != nil || forcedAudioMeetingID != nil
+                let startingAudioBurst = prioritize && !audioPriority
+                setAudioPriority(prioritize)
+                let effectiveMode = await resolvedMode(for: job)
+                let utterances: [TranscribedUtterance]
+                do {
+                    await inferenceGate.enter()
+                    defer { inferenceGate.leave() }
+                    guard audioActive && !Task.isCancelled else { break }
+                    if startingAudioBurst { await ocr.releaseMemory() }
+                    utterances = try await speech.utterances(job.chunk, mode: effectiveMode)
+                } catch is CancellationError {
+                    break
+                } catch ModelError.notProvisioned, ModelError.invalidTokenizer {
+                    // Keep the row pending until local provisioning is complete.
+                    speechError = "whisper_not_provisioned"
+                    forcedAudioMeetingID = nil
+                    forceDrainAudio = false
+                    break
+                } catch {
+                    try await store.pool.write { db in
+                        try db.execute(
+                            sql: "UPDATE audio_segments SET asr_status='failed' WHERE id=? AND asr_status='pending'",
+                            arguments: [job.id])
+                    }
+                    speechError = "transcription_failed"
+                    continue
+                }
+                guard audioActive && !Task.isCancelled else { break }
+                try await publish(job, utterances: utterances)
+                recordLanguage(for: job, utterances: utterances)
+                speechError = nil
+                if dynamicAudioPace > .zero && forcedAudioMeetingID == nil {
+                    try? await Task.sleep(for: dynamicAudioPace)
+                }
+            } catch is CancellationError {
+                break
+            } catch {
+                speechError = "transcript_index_failed"
+                forcedAudioMeetingID = nil
+                break
+            }
+        }
+    }
+
+    private func publish(_ job: AudioJob, utterances: [TranscribedUtterance]) async throws {
+        try await store.pool.write { db in
+            try db.execute(
+                sql: """
+                    UPDATE audio_segments SET asr_status='done' WHERE id=? AND asr_status='pending'
+                      AND status IN ('finalized','recovered')
+                    """, arguments: [job.id])
+            guard db.changesCount == 1 else { return }
+            for fragment in utterances {
+                let text = fragment.transcript
+                guard fragment.offsetMS >= 0, fragment.durationMS >= 0, !text.text.isEmpty,
+                    fragment.offsetMS <= job.chunk.endMS - job.chunk.startMS
+                else { continue }
+                let start = job.chunk.startMS + fragment.offsetMS
+                let end = min(job.chunk.endMS, start + fragment.durationMS)
+                try db.execute(
+                    sql: """
+                        INSERT INTO transcript_chunks(meeting_id,audio_segment_id,audio_offset_ms,started_at_ms,
+                            ended_at_ms,published_seq,channel,speaker_label,language,engine,text,word_timings_blob)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                        """,
+                    arguments: [
+                        job.meeting, job.id, fragment.offsetMS, start, end, try ArchiveIngest.nextSequence(db),
+                        job.chunk.channel, text.speaker, text.language,
+                        text.language == "en" ? "whisperkit_en_turbo" : "whisperkit_ivrit_turbo",
+                        text.text, text.wordTimings,
+                    ])
+                let chunkID = db.lastInsertedRowID
+                Self.upsertSemanticVector(
+                    in: db, kind: "transcript", itemID: chunkID, capturedAtMS: start, text: text.text)
+            }
+        }
+    }
+
+    /// Once a meeting in `auto` mode has >= 2 confirmed Hebrew utterances, route subsequent chunks
+    /// directly to `ivrit-ai` (which excels at both Hebrew and Hebrish) so Whisper skips loading
+    /// the 1.5 GB English model for per-chunk language detection.
+    private func resolvedMode(for job: AudioJob) async -> MeetingLanguageMode {
+        guard job.mode == .auto, let meeting = job.meeting else { return job.mode }
+        if meetingHebrewStreak[meeting] == nil {
+            let count =
+                (try? await store.pool.read { db in
+                    try Int.fetchOne(
+                        db,
+                        sql: "SELECT count(*) FROM transcript_chunks WHERE meeting_id=? AND language='he'",
+                        arguments: [meeting])
+                }) ?? 0
+            meetingHebrewStreak[meeting] = count
+        }
+        return (meetingHebrewStreak[meeting] ?? 0) >= 2 ? .he : .auto
+    }
+
+    private func recordLanguage(for job: AudioJob, utterances: [TranscribedUtterance]) {
+        guard job.mode == .auto, let meeting = job.meeting, !utterances.isEmpty else { return }
+        let hebrewCount = utterances.filter { $0.transcript.language != "en" }.count
+        if hebrewCount > 0 {
+            meetingHebrewStreak[meeting, default: 0] += hebrewCount
+        } else if (meetingHebrewStreak[meeting] ?? 0) < 2 {
+            meetingHebrewStreak[meeting] = 0
+        }
+    }
+
+    // MARK: - Post-call speaker diarization & attribution
+
+    private func nextDiarizationMeeting() async throws -> Int64? {
+        try await store.pool.read { db in
+            try Int64.fetchOne(
+                db,
+                sql: """
+                    SELECT m.id FROM meetings m
+                    WHERE m.ended_at_ms IS NOT NULL
+                      AND m.diarization_status = 'pending'
+                      AND NOT EXISTS (
+                        SELECT 1 FROM audio_segments a
+                        WHERE a.meeting_id = m.id AND a.asr_status = 'pending'
+                          AND a.status IN ('open','finalized','recovered')
+                      )
+                    ORDER BY m.id DESC LIMIT 1
+                    """)
+        }
+    }
+
+    private func diarizePendingMeetings(forced: Bool = false) async {
+        while (enabled || forced) && !Task.isCancelled {
+            guard let meetingID = try? await nextDiarizationMeeting() else { break }
+            let modelReady = await diarizer.hasModel()
+            do {
+                let data = try await store.pool.read {
+                    db -> (
+                        segments: [DiarizationAudioSegment],
+                        chunks: [TranscriptSpan],
+                        hints: [SpeakerHint],
+                        voiceprints: [SavedVoiceprint]
+                    ) in
+                    let segRows = try Row.fetchAll(
+                        db,
+                        sql: """
+                            SELECT file_rel_path, started_at_ms, ended_at_ms FROM audio_segments
+                            WHERE meeting_id = ? AND channel = 'system'
+                              AND status IN ('finalized','recovered') AND ended_at_ms IS NOT NULL
+                            ORDER BY started_at_ms ASC
+                            """, arguments: [meetingID])
+                    let segments = segRows.compactMap { row -> DiarizationAudioSegment? in
+                        guard let rel: String = row["file_rel_path"],
+                            let url = try? store.paths.mediaFile(rel, audio: true)
+                        else { return nil }
+                        return DiarizationAudioSegment(
+                            url: url, startMS: row["started_at_ms"], endMS: row["ended_at_ms"])
+                    }
+                    let chunkRows = try Row.fetchAll(
+                        db,
+                        sql: """
+                            SELECT id, started_at_ms, ended_at_ms FROM transcript_chunks
+                            WHERE meeting_id = ? AND channel = 'system'
+                            ORDER BY started_at_ms ASC, id ASC
+                            """, arguments: [meetingID])
+                    let chunks = chunkRows.map {
+                        TranscriptSpan(id: $0["id"], startMS: $0["started_at_ms"], endMS: $0["ended_at_ms"])
+                    }
+                    let hintRows = try Row.fetchAll(
+                        db,
+                        sql: """
+                            SELECT observed_at_ms, speaker_name, source FROM meeting_speaker_hints
+                            WHERE meeting_id = ? ORDER BY observed_at_ms ASC
+                            """, arguments: [meetingID])
+                    var hints = hintRows.map {
+                        SpeakerHint(
+                            observedAtMS: $0["observed_at_ms"], speakerName: $0["speaker_name"], source: $0["source"])
+                    }
+                    // Include Zoom/call roster participants as roster-level hints (used for 1:1 auto-naming).
+                    let participantNames = try String.fetchAll(
+                        db,
+                        sql: "SELECT display_name FROM meeting_participants WHERE meeting_id = ? ORDER BY display_name",
+                        arguments: [meetingID])
+                    for name in participantNames {
+                        hints.append(SpeakerHint(observedAtMS: 0, speakerName: name, source: "calendar"))
+                    }
+                    let vpRows = try Row.fetchAll(
+                        db, sql: "SELECT id, display_name, embedding_blob, sample_count FROM speakers")
+                    let voiceprints = vpRows.compactMap { row -> SavedVoiceprint? in
+                        guard let blob: Data = row["embedding_blob"] else { return nil }
+                        let emb = VoiceprintCodec.unpack(blob)
+                        guard !emb.isEmpty else { return nil }
+                        return SavedVoiceprint(
+                            id: row["id"], displayName: row["display_name"], embedding: emb,
+                            sampleCount: row["sample_count"])
+                    }
+                    return (segments, chunks, hints, voiceprints)
+                }
+
+                // Nothing remote to diarize: mark skipped so we don't re-scan this meeting.
+                guard !data.chunks.isEmpty else {
+                    try await store.pool.write { db in
+                        try db.execute(
+                            sql: "UPDATE meetings SET diarization_status='skipped' WHERE id=?",
+                            arguments: [meetingID])
+                    }
+                    continue
+                }
+
+                // If SpeakerKit isn't installed yet and there are no Zoom/Calendar hints, keep pending
+                // so installing the 11 MB pack immediately diarizes past meetings.
+                guard modelReady || !data.hints.isEmpty else { break }
+
+                let diarization: DiarizationOutput
+                if modelReady && !data.segments.isEmpty {
+                    await inferenceGate.enter()
+                    defer { inferenceGate.leave() }
+                    guard enabled && !Task.isCancelled else { break }
+                    diarization = try await diarizer.diarize(segments: data.segments)
+                } else {
+                    diarization = DiarizationOutput(turns: [], centroids: [:])
+                }
+                guard enabled && !Task.isCancelled else { break }
+
+                let plan = SpeakerAttribution.resolve(
+                    turns: diarization.turns, centroids: diarization.centroids, hints: data.hints,
+                    voiceprints: data.voiceprints, chunks: data.chunks)
+                let nowMS = Timestamp.now
+                let nextStatus = modelReady ? "done" : "pending"
+                try await store.pool.write { db in
+                    for (chunkID, label) in plan.chunkLabels {
+                        try db.execute(
+                            sql: "UPDATE transcript_chunks SET speaker_label=? WHERE id=?",
+                            arguments: [label, chunkID])
+                    }
+                    for (label, centroid) in plan.meetingCentroids where !centroid.isEmpty {
+                        try db.execute(
+                            sql: """
+                                INSERT OR REPLACE INTO meeting_speakers(meeting_id, speaker_label, embedding_blob)
+                                VALUES(?,?,?)
+                                """,
+                            arguments: [meetingID, label, VoiceprintCodec.pack(centroid)])
+                    }
+                    for update in plan.voiceprintUpdates where !update.embedding.isEmpty {
+                        if let row = try Row.fetchOne(
+                            db, sql: "SELECT id, embedding_blob, sample_count FROM speakers WHERE display_name=?",
+                            arguments: [update.name])
+                        {
+                            let existingID: Int64 = row["id"]
+                            let existing = VoiceprintCodec.unpack(row["embedding_blob"])
+                            let count: Int = row["sample_count"]
+                            let merged = VoiceprintCodec.merge(
+                                existing: existing, count: count, incoming: update.embedding)
+                            try db.execute(
+                                sql: """
+                                    UPDATE speakers SET embedding_blob=?, sample_count=?, updated_at_ms=? WHERE id=?
+                                    """,
+                                arguments: [VoiceprintCodec.pack(merged), count + 1, nowMS, existingID])
+                        } else {
+                            try db.execute(
+                                sql: """
+                                    INSERT INTO speakers(display_name, embedding_blob, sample_count, updated_at_ms)
+                                    VALUES(?,?,1,?)
+                                    """,
+                                arguments: [update.name, VoiceprintCodec.pack(update.embedding), nowMS])
+                        }
+                    }
+                    try db.execute(
+                        sql: "UPDATE meetings SET diarization_status=? WHERE id=?",
+                        arguments: [nextStatus, meetingID])
+                }
+                if !modelReady { break }
+            } catch is CancellationError {
+                break
+            } catch ModelError.notProvisioned {
+                break
+            } catch {
+                try? await store.pool.write { db in
+                    try db.execute(
+                        sql: "UPDATE meetings SET diarization_status='failed' WHERE id=?", arguments: [meetingID])
+                }
+            }
+        }
+    }
+
+    // MARK: - Post-call local meeting brief & cross-language semantic vectors
+
+    private func nextBriefMeeting() async throws -> Int64? {
+        try await store.pool.read { db in
+            try Int64.fetchOne(
+                db,
+                sql: """
+                    SELECT m.id FROM meetings m
+                    WHERE m.ended_at_ms IS NOT NULL
+                      AND m.brief_status = 'pending'
+                      AND NOT EXISTS (
+                        SELECT 1 FROM audio_segments a
+                        WHERE a.meeting_id = m.id AND a.asr_status = 'pending'
+                          AND a.status IN ('open','finalized','recovered')
+                      )
+                    ORDER BY m.id DESC LIMIT 1
+                    """)
+        }
+    }
+
+    private func generatePendingMeetingBriefs(forced: Bool = false) async {
+        while (enabled || forced) && !Task.isCancelled {
+            guard let meetingID = try? await nextBriefMeeting() else { break }
+            do {
+                let payload = try await store.pool.read {
+                    db -> (
+                        title: String?, startMS: Int64, endMS: Int64,
+                        utterances: [(speaker: String, text: String)], screenTexts: [String]
+                    )? in
+                    guard let m = try Row.fetchOne(db, sql: "SELECT * FROM meetings WHERE id=?", arguments: [meetingID])
+                    else { return nil }
+                    let startMS: Int64 = m["started_at_ms"]
+                    let endMS: Int64 = m["ended_at_ms"] ?? startMS
+                    let chunks = try Row.fetchAll(
+                        db,
+                        sql: """
+                            SELECT channel, speaker_label, text FROM transcript_chunks
+                            WHERE meeting_id = ? AND is_final = 1 ORDER BY started_at_ms ASC, id ASC LIMIT 400
+                            """, arguments: [meetingID])
+                    let utterances = chunks.map { row -> (speaker: String, text: String) in
+                        let label: String = row["speaker_label"] ?? (row["channel"] == "mic" ? "Me" : "System")
+                        return (label, row["text"] ?? "")
+                    }
+                    let screenTexts = try String.fetchAll(
+                        db,
+                        sql: """
+                            SELECT o.body FROM text_observations o
+                            JOIN frames r ON r.id = o.frame_id
+                            WHERE r.captured_at_ms BETWEEN ? AND ?
+                            ORDER BY (r.capture_kind = 'call_window') DESC, o.captured_at_ms DESC LIMIT 20
+                            """, arguments: [startMS, max(startMS + 1000, endMS)])
+                    return (m["title"], startMS, endMS, utterances, screenTexts)
+                }
+                guard let payload else { continue }
+                guard !payload.utterances.isEmpty else {
+                    try await store.pool.write { db in
+                        try db.execute(
+                            sql: "UPDATE meetings SET brief_status='skipped' WHERE id=?", arguments: [meetingID])
+                    }
+                    continue
+                }
+                let brief = await briefer.generate(
+                    meetingID: meetingID, title: payload.title, utterances: payload.utterances,
+                    onScreenTexts: payload.screenTexts, nowMS: Timestamp.now)
+                guard enabled && !Task.isCancelled else { break }
+                try await store.pool.write { db in
+                    try brief.save(to: db)
+                    Self.upsertSemanticVector(
+                        in: db, kind: "brief", itemID: meetingID, capturedAtMS: payload.startMS,
+                        text: brief.searchableText)
+                }
+            } catch is CancellationError {
+                break
+            } catch {
+                try? await store.pool.write { db in
+                    try db.execute(sql: "UPDATE meetings SET brief_status='failed' WHERE id=?", arguments: [meetingID])
+                }
+            }
+        }
+    }
+
+    private static func upsertSemanticVector(
+        in db: Database, kind: String, itemID: Int64, capturedAtMS: Int64, text: String
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 4 else { return }
+        let snippet = String(trimmed.prefix(320))
+        let blob = SemanticVectorCodec.encode(CrossLingualEmbedder.embed(String(trimmed.prefix(1200))))
+        try? db.execute(
+            sql: """
+                INSERT INTO semantic_vectors(item_kind, item_id, captured_at_ms, model, dim, vector_blob, snippet)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(item_kind, item_id, model) DO UPDATE SET
+                    captured_at_ms = excluded.captured_at_ms,
+                    vector_blob = excluded.vector_blob,
+                    snippet = excluded.snippet
+                """,
+            arguments: [
+                kind, itemID, capturedAtMS, CrossLingualEmbedder.modelID, CrossLingualEmbedder.dimension,
+                blob, snippet,
+            ])
+    }
+}
+
+/// Compact 32×20 grayscale grid covering the lower 96% of a screen (ignoring the macOS menu bar
+/// clock/status strip) to skip redundant OCR on pixel-identical frames in < 0.3 ms.
+struct VisualFingerprint: Sendable {
+    static let width = 32
+    static let height = 20
+    let segmentID: Int64
+    let hebrewHint: Bool
+    let luma: [UInt8]
+
+    init?(image: CGImage, segmentID: Int64, hebrewHint: Bool) {
+        guard image.width >= 32, image.height >= 32 else { return nil }
+        let topTrim = max(0, image.height / 25)  // Ignore top ~4% menu bar clock/indicators.
+        let cropRect = CGRect(x: 0, y: topTrim, width: image.width, height: max(1, image.height - topTrim))
+        guard let content = image.cropping(to: cropRect) else { return nil }
+        var bytes = [UInt8](repeating: 0, count: Self.width * Self.height)
+        let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard
+                let ctx = CGContext(
+                    data: raw.baseAddress, width: Self.width, height: Self.height, bitsPerComponent: 8,
+                    bytesPerRow: Self.width, space: CGColorSpaceCreateDeviceGray(),
+                    bitmapInfo: CGImageAlphaInfo.none.rawValue)
+            else { return false }
+            ctx.interpolationQuality = .low
+            ctx.draw(content, in: CGRect(x: 0, y: 0, width: Self.width, height: Self.height))
+            return true
+        }
+        guard ok else { return nil }
+        self.segmentID = segmentID
+        self.hebrewHint = hebrewHint
+        self.luma = bytes
+    }
+
+    func matches(_ other: VisualFingerprint) -> Bool {
+        guard segmentID == other.segmentID, hebrewHint == other.hebrewHint, luma.count == other.luma.count else {
+            return false
+        }
+        var changed = 0
+        for i in 0..<luma.count {
+            let delta = abs(Int(luma[i]) - Int(other.luma[i]))
+            if delta >= 10 {
+                changed += 1
+                if changed > 3 { return false }
+            }
+        }
+        return true
+    }
+
+    /// Fraction (`0...1`) of grid cells whose luminance shifted noticeably (`>= 12`).
+    func changedRatio(against other: VisualFingerprint) -> Double {
+        guard luma.count == other.luma.count, !luma.isEmpty else { return 1 }
+        var changed = 0
+        for i in 0..<luma.count where abs(Int(luma[i]) - Int(other.luma[i])) >= 12 {
+            changed += 1
+        }
+        return Double(changed) / Double(luma.count)
+    }
+}

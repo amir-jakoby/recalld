@@ -1,0 +1,78 @@
+[
+  {
+    "frame": {
+      "frame": {
+        "timeMS": 1700000000000,
+        "monotonicNS": 0,
+        "display": {
+          "uuid": "screen1",
+          "width": 640,
+          "height": 360,
+          "scale": 1
+        },
+        "bundle": "test.Code",
+        "app": "Code",
+        "title": "Code demo",
+        "window": 1,
+        "url": ""
+      }
+    }
+  },
+  {
+    "observation": {
+      "frame": 0,
+      "value": {
+        "source": 0,
+        "text": "mixed DPI",
+        "lines": [
+          {
+            "start": 0,
+            "length": 9,
+            "minX": 5000,
+            "minY": 5000,
+            "maxX": 60000,
+            "maxY": 9000
+          }
+        ]
+      }
+    }
+  },
+  {
+    "frame": {
+      "frame": {
+        "timeMS": 1700000002000,
+        "monotonicNS": 2000000000,
+        "display": {
+          "uuid": "screen2",
+          "width": 1280,
+          "height": 720,
+          "scale": 2
+        },
+        "bundle": "test.Code",
+        "app": "Code",
+        "title": "Code demo",
+        "window": 1,
+        "url": ""
+      }
+    }
+  },
+  {
+    "observation": {
+      "frame": 1,
+      "value": {
+        "source": 0,
+        "text": "mixed DPI",
+        "lines": [
+          {
+            "start": 0,
+            "length": 9,
+            "minX": 5000,
+            "minY": 5000,
+            "maxX": 60000,
+            "maxY": 9000
+          }
+        ]
+      }
+    }
+  }
+]

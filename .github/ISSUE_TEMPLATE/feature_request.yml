@@ -1,0 +1,28 @@
+name: Feature Request
+description: Propose a new capability or enhancement for Recalld
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or workflow
+      description: What local visual/audio recall workflow are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should this work in the HUD, CLI, MCP server, or capture engine?
+    validations:
+      required: true
+  - type: checkboxes
+    id: invariants
+    attributes:
+      label: Architectural alignment
+      options:
+        - label: Works 100% locally with zero network egress from Recalld targets
+          required: false
+        - label: Preserves English + Hebrew ("Hebrish") parity where text/speech is involved
+          required: false

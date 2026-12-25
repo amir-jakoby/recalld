@@ -1,0 +1,58 @@
+[
+  {
+    "frame": {
+      "frame": {
+        "timeMS": 1700000000000,
+        "monotonicNS": 0,
+        "display": {
+          "uuid": "screen2",
+          "width": 1280,
+          "height": 720,
+          "scale": 2
+        },
+        "bundle": "test.Terminal",
+        "app": "Terminal",
+        "title": "Terminal demo",
+        "window": 1,
+        "url": "https://example.test/repo/issues/42"
+      }
+    }
+  },
+  {
+    "observation": {
+      "frame": 0,
+      "value": {
+        "source": 1,
+        "text": "שלום עולם\nבדיקה token_claim 🚀",
+        "lines": []
+      }
+    }
+  },
+  {
+    "observation": {
+      "frame": 0,
+      "value": {
+        "source": 2,
+        "text": "שלום עולם\nבדיקה token_claim 🚀",
+        "lines": [
+          {
+            "start": 0,
+            "length": 17,
+            "minX": 5000,
+            "minY": 5000,
+            "maxX": 60000,
+            "maxY": 9000
+          },
+          {
+            "start": 18,
+            "length": 27,
+            "minX": 5000,
+            "minY": 10000,
+            "maxX": 60000,
+            "maxY": 14000
+          }
+        ]
+      }
+    }
+  }
+]

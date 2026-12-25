@@ -1,0 +1,67 @@
+[
+  {
+    "meeting": {
+      "start": 1700000000000,
+      "end": 1700000036000,
+      "title": "Bilingual demo",
+      "bundle": "test.Meet"
+    }
+  },
+  {
+    "audio": {
+      "chunk": {
+        "startMS": 1700000000000,
+        "endMS": 1700000012000,
+        "path": "sample-0.m4a",
+        "channel": "system"
+      }
+    }
+  },
+  {
+    "transcript": {
+      "value": {
+        "text": "Let's deploy the compiler",
+        "language": "en",
+        "speaker": "remote"
+      }
+    }
+  },
+  {
+    "audio": {
+      "chunk": {
+        "startMS": 1700000012000,
+        "endMS": 1700000024000,
+        "path": "sample-1.m4a",
+        "channel": "mic"
+      }
+    }
+  },
+  {
+    "transcript": {
+      "value": {
+        "text": "שלום לכולם",
+        "language": "he",
+        "speaker": "me"
+      }
+    }
+  },
+  {
+    "audio": {
+      "chunk": {
+        "startMS": 1700000024000,
+        "endMS": 1700000036000,
+        "path": "sample-2.m4a",
+        "channel": "system"
+      }
+    }
+  },
+  {
+    "transcript": {
+      "value": {
+        "text": "מעדכנים את ה-deploy 🚀",
+        "language": "he-en",
+        "speaker": "remote"
+      }
+    }
+  }
+]

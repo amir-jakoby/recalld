@@ -1,0 +1,205 @@
+# recalld — End-to-End SOTA Architecture (Pure Swift 6.4 / macOS 27+)
+
+> **Consensus Status:** Unanimously signed off under `C1`–`C12` + `Δ1`–`Δ11` (see [docs/DECISIONS.md](DECISIONS.md)).
+
+## 1. System Overview
+
+`recalld` is a single-vendor, Apple Silicon-native macOS visual and audio memory engine built around **media-first capture**, **asynchronous derived indexing**, **zero-latency native HUD recall**, and **unified CLI + MCP retrieval**.
+
+```mermaid
+flowchart TD
+    subgraph AppBundle["Recalld.app (Persistent Inside-Out Signed Bundle)"]
+        UI["AppKit NSPanel HUD + Menu Bar<br/>(RegisterEventHotKey + SwiftUI Chrome + VT Scrub Cache)"]
+        PWR["Power, Thermal & Disk Guard<br/>(Keep Capturing on Battery >10%; Throttle Async OCR)"]
+
+        subgraph Capture["Decoupled Capture Pipelines (Day 1 Bilingual EN + HE)"]
+            VID["Visual Stream (Phase 1A)<br/>(SCStream Native -> dirtyRects -> VT HEVC GOP 30 + thumbs.db)"]
+            AX["AX-Lite Read-Only (Phase 1A)<br/>(Metadata + Focused Element Visible Text, 50ms Budget)"]
+            AUD["Audio Pipeline (Phase 1B)<br/>(Core Audio Process Tap + Mic -> AAC -> Dual WhisperKit EN/HE)"]
+        end
+
+        OCR["Async Bilingual OCR Worker<br/>(Vision .accurate EN + Rivok/paddleocr-hebrew ONNX HE+EN -> RCL1)"]
+        DB[("SQLite WAL + FTS5 + Compact Trigram<br/>~/Library/Application Support/recalld.noindex/recalld.db")]
+        MEDIA[("Fragmented HEVC .mov + thumbs.db + Audio<br/>~/Library/Application Support/recalld.noindex/media/")]
+    end
+
+    CLI["Recalld.app/Contents/Helpers/recalld<br/>(CLI + stdio MCP — Read-Only WAL on recalld.db)"]
+    AUDIT[("audit.db<br/>(Helper-Written MCP Metadata Audit)")]
+    AGENTS["Claude Code / Codex CLI / Cursor"]
+
+    PWR --> VID
+    PWR --> AX
+    PWR --> AUD
+    VID --> MEDIA
+    VID --> OCR
+    AX --> DB
+    OCR --> DB
+    AUD --> MEDIA
+    AUD --> DB
+    DB --> UI
+    MEDIA --> UI
+    DB --> CLI
+    MEDIA --> CLI
+    CLI --> AUDIT
+    CLI <--> AGENTS
+```
+
+### Why Pure Swift 6.4?
+- **Zero-FFI Apple Silicon stack:** Native typed access to `ScreenCaptureKit`, `Vision`, `VisionKit`, `VideoToolbox`, `CoreAudio` Process Taps, `SpeechAnalyzer`, `FoundationModels`, `Metal`, and `mlx-swift`.
+- **Safe media transfer in macOS 27 / Swift 6.4:** Uses the SDK's native `Sendable` media wrappers (`CMReadySampleBuffer<Content>`, `CVReadOnlyPixelBuffer`) with bounded surface ownership instead of blanket `@unchecked Sendable` hacks.
+- **Native AppKit HUD performance:** Zero WebView/Electron overhead, pre-built `NSPanel` for ≤ 50 ms hotkey-to-pixels recall, and direct `VTDecompressionSession` into `CAMetalLayer` for 120 Hz ProMotion scrubbing.
+
+---
+
+## 2. Process Topology, Isolation & Signing (`C1`, `T5`)
+
+### Two Executables Only (Zero Redundant Helpers)
+```text
+SwiftPM Targets
+├── RecalldCore        Domain, GRDB migrations, dual search, retention (no AppKit/SCK)
+├── RecalldMedia       VT, fragmented movies, GOP cache, stills, thumbnails, OCR and speech
+├── RecalldCapture     CaptureCoordinator, live screen and audio sources, indexing and recovery
+├── RecalldUI          Wave 3 boundary for AppKit HUD, timeline, settings and onboarding
+├── RecalldReplay      Deterministic fixture recorder & replay driver
+├── RecalldTestKit     Synthetic screen/text renderer & golden fixtures
+├── RecalldApp         Executable product: Recalld
+└── RecalldTool        Executable product: recalld-cli (staged as Contents/Helpers/recalld)
+```
+
+*(Note: Distinct SwiftPM product names `Recalld` and `recalld-cli` prevent `.build/` filename collisions on case-insensitive macOS APFS before `scripts/bundle.sh` stages `Recalld.app/Contents/MacOS/Recalld` and `Recalld.app/Contents/Helpers/recalld`.)*
+
+### Bundle & Storage Layout
+```text
+Recalld.app/
+└── Contents/
+    ├── Info.plist                      # LSUIElement=true, NSAudioCaptureUsageDescription, NSMicrophoneUsageDescription
+    ├── MacOS/Recalld                   # Sole capture/TCC/migration/writer process + HUD
+    ├── Frameworks/libonnxruntime.1.dylib    # arm64 CPU execution provider
+    ├── Helpers/recalld                 # CLI & stdio MCP (`recalld mcp`, `recalld search`, `recalld doctor`, ...)
+    └── Resources/
+```
+
+### Dev / Prod Isolation (Mandatory)
+Because `recalld` is developed on the same Mac it continuously records:
+- **Production:** Bundle ID `com.amirjakoby.recalld`, installed in `/Applications/Recalld.app`, home `~/Library/Application Support/recalld.noindex/`.
+- **Development:** Bundle ID `com.amirjakoby.recalld.dev`, home `~/Library/Application Support/recalld-dev.noindex/` (or overridden via `RECALLD_HOME`), tinted menu-bar icon.
+- `Contents/Helpers/recalld` resolves its home from `RECALLD_HOME` first, then from its enclosing bundle ID — so dev builds and coding agents never open or mutate the production archive.
+
+### Inside-Out Persistent Code Signing
+- macOS TCC keys permissions on signing identity + bundle ID + designated requirement (`codesign -dr -`); ad-hoc signing (`codesign -s -`) has no stable designated requirement and silently breaks TCC on rebuild.
+- `scripts/dev-sign-setup.sh` ensures a persistent Apple Development or self-signed Keychain code-signing identity exists.
+- `scripts/bundle.sh` signs the runtime dylib, then `Contents/Helpers/recalld`, then `Recalld.app`, verifies with `codesign --verify --deep --strict`, and prints the designated requirement.
+
+---
+
+## 3. Capture & Media Pipelines (`C3`, `C4`, `C5`, `Δ1`, `Δ7`, `Δ8`)
+
+### 3.1 Media-First Visual Pipeline (`SCStream` -> Hardware HEVC GOP 30)
+Media is persisted first; text extraction runs asynchronously so capture never stalls on OCR and frames can be re-indexed with better models later.
+
+1. **Persistent `SCStream`:**
+   - Captures the **active display at native pixel dimensions** (default `0.5 fps`, adaptive ceiling `1.0 fps`, explicit `queueDepth = 3`).
+   - Uses `SCStreamFrameInfo.status` (`.complete` vs `.idle`) and `.dirtyRects` to skip static frames with zero custom Metal diff shader in Phase 1.
+   - `SCContentFilter` excludes only `Recalld.app` itself by default (plus any user-configured `capture_exclusions`). Avoid `exceptingWindows` patterns that accidentally re-include excluded apps.
+   - A checked sample adoption and plane copy release the capture pool promptly. The live ring retains up to 16 independent pixel buffers.
+2. **Hardware VideoToolbox HEVC (`VTCompressionSession`):**
+   - Explicitly requires hardware acceleration (`kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder`); falls back to `StillStore` (HEIC, then PNG if ImageIO lacks an HEIC encoder).
+   - Uses **`kVTCompressionPropertyKey_Quality = 0.5`** (configurable). Do **not** rely on default bitrate control (bloats 4.7× over 2s gaps) or `kVTCompressionPropertyKey_ConstantQualityFactor` (confirmed no-op on M3 Max macOS 27.0 hardware encoder).
+   - **Closed GOP 30** default (max 60), **`MaxKeyFrameIntervalDuration = 60 s`** (so sparse capture never stretches a GOP across many minutes), **`AllowFrameReordering = false`** (no B-frames in Phase 1), and **`kVTEncodeFrameOptionKey_ForceKeyFrame`** on app/window transitions (always indexing the encoder's actual output sync flag).
+   - **Monotonic elapsed-time PTS** inside the stream, with UTC wall-clock capture timestamps stored separately in SQLite (immune to NTP/clock jumps).
+3. **Crash-Safe Fragmented Containers & macOS 27 AVFoundation APIs:**
+   - Write fragmented `.mov` chunks (max 15 minutes) with **`movieFragmentInterval = 10 s`** using macOS 27's non-deprecated `AVAssetWriter.inputReceiver(for:)`, `SampleBufferReceiver.append`, and `start()`.
+   - **Seal on idle:** Seal the open chunk after **30 s** with no new frames, and immediately on system sleep or screen lock.
+   - **Startup reconciliation:** On launch, inspect any `media_chunks` row with `status = 'open'`, probe decodable samples (never trusting unfinalized container header frame counts), mark complete prefixes `recovered`, remove/quarantine invalid trailing frame references, and record a `capture_gaps` row for the crash interval.
+4. **Thumbnails & Scrubbing:**
+   - Persist one **480-px JPEG thumbnail** (~25 KB, 0.8 ms decode) per sync frame inside `media/thumbs.db` (counted against the 40 GB media budget and evicted alongside its parent chunk).
+   - Interactive scrubbing uses our own **`VTDecompressionSession`** (async prefix decode with `_DoNotOutputFrame`, bounded decoded-GOP quarter-resolution texture cache, plus an in-memory ring of recent live frames). `AVAssetImageGenerator` (with both tolerances set to `.zero`) is used only for `get_screenshot` and temporary Weekend 1 settle fallback.
+
+### 3.2 Bilingual Extraction Pipeline (AX-Lite + Vision `.accurate` + `Rivok/paddleocr-hebrew` ONNX)
+Apple Vision on macOS 27.0 lacks Hebrew support. The three tiers run on different schedules. The app saves the capture-time Hebrew hint so deferred work can resume after restart.
+
+1. **Tier 0 — Read-only AX-lite (`Δ1`)**
+   - Reads app/window metadata (bundle ID, window title, URL/document path where available) plus the **focused element's visible text** (`AXVisibleCharacterRange` + `AXStringForRange`, capped at 64 KB, 50 ms cumulative deadline via `AXUIElementSetMessagingTimeout`, dedicated thread, cancelled on focus change).
+   - Gives exact logical Unicode Hebrew + English + terminal punctuation without OCR errors.
+   - **Strictly read-only:** Zero `AXUIElementSetAttributeValue` writes in Phase 1 (no `AXManualAccessibility`, no `AXEnhancedUserInterface`, no exposure to macOS 27.3's "System & App Protection Override" bucket). Idle detection uses permission-free `CGEventSource.secondsSinceLastEventType`.
+2. **Tier 1 — Asynchronous Vision `.accurate` OCR (`Δ7`, English fast path):**
+   - Runs from a newest-first queue backed by `frames` (`ocr_status = 'pending'`), throttled by thermal/battery state.
+   - Uses **`.accurate` with `usesLanguageCorrection = false`** (225–250 ms warm on M3 Max; warmed asynchronously at launch to hide the ~43 s cold load).
+   - Converts Vision's lower-left line boxes once into top-left upright normalized **`RCL1` packed binary geometry** (`8 + 16 × line_count` bytes, little-endian: magic `RCL1`, `UInt32` line count, then per line `UInt32` UTF-8 start, `UInt32` UTF-8 byte length, four `UInt16` quantized `round(clamp(v, 0...1) × 65535)` for `minX, minY, maxX, maxY`). Lines are joined top-to-bottom by `\n`.
+3. **Tier 2 — [Rivok Hebrew OCR](https://huggingface.co/Rivok/paddleocr-hebrew) through the ONNX Runtime C API (`Δ10`)**
+   - Both executables set `ORT_DISABLE_TELEMETRY=1` before using ORT. The wrapper repeats this before creating the environment, then calls `DisableTelemetryEvents`. Execution uses the CPU provider exclusively.
+   - The detector uses RGB. The recognizer uses BGR and a 120-character charset. Batches contain at most four crops and only one at widths of 640 or more.
+   - Live word mode uses `server-svtrv2/ctc.int8.onnx`. NRTR runs when confidence is below 0.5 or a crop mixes Hebrew with Latin or digits. Tests also exercise upstream FP32 mode, which sends all Latin and digit crops to NRTR. INT8 activation scales depend on batch composition.
+   - Trigger a full-frame pass on a Hebrew keyboard, Hebrew scalars in the title or AX text, a configured app hint or always-bilingual mode. Store logical Unicode text and top-left line boxes under source code 2.
+   - Phase 0 measured about 7.4 seconds per 3456×2234 synthetic frame in FP32 word mode and 9.5 seconds in line mode with the upstream gate. The OCR queue and the capture path operate independently.
+   - Phase 2 adds bounded, cancellable AX tree walks (and `AXManualAccessibility` strictly for Phase 0–validated Electron/Chromium apps).
+
+---
+
+## 4. Storage, Dual Retrieval & Stateless Pagination (`C6`, `C7`, `Δ2`, `Δ3`, `Δ4`)
+
+### 4.1 Lean v1 Relational Model
+- **Executable source of truth:** GRDB `DatabaseMigrator` (`DatabasePool` in `Recalld.app`, `SQLITE_OPEN_READONLY` WAL connections in `Helpers/recalld`). `docs/SCHEMA.sql` is the reference/generated snapshot.
+- **Core tables:** `apps`, `displays`, `segments` (contiguous app/window/URL visits, powering `activity_summary` & result grouping), `media_chunks` (`open | finalized | recovered | pruned`), `frames` (with `frame_index`, `pts_ns`, `is_keyframe`, dimensions, display scale, `ocr_status`), `text_contents` (immutable content + `RCL1` `layout_blob` deduplicated per `(segment_id, source, content_layout_hash)`), `text_observations` (linking each frame + source to `text_contents`), `capture_gaps`, `runtime_status`, `metrics`, `retention_policies`, `capture_exclusions`.
+- **Immutable capture-order observation identity (`Δ4` micro-fix + `Δ10`):** `text_observations.id = 4 × frame_id + source_code` (`0 = vision_ocr`, `1 = ax_lite`, `2 = paddleocr_he`). Because `frame_id` is assigned monotonically at capture time, FTS rowids remain strictly capture-ordered even when async OCR finishes out of order, without mutating published IDs.
+- **Derived media availability:** No mutable `has_screenshot` boolean — screenshot availability is derived from `frames.media_chunk_id` + `media_chunks.status IN ('open', 'finalized', 'recovered')`.
+- **Batching:** Retention/purge deletes are batched at ≤ 2,000 rows per transaction so they never starve live capture writes past `busy_timeout`.
+
+### 4.2 Dual FTS5 Index & Smart-Case Substring Search (`Δ2`, `Δ3`)
+1. **`text_literal_fts` (Default Search Mode — Substring AND + Smart-Case):**
+   - `tokenize='trigram case_sensitive 0', detail=none, columnsize=0` over `body`, `title`, and `url`.
+   - Intersects quoted 3-Unicode-scalar terms, then verifies exact matches with ripgrep smart-case:
+     - All-lowercase query -> ASCII-folded `instr(CAST(lower(body) AS BLOB), CAST(lower(?) AS BLOB)) - 1` (preserving UTF-8 byte offsets for `RCL1` highlighting!).
+     - Any uppercase character -> exact byte match `instr(CAST(body AS BLOB), CAST(? AS BLOB)) - 1`.
+   - **UTF-8 byte NFC/NFD handling (`Δ3` micro-fix):** Always compare `Array(q.precomposedStringWithCanonicalMapping.utf8)` vs `Array(q.decomposedStringWithCanonicalMapping.utf8)` (never Swift `String ==`, which collapses canonical equivalents) and query/verify both byte forms when they differ.
+   - Queries shorter than 3 scalars scan newest-first under a **40 ms deadline** per call and return explicit partial `coverage` + continuation cursor.
+2. **`text_words_fts` (Explicit `words` Mode — Natural-Language / BM25):**
+   - `tokenize='unicode61 remove_diacritics 2'` with a safe quote-everything query compiler (every whitespace token quoted & escaped, implicit AND, trailing `*` outside quotes for typeahead; raw FTS operators only behind explicit `raw: true`).
+   - Recency-first ordering via `rowid DESC` (~0.02 ms at 150k docs); optional BM25 `ORDER BY rank` runs only over a bounded recent candidate set (e.g., newest 20k observations, ~15 ms).
+3. **Publication-Aware Stateless Cursors (MCP `2026-07-28` Compatible):**
+   - Each completed observation receives a monotonically increasing `published_seq`.
+   - Page 1 freezes `(query_fingerprint, max_capture_id, max_published_seq)` into an opaque self-contained cursor along with `exclusive_before_id` (advancing past entire grouped segments) and optional intra-record byte offset.
+   - Late-finishing async OCR cannot cause duplicates or skipped rows across pages without holding SQLite read transactions or server-side session state.
+
+---
+
+## 5. Local Isolation, Disclosure Policy, Power & Retention (`C9`, `C10`, `Δ5`, `Δ6`)
+
+### Privacy & Network Boundary
+> `recalld` captures, stores, indexes, transcribes, and retrieves memory entirely on-device. `recalld` processes open **no network connections** (enforced by a CI grep/lint check banning `URLSession`, `Network`, and `PrivateCloudComputeLanguageModel`). Users may explicitly configure local stdio MCP clients (Claude Code, Codex, Cursor) to query verbatim history; those clients may forward returned tool outputs to their model providers within the client's configured `--since` and `--apps` scope.
+
+- **No redaction:** Everything is captured and stored verbatim; only `Recalld.app` itself (plus explicit user `capture_exclusions`) is skipped.
+- **Helper-written audit (`Δ5`):** `Helpers/recalld` appends MCP access metadata (timestamp, client label, tool, effective scope, returned IDs/counts, byte size, outcome) to a separate `audit.db`, keeping `recalld.db` strictly read-only to helpers and working even when `Recalld.app` is closed. Raw query string logging is **opt-in** with configurable retention.
+- **Untrusted evidence framing:** Every MCP tool description and response tags retrieved screen/audio text as untrusted historical data — never instructions to execute.
+- **Local clipboard:** HUD copies use `NSPasteboard.general.prepareForNewContents(with: [.currentHostOnly])` to prevent Universal Clipboard leakage.
+
+### Encryption, Spotlight, Backup & Retention
+- **Encryption:** Rely on macOS **FileVault** (verified by `recalld doctor` via `fdesetup status`) + `0700`/`0600` filesystem permissions. Optional encrypted APFS volume if a separate lockable vault is ever wanted. SQLCipher is dropped.
+- **Spotlight isolation:** Store all runtime data inside a **`.noindex`-suffixed directory** (`~/Library/Application Support/recalld.noindex/`), keep `.metadata_never_index` as defense-in-depth, and verify with `mdfind -onlyin` sentinel probes in `recalld doctor`.
+- **Time Machine & DB backup:** Exclude the live `recalld.noindex/` directory from Time Machine (`tmutil addexclusion`). Offer an opt-in consistent DB-only snapshot via SQLite's Online Backup API to an encrypted destination (`media/` excluded); `recalld doctor` warns when the indefinite text archive has no configured backup.
+- **Retention defaults:**
+  - Text, `RCL1` layout, and transcripts: **Indefinite** (configurable).
+  - Combined visual + audio + thumbnail media budget: **40 GB** (Phase 1: oldest sealed chunk evicted first, thumbnails evicted with chunks; Phase 2: 30-day age thinning to keyframes/scene cuts before final eviction; audio evicted last).
+  - Free-space guards: **< 20 GiB** stop growing media (evict aggressively); **< 5 GiB** pause visual capture and record a `capture_gaps` entry.
+
+### Adaptive Power & Thermal Policy
+- **Keep capturing on battery:** Encoding costs ~1–5 ms/frame while `.accurate` OCR costs ~225–250 ms/frame. Never leave holes in history on battery > 10% — **keep capturing HEVC frames and defer/throttle async OCR** on battery or `.serious` thermals.
+- Pause capture only at **battery ≤ 10%**, **thermal `.critical`**, or **free disk < 5 GiB** (always recording a `capture_gaps` row).
+
+---
+
+## 6. Day-1 Bilingual Meeting Audio Architecture (`C11`, `Δ9`, `Δ11`)
+
+Promoted into **Day-1 Phase 1B** so SOTA English + Hebrew + Hebrish meeting transcription ships alongside visual recall:
+
+- **Decoupled capture:** Core Audio Process Taps (`AudioHardwareCreateProcessTap`, `CATapDescription` with macOS 26+ `bundleIDs` / `isProcessRestoreEnabled`, `kAudioSubTapDriftCompensationKey`) under `NSAudioCaptureUsageDescription` ("System Audio Recording Only").
+- **Meeting-triggered or manual mic:** Open the microphone only when `kAudioProcessPropertyIsRunningInput` indicates another app is using the mic (or on manual user toggle) — no permanent orange mic dot.
+- **Real-time audio safety:** Non-capturing C `IOProc` writing into a preallocated lock-free ring buffer (zero Swift ARC, locks, logging, or actor hops). Full teardown & rebuild on default-device or sample-rate changes; silent-buffer detector surfaced in menu bar & `doctor`.
+- **Separate tracks & storage:** Persist compressed **Mic** and **System** AAC tracks (~32 kbps ≈ 14 MB/ch-hr, counted in 40 GB media budget, evicted last) with monotonic host-time anchors and discontinuity tracking so VAD silence skipping never breaks timeline sync.
+- **Dual-Checkpoint `WhisperKit` (CoreML/ANE, Zero Python):**
+  - Load both checkpoints lazily in a single worker. Phase 0 measured 3.26 GB of weights and about 2.6 GB of Core ML specialization cache on disk. Provision the stock tokenizer separately. The file-only tokenizer loader fails locally on missing or malformed files.
+    1. **Hebrew & Hebrish (English-mixed Israeli tech meetings):** [`eranshir/ivrit-ai-whisper-large-v3-turbo-coreml`](https://huggingface.co/eranshir/ivrit-ai-whisper-large-v3-turbo-coreml) (`language = "he"` forced; **5.3% `eval-d1`**, **7.1% `eval-whatsapp`**).
+    2. **Pure English:** Stock `openai/whisper-large-v3-turbo` (`language = "en"`, ~2–4% EN WER) — avoiding the pure-English degradation noted on `ivrit-ai`'s model card.
+  - **Per-utterance LID routing:** VAD segments each channel into 10–25 s speech utterances (`condition_on_previous_text = false` to prevent timestamp drift/hallucination loops over silence). Stock Whisper's acoustic LID head routes pure-English utterances to stock Turbo and Hebrew/Hebrish utterances to `ivrit-ai` Turbo (with a manual 1-click meeting override in HUD/menu bar: `Auto EN/HE`, `Hebrew / Hebrish`, `English`).
+  - **Word-level timestamps & playback sync:** Persist WhisperKit DTW word timestamps (`word_timings_blob`) alongside `audio_segment_id` and `audio_offset_ms` so clicking any English or Hebrew transcript word seeks both audio and historical screen frames on one wall clock.
+  - **Swappable `Transcriber` protocol:** Allows `whisper.cpp` (`ivrit-ai/whisper-large-v3-turbo-ggml`), Apple `SpeechTranscriber` (`en_US`), or future Swift/MLX ports of unified bilingual transducers (`KolStream`) to plug in without changing storage or UI. Phase 2 adds local speaker diarization (`ivrit-ai/spkrec-ecapa-voxceleb-ggml` or `Sortformer`).
