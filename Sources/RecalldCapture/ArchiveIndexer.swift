@@ -1238,6 +1238,13 @@ actor ArchiveIndexer {
         }
     }
 
+    static func publishLabels(_ db: Database, _ labels: [Int64: String]) throws {
+        for (chunkID, label) in labels {
+            try db.execute(
+                sql: "UPDATE transcript_chunks SET speaker_label=? WHERE id=?", arguments: [label, chunkID])
+        }
+    }
+
     private func diarizePendingMeetings(forced: Bool = false) async {
         while (enabled || forced) && !Task.isCancelled {
             guard let meetingID = try? await nextDiarizationMeeting() else { break }
@@ -1337,11 +1344,7 @@ actor ArchiveIndexer {
                 let nowMS = Timestamp.now
                 let nextStatus = modelReady ? "done" : "pending"
                 try await store.pool.write { db in
-                    for (chunkID, label) in plan.chunkLabels {
-                        try db.execute(
-                            sql: "UPDATE transcript_chunks SET speaker_label=? WHERE id=?",
-                            arguments: [label, chunkID])
-                    }
+                    try Self.publishLabels(db, plan.chunkLabels)
                     for (label, centroid) in plan.meetingCentroids where !centroid.isEmpty {
                         try db.execute(
                             sql: """
