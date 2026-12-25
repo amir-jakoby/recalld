@@ -45,11 +45,11 @@ public actor MeetingDetector: MeetingDetecting {
         stream = pair.continuation
         refresh(token)
         // Core Audio does not always deliver `kAudioProcessPropertyIsRunningInput` callbacks for
-        // already-running processes (e.g. Zoom starting a call later). A lightweight 2s heartbeat
-        // guarantees we never miss a call start or end.
+        // already-running processes (e.g. Zoom starting a call later). A low-frequency 8s safety
+        // heartbeat guarantees we never miss a call start or end without burning CoreAudio XPC wakeups.
         heartbeat = Task(priority: .utility) { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                do { try await Task.sleep(for: .seconds(8)) } catch { return }
                 await self?.refresh(token)
             }
         }

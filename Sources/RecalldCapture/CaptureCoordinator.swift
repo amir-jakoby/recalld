@@ -552,7 +552,7 @@ public actor CaptureCoordinator {
     private func startBackgroundMeetingPoller(token: UInt64) {
         guard callWindowInterval > .zero else { return }
         backgroundMeetingPoller?.cancel()
-        let interval = callWindowInterval
+        let interval = callWindowInterval >= .seconds(1) ? max(callWindowInterval, .seconds(15)) : callWindowInterval
         backgroundMeetingPoller = Task(priority: .utility) { [weak self, callWindow] in
             while !Task.isCancelled {
                 guard let self else { return }

@@ -116,24 +116,49 @@ public actor MacCallWindowCapturer: CallWindowCapturing {
     ) async -> BackgroundWindowSnapshot? {
         guard !Task.isCancelled else { return nil }
 
-        let (frontCanonical, candidateBundles): (String, Set<String>) = await MainActor.run {
-            let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-            let frontCanon = MacMeetingContextObserver.canonicalAppBundle(for: front).lowercased()
-            var bundles: Set<String> = []
-            for app in NSWorkspace.shared.runningApplications where !app.isTerminated {
-                guard let raw = app.bundleIdentifier, !raw.isEmpty else { continue }
-                let canon = MacMeetingContextObserver.canonicalAppBundle(for: raw).lowercased()
-                if Self.dedicatedMeetingBundles.contains(canon) {
-                    if canon != frontCanon { bundles.insert(canon) }
-                } else if MacMeetingContextObserver.isSupportedCallApp(canon) {
-                    // Browsers and Slack can have a meeting/huddle window in the background even
-                    // while another window of the same app is frontmost.
-                    bundles.insert(canon)
+        let (frontCanonical, candidateBundles, candidatePIDs): (String, Set<String>, [pid_t: String]) =
+            await MainActor.run {
+                let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+                let frontCanon = MacMeetingContextObserver.canonicalAppBundle(for: front).lowercased()
+                var bundles: Set<String> = []
+                var pidMap: [pid_t: String] = [:]
+                for app in NSWorkspace.shared.runningApplications where !app.isTerminated {
+                    guard let raw = app.bundleIdentifier, !raw.isEmpty else { continue }
+                    let canon = MacMeetingContextObserver.canonicalAppBundle(for: raw).lowercased()
+                    if Self.dedicatedMeetingBundles.contains(canon) {
+                        if canon != frontCanon {
+                            bundles.insert(canon)
+                            pidMap[app.processIdentifier] = canon
+                        }
+                    } else if MacMeetingContextObserver.isSupportedCallApp(canon) {
+                        // Browsers and Slack can have a meeting/huddle window in the background even
+                        // while another window of the same app is frontmost.
+                        bundles.insert(canon)
+                        pidMap[app.processIdentifier] = canon
+                    }
                 }
+                return (frontCanon, bundles, pidMap)
             }
-            return (frontCanon, bundles)
-        }
         guard !candidateBundles.isEmpty else { return nil }
+
+        // Cheap CGWindowList pre-check avoids hammering WindowServer with SCShareableContent
+        // every poll cycle when browsers or Slack are open without an active call/huddle window.
+        let rawWindows =
+            CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let hasLikelyCallWindow = rawWindows.contains { info in
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                let canon = candidatePIDs[pid],
+                (info[kCGWindowLayer as String] as? Int) == 0,
+                let bounds = info[kCGWindowBounds as String] as? [String: Any],
+                let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double,
+                w >= 320, h >= 200
+            else { return false }
+            let title = ((info[kCGWindowName as String] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty, !Self.isUtilityWindowTitle(title) else { return false }
+            return MacMeetingContextObserver.looksLikeMeetingWindow(title: title, bundle: canon)
+        }
+        guard hasLikelyCallWindow else { return nil }
 
         guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         else { return nil }

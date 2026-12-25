@@ -153,11 +153,11 @@ actor AudioDeviceDriver {
             continuation.finish()
             throw error
         }
-        poll = Task { [weak self] in
+        poll = Task(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.drain()
-                try? await Task.sleep(for: .milliseconds(15))
+                try? await Task.sleep(for: .milliseconds(100))
             }
         }
         return stream
@@ -194,12 +194,17 @@ actor AudioDeviceDriver {
             let block = PCMBlock(channel: channel, rate: device.rate, packet: packet, discontinuity: discontinuity)
             emit(.samples(block))
             if channel == .system {
-                let now = ContinuousClock.now
-                if lastOutputProbe.map({ now - $0 >= .seconds(1) }) ?? true {
-                    cachedActiveOutput = HAL.hasActiveSystemOutput()
-                    lastOutputProbe = now
+                let quiet = packet.mono.allSatisfy { abs($0) < 0.00001 }
+                if quiet {
+                    let now = ContinuousClock.now
+                    if lastOutputProbe.map({ now - $0 >= .seconds(5) }) ?? true {
+                        cachedActiveOutput = HAL.hasActiveSystemOutput()
+                        lastOutputProbe = now
+                    }
                 }
-                if let warning = silence.observe(packet.mono, rate: device.rate, activeOutput: cachedActiveOutput) {
+                if let warning = silence.observe(
+                    packet.mono, rate: device.rate, activeOutput: quiet ? cachedActiveOutput : true)
+                {
                     emit(.silent(warning))
                 }
             }

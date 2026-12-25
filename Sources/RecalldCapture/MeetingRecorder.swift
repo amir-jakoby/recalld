@@ -46,6 +46,8 @@ actor MeetingRecorder {
     private var active = false
     private var mode: MeetingLanguageMode = .auto
     private var rewindBuffer = LiveRewindBuffer(maxSeconds: 50)
+    private var ambientSystemOpen = false
+    private var ambientQuietSeconds: Double = 0
 
     init(
         store: DatabaseStore, clock: any CaptureEnvironment, writer: AudioChunkWriter,
@@ -339,6 +341,24 @@ actor MeetingRecorder {
                 guard channel == block.channel, channel != .mic || health.meetingID != nil else { return }
                 if channel == .system {
                     rewindBuffer.append(samples: block.samples, sampleRate: block.sampleRate)
+                    if health.meetingID == nil {
+                        let audible = block.samples.contains { abs($0) >= 0.0002 }
+                        if audible {
+                            ambientQuietSeconds = 0
+                            ambientSystemOpen = true
+                        } else if !ambientSystemOpen {
+                            return
+                        } else {
+                            ambientQuietSeconds += Double(block.samples.count) / Double(max(1, block.sampleRate))
+                            if ambientQuietSeconds >= 3.0 {
+                                await seal(.system)
+                                return
+                            }
+                        }
+                    } else {
+                        ambientSystemOpen = false
+                        ambientQuietSeconds = 0
+                    }
                 }
                 if try await writer.append(block, meetingID: health.meetingID) { await indexer.scheduleAudio() }
                 if health.error == "audio_write_failed" {
@@ -377,6 +397,10 @@ actor MeetingRecorder {
     }
 
     private func seal(_ channel: AudioChannel) async {
+        if channel == .system {
+            ambientSystemOpen = false
+            ambientQuietSeconds = 0
+        }
         do {
             if try await writer.seal(channel) { await indexer.scheduleAudio() }
         } catch { health.error = "audio_seal_failed" }
