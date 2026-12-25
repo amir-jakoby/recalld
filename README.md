@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="#install">Install</a> &bull;
-  <a href="#option-2-install-with-your-coding-agent">Agent Prompt</a> &bull;
+  <a href="#option-3-install-with-your-coding-agent">Agent Prompt</a> &bull;
   <a href="#60-second-demo-zero-permissions">60s Demo</a> &bull;
   <a href="#why-recalld">Why Recalld</a> &bull;
   <a href="#mcp-for-claude-code-codex--cursor">MCP Setup</a> &bull;
@@ -67,7 +67,18 @@ Most screen-memory tools wrap Electron, phone home to cloud APIs, break on code 
 
 ## Install
 
-### Option 1: Download the Signed & Notarized macOS App (Recommended)
+### Option 1: Homebrew (Recommended)
+
+Installs the Apple Developer ID signed & notarized `/Applications/Recalld.app` and puts the `recalld` CLI & stdio MCP server on your `PATH`:
+
+```bash
+brew install --cask amir-jakoby/tap/recalld
+open /Applications/Recalld.app
+```
+
+Upgrade anytime with `brew upgrade --cask recalld`.
+
+### Option 2: Download the Signed & Notarized macOS DMG
 
 Every GitHub release ships a **Developer ID signed, Apple-notarized, and SLSA-attested** macOS `.dmg` for Apple Silicon (`macOS 27.0+`):
 
@@ -93,18 +104,17 @@ open /Applications/Recalld.app
 
 *(Prefer building from source? Jump to [Build & Install From Source](#build--install-from-source).)*
 
-### Option 2: Install With Your Coding Agent
+### Option 3: Install With Your Coding Agent
 
-Paste this prompt into **Claude Code**, **Codex CLI**, **Cursor**, **Windsurf**, or **Antigravity** for a guided end-to-end install (signed release download, integrity check, optional local models, MCP wiring, and `recalld doctor` verification):
+Paste this prompt into **Claude Code**, **Codex CLI**, **Cursor**, **Windsurf**, or **Antigravity** for a guided end-to-end install (Homebrew or signed release DMG, integrity check, optional local models, MCP wiring, and `recalld doctor` verification):
 
 ````markdown
 Install Recalld (https://github.com/amir-jakoby/recalld) on this Mac end-to-end:
 
 1. Preflight: verify this Mac is Apple Silicon (`arm64`) on macOS 27.0+ and has at least 6 GB free disk space (10 GB if installing local speech/Hebrew OCR models). Stop and explain clearly if requirements aren't met.
 2. Install `/Applications/Recalld.app`:
-   - Fetch the latest signed & notarized `Recalld-*-arm64.dmg` and `SHA256SUMS.txt` from https://github.com/amir-jakoby/recalld/releases/latest (via `gh release download` or `curl -fsSL` against the GitHub Releases API).
-   - Verify the DMG checksum against `SHA256SUMS.txt`.
-   - Mount the DMG, copy `Recalld.app` to `/Applications/Recalld.app` with `ditto`, detach the volume, and clean up the temp folder.
+   - If Homebrew is installed, run `brew install --cask amir-jakoby/tap/recalld` (which installs the signed & notarized `/Applications/Recalld.app` and links `recalld` onto `PATH`).
+   - Otherwise, fetch the latest signed & notarized `Recalld-*-arm64.dmg` and `SHA256SUMS.txt` from https://github.com/amir-jakoby/recalld/releases/latest, verify the SHA-256 checksum, mount the DMG, install `Recalld.app` to `/Applications/Recalld.app` with `ditto`, detach the volume, and clean up the temp folder.
    - Verify Gatekeeper & signature with `codesign --verify --deep --strict /Applications/Recalld.app` and `spctl --assess --type execute --verbose /Applications/Recalld.app`.
    - (Only if I explicitly ask to build from source instead of the release DMG: clone `https://github.com/amir-jakoby/recalld.git`, run `./scripts/setup-vendor.sh`, `./scripts/dev-sign-setup.sh`, `./scripts/bundle.sh --prod`, `./scripts/verify-bundle.sh build/Recalld.app`, and `ditto build/Recalld.app /Applications/Recalld.app`.)
 3. Ask me two quick questions before continuing:
