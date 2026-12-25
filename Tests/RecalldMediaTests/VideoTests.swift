@@ -47,6 +47,34 @@ struct VideoTests {
             bundle: index < 12 ? "test.A" : "test.B", app: "App", window: index < 12 ? 1 : 2)
     }
 
+    @Test func nv12ThumbnailsPreserveAspectAndLumaAcrossSizes() throws {
+        let scaler = ThumbnailScaler()
+        for height in [540, 542, 540] {
+            var attributes = CVPixelBufferCreationAttributes(
+                pixelFormatType: .init(rawValue: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+                size: CVImageSize(width: 960, height: height))
+            attributes.backing = .memory
+            var pixels = try CVMutablePixelBuffer(attributes)
+            pixels.accessUnsafeMutableRawPlaneBytes { planes in
+                for (index, plane) in planes.enumerated() {
+                    plane.bytes.initializeMemory(as: UInt8.self, repeating: index == 0 ? 235 : 128)
+                    if index == 0 {
+                        for row in 0..<height {
+                            memset(plane.bytes.baseAddress! + row * plane.properties.bytesPerRow, 16, 480)
+                        }
+                    }
+                }
+            }
+            let preview = try scaler.scaled(CVReadOnlyPixelBuffer(pixels))
+            #expect(preview.width == 480 && preview.height == height / 2)
+            let canvas = try StillStore.canvas(width: 480, height: preview.height)
+            canvas.draw(preview, in: CGRect(x: 0, y: 0, width: 480, height: preview.height))
+            let row = try #require(canvas.data).assumingMemoryBound(to: UInt8.self)
+            #expect(row[120 * 4] < 8)
+            #expect(row[360 * 4] > 247)
+        }
+    }
+
     @Test func stillFallbackThumbnailAndReadback() async throws {
         let writer = HEVCChunkWriter(store: store) { _, _ in throw VideoError.status(-12908) }
         let result = try await writer.append(frame: frame(0, width: 640, height: 360), pixels: syntheticPixels())

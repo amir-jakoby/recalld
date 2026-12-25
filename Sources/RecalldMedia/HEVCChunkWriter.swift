@@ -31,6 +31,7 @@ public actor HEVCChunkWriter {
     private let store: DatabaseStore
     private let gate = OperationGate()
     private let createEncoder: @Sendable (Int, Int) throws -> any PictureEncoding
+    private let thumbnailScaler = ThumbnailScaler()
     private var cursor = SegmentCursor()
     private var backgroundCursor = SegmentCursor()
     private var lastCaptureNS: Int64?
@@ -333,7 +334,8 @@ public actor HEVCChunkWriter {
         var thumbnailFailed = false
         if sync, let thumbs = store.thumbs {
             do {
-                try ThumbnailWriter(storage: thumbs).save(pixels.cgImage(), frameID: id, chunkID: handle.id)
+                try ThumbnailWriter(storage: thumbs).save(
+                    pixels, scaler: thumbnailScaler, frameID: id, chunkID: handle.id)
             } catch {
                 // The independently recoverable thumbnail cache cannot invalidate a committed frame.
                 thumbnailFailed = true
