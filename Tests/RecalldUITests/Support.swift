@@ -57,6 +57,8 @@ final class FakeData: HUDDataSource {
         var windowReads = 0
         var windowsHeld = false
         var windowWaiters: [CheckedContinuation<Void, Never>] = []
+        var searchRequests: [SearchRequest] = []
+        var recentRanges: [ClosedRange<Int64>?] = []
     }
     let state = Mutex(State())
 
@@ -67,13 +69,18 @@ final class FakeData: HUDDataSource {
     }
 
     func search(_ request: SearchRequest, cursor: String?) async throws -> SearchPage {
+        state.withLock { $0.searchRequests.append(request) }
         if let cursor { return state.withLock { $0.more[cursor] } ?? SearchPage() }
         if state.withLock({ $0.held.contains(request.query) }) {
             return await withCheckedContinuation { continuation in
                 state.withLock { $0.waiting[request.query] = continuation }
             }
         }
-        return state.withLock { $0.pages[request.query] } ?? SearchPage()
+        var page = state.withLock { $0.pages[request.query] } ?? SearchPage()
+        if let range = request.timeRange {
+            page.results = page.results.filter { range.contains($0.timeMS) }
+        }
+        return page
     }
 
     /// Window reads wait until released, which makes "the read has not landed yet" a state a test can hold.
@@ -88,6 +95,13 @@ final class FakeData: HUDDataSource {
     }
 
     func recent(source: SourceFilter, limit: Int) async throws -> [HUDResult] { state.withLock { $0.recents } }
+    func recent(source: SourceFilter, timeRange: ClosedRange<Int64>?, limit: Int) async throws -> [HUDResult] {
+        state.withLock {
+            $0.recentRanges.append(timeRange)
+            guard let timeRange else { return $0.recents }
+            return $0.recents.filter { timeRange.contains($0.timeMS) }
+        }
+    }
     func context(frameID: Int64) async throws -> FrameContext? { state.withLock { $0.contexts[frameID] } }
 
     func moments(around anchor: MomentAnchor, radius: Int) async throws -> MomentWindow {

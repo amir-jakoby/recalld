@@ -729,4 +729,278 @@ struct ViewModelTests {
             #expect(dismissed == [false, false, false])
         }
     }
+
+    // MARK: Time range narrowing & specific time jump
+
+    @Test func timeRangeFilterResolvesPresetsCustomBoundsAndShortLabels() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        // 2026-12-25 15:30:00 UTC
+        let nowDate = try #require(
+            cal.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 15, minute: 30, second: 0)))
+        let nowMS = Int64((nowDate.timeIntervalSince1970 * 1000).rounded())
+
+        #expect(TimeRangeFilter.any.resolvedBounds(nowMS: nowMS, calendar: cal) == nil)
+        #expect(TimeRangeFilter.last5Minutes.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 300_000)...nowMS)
+        #expect(TimeRangeFilter.last15Minutes.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 900_000)...nowMS)
+        #expect(
+            TimeRangeFilter.last30Minutes.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 1_800_000)...nowMS)
+        #expect(TimeRangeFilter.lastHour.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 3_600_000)...nowMS)
+        #expect(
+            TimeRangeFilter.last3Hours.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 10_800_000)...nowMS)
+        #expect(
+            TimeRangeFilter.last6Hours.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 21_600_000)...nowMS)
+        #expect(
+            TimeRangeFilter.last12Hours.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 43_200_000)...nowMS)
+        #expect(
+            TimeRangeFilter.last24Hours.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 86_400_000)...nowMS)
+
+        // Window stepping (‹ / ›) and 2× zoom-out clamp cleanly at nowMS.
+        let steppedBack = TimeRangeFilter.last30Minutes.shifted(byWindows: -1, nowMS: nowMS, calendar: cal)
+        #expect(steppedBack.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 3_600_000)...(nowMS - 1_800_000))
+        let steppedFwd = steppedBack.shifted(byWindows: 1, nowMS: nowMS, calendar: cal)
+        #expect(steppedFwd.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 1_800_000)...nowMS)
+        let zoomed = TimeRangeFilter.last30Minutes.zoomedOut(nowMS: nowMS, calendar: cal)
+        #expect(zoomed.resolvedBounds(nowMS: nowMS, calendar: cal) == (nowMS - 3_600_000)...nowMS)
+
+        // Universal industrial command parser handles durations, Grafana syntax, clock ranges, and instants.
+        #expect(TimeInputParser.parseCommand("30m", nowMS: nowMS, calendar: cal) == .range(.last30Minutes))
+        #expect(
+            TimeInputParser.parseCommand("last 30 minutes", nowMS: nowMS, calendar: cal) == .range(.last30Minutes))
+        #expect(TimeInputParser.parseCommand("all", nowMS: nowMS, calendar: cal) == .range(.any))
+        #expect(
+            TimeInputParser.parseCommand("now-30m to now", nowMS: nowMS, calendar: cal)
+                == .range(.custom(startMS: nowMS - 1_800_000, endMS: nowMS)))
+        let h1400 = Int64(
+            (try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 14, minute: 0)))
+                .timeIntervalSince1970 * 1000).rounded())
+        let h1430 = h1400 + 1_800_000
+        #expect(
+            TimeInputParser.parseCommand("14:00 - 14:30", nowMS: nowMS, calendar: cal)
+                == .range(.custom(startMS: h1400, endMS: h1430)))
+        #expect(TimeInputParser.parseCommand("14:30", nowMS: nowMS, calendar: cal) == .instant(h1430))
+
+        let todayStart = try #require(
+            cal.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 0, minute: 0, second: 0)))
+        let todayStartMS = Int64((todayStart.timeIntervalSince1970 * 1000).rounded())
+        #expect(TimeRangeFilter.today.resolvedBounds(nowMS: nowMS, calendar: cal) == todayStartMS...nowMS)
+
+        let ydayStart = try #require(
+            cal.date(from: DateComponents(year: 2026, month: 12, day: 24, hour: 0, minute: 0, second: 0)))
+        let ydayStartMS = Int64((ydayStart.timeIntervalSince1970 * 1000).rounded())
+        #expect(
+            TimeRangeFilter.yesterday.resolvedBounds(nowMS: nowMS, calendar: cal)
+                == ydayStartMS...(todayStartMS - 1))
+
+        // Reversed custom endpoints normalize cleanly and format concisely for same-day ranges.
+        let s = nowMS - 3_600_000  // 14:30
+        let e = nowMS - 1_800_000  // 15:00
+        let reversed = TimeRangeFilter.custom(startMS: e, endMS: s)
+        #expect(reversed.resolvedBounds(nowMS: nowMS, calendar: cal) == s...e)
+        #expect(reversed.shortLabel(nowMS: nowMS, calendar: cal) == "14:30–15:00")
+    }
+
+    @Test func timeInputParserHandlesNaturalRelativeAndExplicitTimes() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        // 2026-12-25 15:30:00 UTC
+        let nowDate = try #require(
+            cal.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 15, minute: 30, second: 0)))
+        let nowMS = Int64((nowDate.timeIntervalSince1970 * 1000).rounded())
+
+        #expect(TimeInputParser.parse("now", nowMS: nowMS, calendar: cal) == nowMS)
+        #expect(TimeInputParser.parse("-30m", nowMS: nowMS, calendar: cal) == nowMS - 1_800_000)
+        #expect(TimeInputParser.parse("2h ago", nowMS: nowMS, calendar: cal) == nowMS - 7_200_000)
+
+        let expected1415 = Int64(
+            (try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 14, minute: 15)))
+                .timeIntervalSince1970 * 1000).rounded())
+        #expect(TimeInputParser.parse("14:15", nowMS: nowMS, calendar: cal) == expected1415)
+        #expect(TimeInputParser.parse("2:15pm", nowMS: nowMS, calendar: cal) == expected1415)
+
+        // Future bare clock time (22:00 when it is 15:30) rolls back to yesterday 22:00.
+        let expectedYday2200 = Int64(
+            (try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 24, hour: 22, minute: 0)))
+                .timeIntervalSince1970 * 1000).rounded())
+        #expect(TimeInputParser.parse("22:00", nowMS: nowMS, calendar: cal) == expectedYday2200)
+        #expect(TimeInputParser.parse("yesterday 22:00", nowMS: nowMS, calendar: cal) == expectedYday2200)
+
+        let expectedISO = Int64(
+            (try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 9, minute: 45)))
+                .timeIntervalSince1970 * 1000).rounded())
+        #expect(TimeInputParser.parse("2026-12-20 09:45", nowMS: nowMS, calendar: cal) == expectedISO)
+
+        // Plain numbers or gibberish do not parse as accidental times.
+        #expect(TimeInputParser.parse("42", nowMS: nowMS, calendar: cal) == nil)
+        #expect(TimeInputParser.parse("not a time", nowMS: nowMS, calendar: cal) == nil)
+    }
+
+    @Test func narrowingTimeRangeFiltersRecentsSearchAndTimelineInViewModel() async throws {
+        let data = FakeData()
+        let rEarly = HUDResult(id: "o1", kind: .screen(frameID: 1), appName: "Terminal", timeMS: 1_000_000)
+        let rMid = HUDResult(id: "o5", kind: .screen(frameID: 5), appName: "Slack", timeMS: 1_008_000)
+        let rLate = HUDResult(id: "o10", kind: .screen(frameID: 10), appName: "Xcode", timeMS: 1_018_000)
+        data.state.withLock {
+            $0.moments = movieMoments(12)
+            $0.recents = [rLate, rMid, rEarly]
+            $0.pages["deploy"] = SearchPage(results: [rLate, rMid, rEarly])
+        }
+        try await withModel(data) { model in
+            model.now = { 1_020_000 }
+            model.activate()
+            await model.searchTask?.value
+            #expect(model.results.map(\.id) == ["o10", "o5", "o1"])
+
+            // Narrowing to [1_005_000, 1_012_000] filters recent history, sets timelineSpan, and selects rMid.
+            model.setTimeRange(.custom(startMS: 1_005_000, endMS: 1_012_000))
+            await model.searchTask?.value
+            #expect(model.results.map(\.id) == ["o5"])
+            #expect(model.selectedResult == 0)
+            #expect(model.timelineSpan != nil)
+            try await eventually { model.currentMoment?.id == 5 }
+
+            // Typing a search query preserves the active narrowed range.
+            model.setQuery("deploy")
+            await model.searchTask?.value
+            #expect(model.results.map(\.id) == ["o5"])
+            let sentRequest = data.state.withLock { $0.searchRequests.last }
+            #expect(sentRequest?.timeRange == 1_005_000...1_012_000)
+
+            // Clearing back to .any restores all matches.
+            model.setTimeRange(.any)
+            await model.searchTask?.value
+            #expect(model.results.map(\.id) == ["o10", "o5", "o1"])
+            #expect(model.timelineSpan == nil)
+        }
+    }
+
+    @Test func jumpToSpecificTimeNavigatesViewerAndLiftsIncompatibleRange() async throws {
+        let data = FakeData()
+        let moments = movieMoments(15)
+        let targetMoment = moments[3]  // id 4, timeMS 1_006_000
+        data.state.withLock {
+            $0.moments = moments
+            $0.recents = [Self.screen(15, "Xcode"), Self.screen(4, "Terminal")]
+        }
+        try await withModel(data) { model in
+            model.now = { 1_030_000 }
+            model.activate()
+            await model.searchTask?.value
+            // Narrow to a late range that excludes frame 4.
+            model.setTimeRange(.custom(startMS: 1_020_000, endMS: 1_030_000))
+            await model.searchTask?.value
+            #expect(model.timeRange.isActive)
+
+            // Explicitly jumping to frame 4's timestamp moves the playhead there and lifts the conflicting range.
+            model.jumpToSpecificTime(targetMoment.timeMS)
+            await model.searchTask?.value
+            try await eventually { model.currentMoment?.id == targetMoment.id }
+            #expect(model.playheadMS == targetMoment.timeMS)
+            #expect(model.timeRange == .any)
+            #expect(model.browsing)
+            #expect(model.toast?.hasPrefix("Jumped to ") == true)
+        }
+    }
+
+    @Test func timePanelShortcutsToggleAndEscapeClosesPanelWithoutDismissingHUD() async throws {
+        #expect(HUDPanelController.key(keyCode: 0, modifiers: .command, commandCharacter: "t") == .openTimeRange)
+        #expect(HUDPanelController.key(keyCode: 0, modifiers: .command, commandCharacter: "g") == .openGoToTime)
+
+        let data = FakeData()
+        try await withModel(data) { model in
+            var dismissed = false
+            model.onDismiss = { _ in dismissed = true }
+
+            #expect(model.timePanelMode == nil)
+            #expect(model.handle(.openTimeRange))
+            #expect(model.timePanelMode == .range)
+            #expect(model.handle(.openGoToTime))
+            #expect(model.timePanelMode == .jump)
+
+            // First Esc closes the time panel, NOT the HUD.
+            #expect(model.handle(.escape))
+            #expect(model.timePanelMode == nil)
+            #expect(!dismissed)
+
+            // Second Esc dismisses the HUD normally.
+            #expect(model.handle(.escape))
+            #expect(dismissed)
+        }
+    }
+
+    @Test func archiveRecentAndSearchRespectTimeRangeOnRealSQLiteStore() async throws {
+        let store = try scratchStore()
+        let replay = ReplayDriver(store: store)
+        let first = try Fixtures.load("terminal-compiler-error")
+        let second = try Fixtures.load("hebrish-slack-ocr")
+        try replay.ingest(first)
+        try replay.ingest(second)
+
+        let archive = HUDArchive(store: store)
+        let allRecents = try await archive.recent(source: .all, timeRange: nil, limit: 20)
+        #expect(allRecents.count >= 2)
+        let times = allRecents.map(\.timeMS).sorted()
+        let earliest = try #require(times.first)
+        let latest = try #require(times.last)
+        guard earliest < latest else { return }
+
+        // Narrowing strictly around the earliest item excludes the later item in both recent() and search().
+        let narrow = earliest...(earliest + 1000)
+        let narrowedRecents = try await archive.recent(source: .all, timeRange: narrow, limit: 20)
+        #expect(!narrowedRecents.isEmpty)
+        #expect(narrowedRecents.allSatisfy { narrow.contains($0.timeMS) })
+
+        let summary = try await archive.rangeSummary(narrow)
+        #expect(summary.frameCount > 0 && summary.segmentCount > 0)
+
+        let slackOutOfWindow = try await archive.search(
+            SearchRequest(query: "ה-deploy", mode: .substring, source: .all, language: .all, timeRange: narrow),
+            cursor: nil)
+        #expect(slackOutOfWindow.results.allSatisfy { narrow.contains($0.timeMS) })
+    }
+
+    @Test func industrialLast30MinutesStepsBackwardForwardZoomsOutAndFramesTimeline() async throws {
+        let data = FakeData()
+        let baseNow: Int64 = 10_000_000
+        let in30m = HUDResult(id: "o2", kind: .screen(frameID: 2), appName: "Herdr", timeMS: baseNow - 600_000)
+        let prev30m = HUDResult(id: "o1", kind: .screen(frameID: 1), appName: "Xcode", timeMS: baseNow - 2_400_000)
+        data.state.withLock {
+            $0.moments = [
+                Moment(id: 1, timeMS: baseNow - 2_400_000),
+                Moment(id: 2, timeMS: baseNow - 600_000),
+            ]
+            $0.recents = [in30m, prev30m]
+        }
+        try await withModel(data) { model in
+            model.now = { baseNow }
+            model.activate()
+            await model.searchTask?.value
+            #expect(model.results.map(\.id) == ["o2", "o1"])
+
+            // Selecting Last 30m filters strictly to [now - 30m, now] and frames >= 2× duration on timeline.
+            model.setTimeRange(.last30Minutes)
+            await model.searchTask?.value
+            #expect(model.results.map(\.id) == ["o2"])
+            #expect(model.resolvedTimeRange == (baseNow - 1_800_000)...baseNow)
+            #expect(!model.canStepTimeRangeForward)
+            #expect((model.timelineSpan ?? 0) >= 3600)
+
+            // Stepping backward 1 window shifts to [now - 60m, now - 30m] and exposes o1 cleanly!
+            model.stepTimeRange(-1)
+            await model.searchTask?.value
+            #expect(model.results.map(\.id) == ["o1"])
+            #expect(model.canStepTimeRangeForward)
+            try await eventually { model.currentMoment?.id == 1 }
+
+            // Stepping forward returns to [now - 30m, now] and exposes o2.
+            model.stepTimeRange(1)
+            await model.searchTask?.value
+            #expect(model.results.map(\.id) == ["o2"])
+
+            // Zooming out 2× from [now - 30m, now] widens to [now - 60m, now] and captures BOTH o2 and o1.
+            model.zoomOutTimeRange()
+            await model.searchTask?.value
+            #expect(model.results.map(\.id) == ["o2", "o1"])
+        }
+    }
 }

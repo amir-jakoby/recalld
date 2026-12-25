@@ -31,6 +31,8 @@ public struct MomentWindow: Sendable, Equatable {
 public protocol HUDDataSource: Sendable {
     func search(_ request: SearchRequest, cursor: String?) async throws -> SearchPage
     func recent(source: SourceFilter, limit: Int) async throws -> [HUDResult]
+    func recent(source: SourceFilter, timeRange: ClosedRange<Int64>?, limit: Int) async throws -> [HUDResult]
+    func rangeSummary(_ range: ClosedRange<Int64>) async throws -> TimeRangeSummary
     func context(frameID: Int64) async throws -> FrameContext?
     /// Up to `radius` frames on each side of the anchor, ordered by capture time then ID.
     func moments(around anchor: MomentAnchor, radius: Int) async throws -> MomentWindow
@@ -52,6 +54,12 @@ public protocol HUDDataSource: Sendable {
 }
 
 public extension HUDDataSource {
+    func recent(source: SourceFilter, timeRange: ClosedRange<Int64>?, limit: Int) async throws -> [HUDResult] {
+        let items = try await recent(source: source, limit: limit)
+        guard let timeRange else { return items }
+        return items.filter { timeRange.contains($0.timeMS) }
+    }
+    func rangeSummary(_ range: ClosedRange<Int64>) async throws -> TimeRangeSummary { TimeRangeSummary() }
     func companionBackgroundMoment(at timeMS: Int64, maxAgeMS: Int64) async throws -> Moment? { nil }
     func knownSpeakers(forMeeting meetingID: Int64?) async -> [String] { [] }
     func renameSpeaker(meetingID: Int64, from oldLabel: String, to newName: String) async throws -> Bool { false }
@@ -113,17 +121,21 @@ public struct HUDArchive: HUDDataSource {
         if trimmed.hasPrefix("@"), trimmed.count >= 2 {
             let person = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
             if !person.isEmpty {
-                return try searchPerson(person, cursor: cursor)
+                return try searchPerson(person, timeRange: request.timeRange, cursor: cursor)
             }
         }
         if request.mode == .semantic {
-            return try searchSemantic(trimmed, cursor: cursor)
+            return try searchSemantic(trimmed, timeRange: request.timeRange, cursor: cursor)
         }
 
         var args: Object = [
             "query": .string(request.query), "mode": .string(request.mode.rawValue),
             "group_by": .string("segment"), "limit": .int(50), "max_chars": .int(32000),
         ]
+        if let range = request.timeRange {
+            args["start_iso"] = .string(Timestamp.iso(range.lowerBound))
+            args["end_iso"] = .string(Timestamp.iso(max(range.lowerBound + 1, range.upperBound + 1)))
+        }
         if request.mode == .words { args["order"] = .string("relevance") }
         switch request.source {
         case .all: break
@@ -144,15 +156,19 @@ public struct HUDArchive: HUDDataSource {
         let results = items.compactMap { Self.result($0, matcher: matcher, meetings: titles) }
         // In Words mode, if exact FTS5 returns 0 hits, fall back to cross-language HE<->EN semantic search.
         if results.isEmpty, cursor == nil, request.mode == .words, trimmed.count >= 3 {
-            return try searchSemantic(trimmed, cursor: nil)
+            return try searchSemantic(trimmed, timeRange: request.timeRange, cursor: nil)
         }
         return SearchPage(
             results: results, nextCursor: output["next_cursor"]?.string,
             deadlineReached: output["coverage"]?.object?["deadline_reached"] == .bool(true))
     }
 
-    private func searchPerson(_ person: String, cursor: String?) throws -> SearchPage {
+    private func searchPerson(_ person: String, timeRange: ClosedRange<Int64>?, cursor: String?) throws -> SearchPage {
         var args: Object = ["person": .string(person), "limit": .int(50), "max_chars": .int(32000)]
+        if let range = timeRange {
+            args["start_iso"] = .string(Timestamp.iso(range.lowerBound))
+            args["end_iso"] = .string(Timestamp.iso(max(range.lowerBound + 1, range.upperBound + 1)))
+        }
         if let cursor { args["cursor"] = .string(cursor) }
         let output = try service.call(.personTimeline, args)
         let items = output["items"]?.array?.compactMap(\.object) ?? []
@@ -192,9 +208,15 @@ public struct HUDArchive: HUDDataSource {
         return SearchPage(results: results, nextCursor: output["next_cursor"]?.string)
     }
 
-    private func searchSemantic(_ query: String, cursor: String?) throws -> SearchPage {
+    private func searchSemantic(
+        _ query: String, timeRange: ClosedRange<Int64>?, cursor: String?
+    ) throws -> SearchPage {
         guard !query.isEmpty else { return SearchPage() }
         var args: Object = ["query": .string(query), "limit": .int(50), "max_chars": .int(32000)]
+        if let range = timeRange {
+            args["start_iso"] = .string(Timestamp.iso(range.lowerBound))
+            args["end_iso"] = .string(Timestamp.iso(max(range.lowerBound + 1, range.upperBound + 1)))
+        }
         if let cursor { args["cursor"] = .string(cursor) }
         let output: Object
         do { output = try service.call(.semanticSearch, args) } catch ArchiveError.invalid { return SearchPage() }
@@ -302,40 +324,87 @@ public struct HUDArchive: HUDDataSource {
     }
 
     public func recent(source: SourceFilter, limit: Int) async throws -> [HUDResult] {
+        try await recent(source: source, timeRange: nil, limit: limit)
+    }
+
+    public func recent(source: SourceFilter, timeRange: ClosedRange<Int64>?, limit: Int) async throws -> [HUDResult] {
         try await store.pool.read { db in
             var results: [HUDResult] = []
             if source != .meetings {
-                let rows = try Row.fetchAll(
-                    db,
-                    sql: """
-                        SELECT s.id,a.name,a.bundle_id,s.window_title,s.url,s.started_at_ms,s.ended_at_ms,
-                          (SELECT max(id) FROM frames WHERE segment_id=s.id AND capture_kind='display') AS frame_id
-                        FROM segments s JOIN apps a ON a.id=s.app_id
-                        WHERE EXISTS (SELECT 1 FROM frames f WHERE f.segment_id=s.id AND f.capture_kind='display')
-                        ORDER BY s.id DESC LIMIT ?
-                        """, arguments: [limit])
+                let rows: [Row]
+                if let range = timeRange {
+                    rows = try Row.fetchAll(
+                        db,
+                        sql: """
+                            SELECT s.id,a.name,a.bundle_id,s.window_title,s.url,s.started_at_ms,s.ended_at_ms,
+                              (SELECT max(id) FROM frames WHERE segment_id=s.id AND capture_kind='display'
+                                AND captured_at_ms BETWEEN ? AND ?) AS frame_id,
+                              (SELECT max(captured_at_ms) FROM frames WHERE segment_id=s.id AND capture_kind='display'
+                                AND captured_at_ms BETWEEN ? AND ?) AS frame_ms
+                            FROM segments s JOIN apps a ON a.id=s.app_id
+                            WHERE s.started_at_ms <= ? AND s.ended_at_ms >= ?
+                              AND EXISTS (
+                                SELECT 1 FROM frames f WHERE f.segment_id=s.id AND f.capture_kind='display'
+                                  AND f.captured_at_ms BETWEEN ? AND ?
+                              )
+                            ORDER BY s.id DESC LIMIT ?
+                            """,
+                        arguments: [
+                            range.lowerBound, range.upperBound, range.lowerBound, range.upperBound,
+                            range.upperBound, range.lowerBound, range.lowerBound, range.upperBound, limit,
+                        ])
+                } else {
+                    rows = try Row.fetchAll(
+                        db,
+                        sql: """
+                            SELECT s.id,a.name,a.bundle_id,s.window_title,s.url,s.started_at_ms,s.ended_at_ms,
+                              (SELECT max(id) FROM frames WHERE segment_id=s.id AND capture_kind='display') AS frame_id,
+                              s.ended_at_ms AS frame_ms
+                            FROM segments s JOIN apps a ON a.id=s.app_id
+                            WHERE EXISTS (SELECT 1 FROM frames f WHERE f.segment_id=s.id AND f.capture_kind='display')
+                            ORDER BY s.id DESC LIMIT ?
+                            """, arguments: [limit])
+                }
                 for row in rows {
                     guard let frame = row["frame_id"] as Int64? else { continue }
                     let title: String = row["window_title"]
                     let url: String = row["url"]
                     let start: Int64 = row["started_at_ms"]
                     let end: Int64 = row["ended_at_ms"]
+                    let timeMS = (row["frame_ms"] as Int64?) ?? end
                     results.append(
                         HUDResult(
                             id: "s\(row["id"] as Int64)", kind: .screen(frameID: frame), appName: row["name"],
-                            bundleID: row["bundle_id"], title: title, timeMS: end,
+                            bundleID: row["bundle_id"], title: title, timeMS: timeMS,
                             snippet: title.isEmpty ? url : title, durationMS: max(0, end - start)))
                 }
             }
             if source != .screen {
-                let rows = try Row.fetchAll(
-                    db,
-                    sql: """
-                        SELECT m.id,m.title,m.source_bundle_id,m.started_at_ms,m.ended_at_ms,
-                          (SELECT max(ended_at_ms) FROM audio_segments a WHERE a.meeting_id=m.id) AS audio_end_ms,
-                          (SELECT count(*) FROM meeting_participants p WHERE p.meeting_id=m.id) AS participants
-                        FROM meetings m ORDER BY m.started_at_ms DESC,m.id DESC LIMIT ?
-                        """, arguments: [limit])
+                let rows: [Row]
+                if let range = timeRange {
+                    rows = try Row.fetchAll(
+                        db,
+                        sql: """
+                            SELECT m.id,m.title,m.source_bundle_id,m.started_at_ms,m.ended_at_ms,
+                              (SELECT max(ended_at_ms) FROM audio_segments a WHERE a.meeting_id=m.id) AS audio_end_ms,
+                              (SELECT count(*) FROM meeting_participants p WHERE p.meeting_id=m.id) AS participants
+                            FROM meetings m
+                            WHERE m.started_at_ms <= ?
+                              AND COALESCE(m.ended_at_ms,
+                                  (SELECT max(ended_at_ms) FROM audio_segments a WHERE a.meeting_id=m.id),
+                                  m.started_at_ms) >= ?
+                            ORDER BY m.started_at_ms DESC,m.id DESC LIMIT ?
+                            """, arguments: [range.upperBound, range.lowerBound, limit])
+                } else {
+                    rows = try Row.fetchAll(
+                        db,
+                        sql: """
+                            SELECT m.id,m.title,m.source_bundle_id,m.started_at_ms,m.ended_at_ms,
+                              (SELECT max(ended_at_ms) FROM audio_segments a WHERE a.meeting_id=m.id) AS audio_end_ms,
+                              (SELECT count(*) FROM meeting_participants p WHERE p.meeting_id=m.id) AS participants
+                            FROM meetings m ORDER BY m.started_at_ms DESC,m.id DESC LIMIT ?
+                            """, arguments: [limit])
+                }
                 for row in rows {
                     let id: Int64 = row["id"]
                     let rawTitle: String = row["title"]
@@ -355,6 +424,42 @@ public struct HUDArchive: HUDDataSource {
                 }
             }
             return Array(results.sorted { ($0.timeMS, $0.id) > ($1.timeMS, $1.id) }.prefix(limit))
+        }
+    }
+
+    public func rangeSummary(_ range: ClosedRange<Int64>) async throws -> TimeRangeSummary {
+        try await store.pool.read { db in
+            let frameRow = try Row.fetchOne(
+                db,
+                sql: """
+                    SELECT count(*) AS c, min(captured_at_ms) AS lo, max(captured_at_ms) AS hi
+                    FROM frames WHERE capture_kind='display' AND captured_at_ms BETWEEN ? AND ?
+                    """, arguments: [range.lowerBound, range.upperBound])
+            let segCount =
+                try Int.fetchOne(
+                    db,
+                    sql: """
+                        SELECT count(*) FROM segments s
+                        WHERE s.started_at_ms <= ? AND s.ended_at_ms >= ?
+                          AND EXISTS (
+                            SELECT 1 FROM frames f WHERE f.segment_id=s.id AND f.capture_kind='display'
+                              AND f.captured_at_ms BETWEEN ? AND ?
+                          )
+                        """,
+                    arguments: [range.upperBound, range.lowerBound, range.lowerBound, range.upperBound]) ?? 0
+            let meetingCount =
+                try Int.fetchOne(
+                    db,
+                    sql: """
+                        SELECT count(*) FROM meetings m
+                        WHERE m.started_at_ms <= ?
+                          AND COALESCE(m.ended_at_ms,
+                              (SELECT max(ended_at_ms) FROM audio_segments a WHERE a.meeting_id=m.id),
+                              m.started_at_ms) >= ?
+                        """, arguments: [range.upperBound, range.lowerBound]) ?? 0
+            return TimeRangeSummary(
+                frameCount: frameRow?["c"] ?? 0, segmentCount: segCount, meetingCount: meetingCount,
+                firstMS: frameRow?["lo"], lastMS: frameRow?["hi"])
         }
     }
 

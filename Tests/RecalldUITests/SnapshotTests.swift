@@ -142,6 +142,15 @@ struct SnapshotTests {
         model.setQuery("nothing like this was ever on screen")
         try await settle()
         try write("7-empty")
+
+        model.setQuery("")
+        model.setTimeRange(.last30Minutes)
+        try await settle()
+        model.openTimePanel(.range)
+        try write("8-time-range")
+        model.openTimePanel(.jump)
+        try write("9-go-to-time")
+        model.closeTimePanel()
     }
 
     /// The SwiftUI windows and the menu popover, in light and dark, drawn from invented values.

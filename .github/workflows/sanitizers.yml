@@ -1,0 +1,72 @@
+name: Sanitizers & Release Verification
+
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sanitizers-and-release:
+    name: ASAN, TSAN & Release Bundle (Xcode 27)
+    runs-on: xcode-27
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode 27 toolchain
+        run: |
+          if [[ -d /Applications/Xcode_27.0.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.0.app
+          elif [[ -d /Applications/Xcode_27.1.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.1.app
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Cache ONNX Runtime vendor framework
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: Vendor/onnxruntime.xcframework
+          key: ${{ runner.os }}-onnxruntime-${{ hashFiles('scripts/setup-vendor.sh') }}
+
+      - name: Cache SwiftPM downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-swiftpm-xcode27-${{ hashFiles('Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-swiftpm-xcode27-
+
+      - name: Setup vendored ONNX Runtime
+        run: ./scripts/setup-vendor.sh
+
+      - name: Install ffmpeg for media verification
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            brew install ffmpeg
+          fi
+
+      - name: Run ASAN, TSAN, and Release bundle verification
+        run: ./scripts/ci-verify.sh --sanitizers
