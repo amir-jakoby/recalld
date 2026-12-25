@@ -32,11 +32,7 @@ public struct ThumbnailWriter: Sendable {
 /// Owned by the serialized chunk writer. Never let a mutable destination escape to another
 /// frame. VT propagates the source color attachments during the transfer.
 final class ThumbnailScaler {
-    private var session: VTPixelTransferSession?
-
-    deinit {
-        if let session { VTPixelTransferSessionInvalidate(session) }
-    }
+    private let transfer = PixelTransfer()
 
     func scaled(_ pixels: CVReadOnlyPixelBuffer) throws -> CGImage {
         let width = 480
@@ -46,16 +42,31 @@ final class ThumbnailScaler {
             format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                 || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         else { return try StillStore.resized(pixels.cgImage(), width: min(width, pixels.size.width)) }
+        // Memory-backed NV12 can transfer successfully yet render black during
+        // deferred YUV conversion without IOSurface support. Convert directly
+        // to thumbnail-sized RGB in that case and for odd heights (NV12 is even).
+        let destinationFormat = height.isMultiple(of: 2) && pixels.surfaceBacked ? format : kCVPixelFormatType_32BGRA
+        return try transfer.image(pixels, width: width, height: height, destinationFormat: destinationFormat)
+    }
+}
+
+extension CVReadOnlyPixelBuffer {
+    var surfaceBacked: Bool { withUnsafeBuffer { CVPixelBufferGetIOSurface($0) != nil } }
+}
+
+final class PixelTransfer {
+    private var session: VTPixelTransferSession?
+
+    deinit {
+        if let session { VTPixelTransferSessionInvalidate(session) }
+    }
+
+    func image(_ pixels: CVReadOnlyPixelBuffer, width: Int, height: Int, destinationFormat: OSType) throws -> CGImage {
         if session == nil {
             try VideoError.check(VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &session))
         }
         guard let session else { throw VideoError.missingSample }
-        // Memory-backed NV12 can transfer successfully yet render black during
-        // deferred YUV conversion without IOSurface support. Convert directly
-        // to thumbnail-sized RGB in that case and for odd heights (NV12 is even).
         var target: CVPixelBuffer?
-        let surfaceBacked = pixels.withUnsafeBuffer { CVPixelBufferGetIOSurface($0) != nil }
-        let destinationFormat = height.isMultiple(of: 2) && surfaceBacked ? format : kCVPixelFormatType_32BGRA
         try VideoError.check(CVPixelBufferCreate(nil, width, height, destinationFormat, nil, &target))
         guard let target else { throw VideoError.missingSample }
         try pixels.withUnsafeBuffer { source in

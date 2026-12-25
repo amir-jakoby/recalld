@@ -70,13 +70,18 @@ struct VideoTests {
                     }
                 }
             }
-            let preview = try scaler.scaled(CVReadOnlyPixelBuffer(pixels))
+            let source = CVReadOnlyPixelBuffer(pixels)
+            let preview = try scaler.scaled(source)
             #expect(preview.width == 480 && preview.height == height / 2)
-            let canvas = try StillStore.canvas(width: 480, height: preview.height)
-            canvas.draw(preview, in: CGRect(x: 0, y: 0, width: 480, height: preview.height))
-            let row = try #require(canvas.data).assumingMemoryBound(to: UInt8.self)
-            #expect(abs(Int(row[120 * 4]) - black) < 8)
-            #expect(abs(Int(row[360 * 4]) - white) < 8)
+            let original = try source.cgImage()
+            #expect(original.width == 960 && original.height == height)
+            for image in [preview, original] {
+                let canvas = try StillStore.canvas(width: image.width, height: image.height)
+                canvas.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+                let row = try #require(canvas.data).assumingMemoryBound(to: UInt8.self)
+                #expect(abs(Int(row[image.width / 4 * 4]) - black) < 8)
+                #expect(abs(Int(row[image.width * 3 / 4 * 4]) - white) < 8)
+            }
         }
     }
 

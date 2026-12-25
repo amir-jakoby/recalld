@@ -23,7 +23,16 @@ extension EncodedSample {
 
 extension CVReadOnlyPixelBuffer {
     public func cgImage() throws -> CGImage {
-        try withUnsafeBuffer { buffer in
+        // A memory-backed NV12 buffer can produce a lazy CGImage that fails
+        // when ImageIO encodes the still. Materialize its original-size RGB pixels.
+        let format = pixelFormatType.rawValue
+        if (format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) && !surfaceBacked
+        {
+            return try PixelTransfer().image(
+                self, width: size.width, height: size.height, destinationFormat: kCVPixelFormatType_32BGRA)
+        }
+        return try withUnsafeBuffer { buffer in
             var image: CGImage?
             try VideoError.check(VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image))
             guard let image else { throw ArchiveError.damaged }
