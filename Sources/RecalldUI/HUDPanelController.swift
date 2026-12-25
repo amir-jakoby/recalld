@@ -143,6 +143,8 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
         case "c": return .copy
         case "k": return .actions
         case "l": return .cycleLanguage
+        case "t": return .openTimeRange
+        case "g": return .openGoToTime
         case "1": return .source(.all)
         case "2": return .source(.screen)
         case "3": return .source(.meetings)
@@ -203,6 +205,28 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
         // An input method owns the keys while it composes.
         guard !content.isComposing else { return false }
         let held = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if content.isTimePanelOpen {
+            if held.isEmpty && Int(event.keyCode) == kVK_Escape {
+                model.closeTimePanel()
+                return true
+            }
+            if held.isEmpty && [kVK_Return, kVK_ANSI_KeypadEnter].contains(Int(event.keyCode)) {
+                content.commitTimePanel()
+                return true
+            }
+            if held == .command, let ch = event.characters(byApplyingModifiers: .command)?.lowercased() {
+                if ch == "t" {
+                    model.toggleTimePanel(.range)
+                    return true
+                }
+                if ch == "g" {
+                    model.toggleTimePanel(.jump)
+                    return true
+                }
+            }
+            // Let NSDatePicker and the quick-jump text field handle typing, arrows, and Tab natively.
+            return false
+        }
         if held == .command || held == [.command, .shift],
             let ch = event.characters(byApplyingModifiers: .command)
         {

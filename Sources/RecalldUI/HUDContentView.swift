@@ -526,6 +526,7 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         symbol: "arrow.up.left.and.arrow.down.right", tip: "Full screen (⌘⇧F)", look: .bare, pointSize: 12)
     private let modeChips = ChipGroup(
         titles: SearchMode.allCases.map(\.title), label: "Search mode", height: 26, padding: 9)
+    private let timeFilterBtn = TimeFilterButton()
     private let sourceChips = ChipGroup(
         titles: SourceFilter.allCases.map(\.title), label: "Source", height: 26, padding: 10)
     private let languageChips = ChipGroup(
@@ -544,7 +545,7 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
     // Screen-mode header (also used as minimal top bar in Full-Screen Inspect Mode)
     private let screenHeaderIcon = NSImageView()
     private let screenHeaderTitle = hudLabel(13, .medium, color: HUDTheme.primaryText)
-    private let screenHeaderTime = hudLabel(11.5, .medium, color: HUDTheme.secondaryText, digits: true)
+    private let screenHeaderTime = TimeStampButton()
     private let screenPlayBtn = HUDButton(
         symbol: "play.fill", tip: "Play/pause captured timeline", look: .quiet, pointSize: 11)
     private let screenRateBtn = HUDButton(title: "1×", tip: "Playback speed (1× / 2× / 4×)", look: .bare)
@@ -564,10 +565,14 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
     private let companionPaneHeader = PaneHeaderButton()
     let pipSwitcher = DualWindowPiPView()
 
-    // Floating status toast + ⌘K actions + timeline hover skimmer
+    // Floating status toast + ⌘K actions + Time range / Go to Time card + timeline hover skimmer
     private let toastPill = PillView(size: 10.5, lamp: true)
     private let actionList = ActionListView()
     private let palette = GlassCard(radius: 12, wash: HUDTheme.floating, solid: HUDTheme.elevated, interactive: true)
+    private let timePanelBackdrop = DismissBackdropView()
+    private let timePanelView = TimeNavigationView()
+    private let timePanelCard = GlassCard(
+        radius: 12, wash: HUDTheme.floating, solid: HUDTheme.elevated, interactive: true)
     private let skimCard = SkimCardView()
     private let skimmer = GlassCard(radius: 10, wash: HUDTheme.floating, solid: HUDTheme.elevated)
 
@@ -637,8 +642,9 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         shortClipsToggle.action = #selector(shortClipsToggled)
         shortClipsToggle.setAccessibilityLabel("Hide clips under 30 seconds")
 
-        screenHeaderTime.alignment = .right
         screenHeaderTitle.lineBreakMode = .byTruncatingMiddle
+        screenHeaderTime.setAccessibilityIdentifier("recalld.hud.jump-time")
+        timeFilterBtn.setAccessibilityIdentifier("recalld.hud.time-filter")
         screenPlayBtn.contentTintColor = HUDTheme.primaryText
         screenPlayBtn.setAccessibilityIdentifier("recalld.hud.screen-play")
         screenRateBtn.attributedTitle = NSAttributedString(
@@ -676,20 +682,24 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
 
         palette.stage.addSubview(actionList)
         palette.isHidden = true
+        timePanelCard.stage.addSubview(timePanelView)
+        timePanelBackdrop.isHidden = true
+        timePanelCard.isHidden = true
         skimmer.stage.addSubview(skimCard)
         skimmer.isHidden = true
 
         addSubview(shell)
         let views: [NSView] = [
             topBarBg, railBg, workspaceBg,
-            sidebarToggle, lens, field, clear, actionsBtn, fullScreenBtn, modeChips, sourceChips, languageChips,
+            sidebarToggle, lens, field, clear, actionsBtn, fullScreenBtn,
+            modeChips, timeFilterBtn, sourceChips, languageChips,
             listScroll, emptyIcon, empty, shortClipsLabel, shortClipsCount, shortClipsToggle,
             meetingBar, screenHeaderIcon, screenHeaderTitle, screenHeaderTime, screenVisualSourceChips,
             screenPlayBtn, screenRateBtn,
             zoomOutBtn, zoomResetBtn, zoomInBtn, screenTextBtn, screenCopyBtn, exitFullScreenBtn,
             frameView, companionFrameView, primaryPaneHeader, companionPaneHeader, inspector, player, timeline,
             topBarRule, railRule, railFooterRule, splitRule, stageRule, companionRule, screenHeaderRule, timelineRule,
-            pipSwitcher, toastPill, skimmer, palette,
+            pipSwitcher, toastPill, skimmer, timePanelBackdrop, timePanelCard, palette,
         ]
         for view in views { shell.stage.addSubview(view) }
 
@@ -749,6 +759,14 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             self?.model.copyCroppedText(image: img, normalizedRect: rect)
         }
         modeChips.onSelect = { [weak self] in self?.model.setMode(SearchMode.allCases[$0]) }
+        timeFilterBtn.onOpen = { [weak self] in self?.model.toggleTimePanel(.range) }
+        timeFilterBtn.onClear = { [weak self] in self?.model.setTimeRange(.any) }
+        screenHeaderTime.onClick = { [weak self] in self?.model.toggleTimePanel(.jump) }
+        timePanelBackdrop.onDismiss = { [weak self] in self?.model.closeTimePanel() }
+        timePanelView.onModeChange = { [weak self] in self?.model.openTimePanel($0) }
+        timePanelView.onSelectRange = { [weak self] in self?.model.setTimeRange($0) }
+        timePanelView.onJumpToTime = { [weak self] in self?.model.jumpToSpecificTime($0) }
+        timePanelView.onClose = { [weak self] in self?.model.closeTimePanel() }
         sourceChips.onSelect = { [weak self] in self?.model.setSource(SourceFilter.allCases[$0]) }
         languageChips.onSelect = { [weak self] in self?.model.setLanguage(LanguageFilter.allCases[$0]) }
         frameView.onLineClick = { [weak self] in self?.model.selectLine($0) }
@@ -790,6 +808,7 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         timeline.onJump = { [weak self] in self?.model.jump(toTime: $0) }
         timeline.onVisibleRange = { [weak self] in self?.model.timelineVisible($0) }
         timeline.onSkim = { [weak self] in self?.model.skim(to: $0?.timeMS) }
+        timeline.onPlayheadBadgeClick = { [weak self] in self?.model.toggleTimePanel(.jump) }
         clear.onClick = { [weak self] in
             self?.model.setQuery("")
             self?.focusField()
@@ -835,8 +854,9 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
     func applyTheme() {
         let typing = field.currentEditor() != nil
         var moved = false
-        for card in [shell, palette, skimmer] { moved = card.applyTheme() || moved }
+        for card in [shell, palette, timePanelCard, skimmer] { moved = card.applyTheme() || moved }
         if moved, typing { focusField() }
+        timePanelView.applyTheme()
         effectiveAppearance.performAsCurrentDrawingAppearance {
             topBarBg.layer?.backgroundColor = HUDTheme.shellSolid.cgColor
             railBg.layer?.backgroundColor = HUDTheme.sidebar.cgColor
@@ -880,7 +900,7 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         if model.isFullScreen {
             for view: NSView in [
                 topBarBg, topBarRule, sidebarToggle, lens, field, clear, actionsBtn, fullScreenBtn,
-                modeChips, sourceChips, languageChips, railBg, railRule, listScroll, emptyIcon, empty,
+                modeChips, timeFilterBtn, sourceChips, languageChips, railBg, railRule, listScroll, emptyIcon, empty,
                 railFooterRule, shortClipsLabel, shortClipsCount, shortClipsToggle,
                 meetingBar, player, inspector, splitRule, stageRule,
             ] {
@@ -923,13 +943,15 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             palette.frame = CGRect(
                 x: ((w - size.width) / 2).rounded(), y: hdrH + 32, width: size.width, height: size.height)
             actionList.frame = palette.bounds
+            layoutTimePanel(in: CGRect(x: 0, y: hdrH, width: w, height: max(0, timelineRule.frame.minY - hdrH)))
             layoutSkimmer()
             return
         }
 
         // Restore normal studio chrome when not in full screen.
         for view: NSView in [
-            topBarBg, topBarRule, sidebarToggle, lens, field, actionsBtn, fullScreenBtn, sourceChips, languageChips,
+            topBarBg, topBarRule, sidebarToggle, lens, field, actionsBtn, fullScreenBtn,
+            timeFilterBtn, sourceChips, languageChips,
         ] {
             view.isHidden = false
         }
@@ -951,6 +973,9 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             chips.frame = CGRect(x: right - cw, y: (topH - 26) / 2, width: cw, height: 26)
             right -= cw + 8
         }
+        let timeW = timeFilterBtn.fittingWidth
+        timeFilterBtn.frame = CGRect(x: right - timeW, y: (topH - 26) / 2, width: timeW, height: 26)
+        right -= timeW + 8
         let showMode = !model.query.isEmpty
         modeChips.isHidden = !showMode
         if showMode {
@@ -1094,7 +1119,29 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             x: (contentRect.midX - size.width / 2).rounded(), y: (contentRect.minY + 32).rounded(),
             width: size.width, height: size.height)
         actionList.frame = palette.bounds
+        layoutTimePanel(in: contentRect)
         layoutSkimmer()
+    }
+
+    private func layoutTimePanel(in contentRect: CGRect) {
+        guard !timePanelCard.isHidden else { return }
+        timePanelBackdrop.frame = bounds
+        let size = timePanelView.preferredSize
+        let y: CGFloat
+        let x: CGFloat
+        if model.isFullScreen {
+            y = Self.fullScreenBarHeight + 8
+            x = min(bounds.width - size.width - 12, max(12, ((bounds.width - size.width) / 2).rounded()))
+        } else if model.timePanelMode == .jump {
+            y = Self.topBarHeight + 10
+            x = min(bounds.width - size.width - 12, max(12, (contentRect.midX - size.width / 2).rounded()))
+        } else {
+            y = Self.topBarHeight + 6
+            let preferredX = timeFilterBtn.frame.maxX - size.width
+            x = min(bounds.width - size.width - 12, max(12, preferredX.rounded()))
+        }
+        timePanelCard.frame = CGRect(x: x, y: y, width: size.width, height: size.height)
+        timePanelView.frame = timePanelCard.bounds
     }
 
     /// Gives the screenshot 100% of the stage height by default (zero dead space or noisy OCR
@@ -1225,12 +1272,12 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             screenVisualSourceChips.frame = CGRect(x: right - cw, y: bar.minY + 8, width: cw, height: 22)
             right = screenVisualSourceChips.frame.minX - 10
         }
-        let stampW = screenHeaderTime.stringValue.isEmpty ? 0 : screenHeaderTime.textWidth + 2
-        screenHeaderTime.frame = CGRect(x: right - stampW, y: bar.minY + 11, width: stampW, height: 16)
+        let stampW = screenHeaderTime.fittingWidth
+        screenHeaderTime.frame = CGRect(x: right - stampW, y: bar.minY + 7, width: stampW, height: 24)
         screenHeaderIcon.frame = CGRect(x: bar.minX + 16, y: bar.minY + 11, width: 16, height: 16)
         let left = screenHeaderIcon.isHidden ? bar.minX + 16 : screenHeaderIcon.frame.maxX + 8
         screenHeaderTitle.frame = CGRect(
-            x: left, y: bar.minY + 10, width: max(0, screenHeaderTime.frame.minX - 12 - left), height: 18)
+            x: left, y: bar.minY + 10, width: max(0, screenHeaderTime.frame.minX - 10 - left), height: 18)
     }
 
     private func updateCopyButtonTitle(hasLiveSelection: Bool) {
@@ -1312,13 +1359,22 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         timeline.magnify(with: event)
     }
 
-    // MARK: Search field
+    // MARK: Search field & Time panel
+
+    var isTimePanelOpen: Bool { model.timePanelMode != nil }
+
+    func commitTimePanel() {
+        timePanelView.commitActiveMode()
+    }
 
     var fieldHasSelection: Bool {
         (field.currentEditor()?.selectedRange.length ?? 0) > 0 || inspector.hasTextSelection
             || frameView.hasLiveTextSelection
     }
-    var isComposing: Bool { (field.currentEditor() as? NSTextView)?.hasMarkedText() ?? false }
+    var isComposing: Bool {
+        (field.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
+            || (timePanelView.jumpInput.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
+    }
 
     func focusField() {
         window?.makeFirstResponder(field)
@@ -1422,6 +1478,11 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             modeChips.selected = SearchMode.allCases.firstIndex(of: model.mode) ?? 0
             sourceChips.selected = SourceFilter.allCases.firstIndex(of: model.source) ?? 0
             languageChips.selected = LanguageFilter.allCases.firstIndex(of: model.language) ?? 0
+            timeFilterBtn.configure(
+                title: model.timeRange.shortLabel(nowMS: model.now()),
+                isActive: model.timeRange.isActive, isOpen: model.timePanelMode != nil)
+            timeline.highlightedRange = model.resolvedTimeRange
+            needsLayout = true
         }
         if change.contains(.results) {
             rebuildRailRows()
@@ -1525,6 +1586,26 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             palette.isHidden = model.actions == nil
             needsLayout = true
         }
+        if change.contains(.timePanel) {
+            timeFilterBtn.configure(
+                title: model.timeRange.shortLabel(nowMS: model.now()),
+                isActive: model.timeRange.isActive, isOpen: model.timePanelMode != nil)
+            if let mode = model.timePanelMode {
+                timePanelView.configure(
+                    mode: mode, activeRange: model.timeRange, playheadMS: model.playheadMS, nowMS: model.now(),
+                    archiveBounds: model.timeline?.bounds)
+                timePanelBackdrop.isHidden = false
+                timePanelCard.isHidden = false
+                needsLayout = true
+                layoutSubtreeIfNeeded()
+                timePanelView.focusPrimaryControl()
+            } else {
+                timePanelBackdrop.isHidden = true
+                timePanelCard.isHidden = true
+                focusField()
+                needsLayout = true
+            }
+        }
     }
 
     private func renderDualPaneCaptions() {
@@ -1593,10 +1674,14 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         empty.isHidden = !none || model.sidebarCollapsed
         emptyIcon.isHidden = !none || model.sidebarCollapsed
         if none {
+            let rangeHint =
+                model.timeRange.isActive
+                ? "No results in \(model.timeRange.shortLabel(nowMS: model.now()))" : nil
             empty.stringValue =
                 model.searchFailed
                 ? "Search is unavailable"
-                : (searching ? "No matches. Press ⇥ to switch mode." : "Nothing recorded yet")
+                : (rangeHint
+                    ?? (searching ? "No matches. Press ⇥ to switch mode." : "Nothing recorded yet"))
             let symbol =
                 model.searchFailed ? "exclamationmark.triangle" : (searching ? "text.magnifyingglass" : "clock")
             emptyIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?

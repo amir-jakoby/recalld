@@ -27,7 +27,12 @@ public struct DetachedCapture: HUDCaptureControlling {
 public enum HUDKey: Equatable, Sendable {
     case up, down, left, right, tab, space, enter, escape
     case copy, open, actions, cycleLanguage, toggleSidebar, toggleFullScreen
+    case openTimeRange, openGoToTime
     case source(SourceFilter)
+}
+
+public enum HUDTimePanelMode: Equatable, Sendable {
+    case range, jump
 }
 
 public enum HUDAction: Sendable, Equatable, CaseIterable {
@@ -57,7 +62,8 @@ public struct HUDChange: OptionSet, Sendable {
     public static let actions = HUDChange(rawValue: 1 << 11)
     public static let skim = HUDChange(rawValue: 1 << 12)
     public static let layout = HUDChange(rawValue: 1 << 13)
-    public static let all = HUDChange(rawValue: (1 << 14) - 1)
+    public static let timePanel = HUDChange(rawValue: 1 << 14)
+    public static let all = HUDChange(rawValue: (1 << 15) - 1)
 }
 
 /// What the pointer hovers over on the timeline. It describes the moment a click would open.
@@ -110,6 +116,8 @@ public final class HUDViewModel {
     public private(set) var mode = SearchMode.substring
     public private(set) var source = SourceFilter.all
     public private(set) var language = LanguageFilter.all
+    public private(set) var timeRange = TimeRangeFilter.any
+    public private(set) var timePanelMode: HUDTimePanelMode?
     public private(set) var results: [HUDResult] = []
     public private(set) var selectedResult: Int?
     public private(set) var isSearching = false
@@ -222,6 +230,8 @@ public final class HUDViewModel {
     public func activate() {
         closeMeeting()
         actions = nil
+        timePanelMode = nil
+        timeRange = .any
         browsing = false
         isFullScreen = false
         query = ""
@@ -260,6 +270,7 @@ public final class HUDViewModel {
         toastTask?.cancel()
         toast = nil
         actions = nil
+        timePanelMode = nil
         isFullScreen = false
     }
 
@@ -327,6 +338,82 @@ public final class HUDViewModel {
         language = next
         runSearch()
         notify(.filters)
+    }
+
+    public var resolvedTimeRange: ClosedRange<Int64>? {
+        timeRange.resolvedBounds(nowMS: now())
+    }
+
+    public func openTimePanel(_ mode: HUDTimePanelMode) {
+        if actions != nil {
+            actions = nil
+            notify(.actions)
+        }
+        guard timePanelMode != mode else { return }
+        timePanelMode = mode
+        notify(.timePanel)
+    }
+
+    public func closeTimePanel() {
+        guard timePanelMode != nil else { return }
+        timePanelMode = nil
+        notify(.timePanel)
+    }
+
+    public func toggleTimePanel(_ mode: HUDTimePanelMode) {
+        if timePanelMode == mode {
+            closeTimePanel()
+        } else {
+            openTimePanel(mode)
+        }
+    }
+
+    /// Narrows (or resets) the duration window for search results, recent clips, and timeline framing.
+    public func setTimeRange(_ next: TimeRangeFilter) {
+        let wasPanelOpen = timePanelMode != nil
+        timePanelMode = nil
+        guard next != timeRange else {
+            if wasPanelOpen { notify(.timePanel) }
+            return
+        }
+        timeRange = next
+        if let bounds = resolvedTimeRange {
+            let spanSeconds = Double(max(60_000, bounds.upperBound - bounds.lowerBound)) / 1000.0
+            timelineSpan = min(4.5 * 86_400, max(60, spanSeconds * 1.15))
+        } else {
+            timelineSpan = nil
+        }
+        runSearch()
+        var changes: HUDChange = [.filters, .timeline]
+        if wasPanelOpen { changes.insert(.timePanel) }
+        notify(changes)
+    }
+
+    /// Jumps the playhead and viewer directly to a specific historical date/time.
+    public func jumpToSpecificTime(_ timeMS: Int64) {
+        let wasPanelOpen = timePanelMode != nil
+        timePanelMode = nil
+        stopScreenPlayback()
+        var changes: HUDChange = [.playhead]
+        if wasPanelOpen { changes.insert(.timePanel) }
+        // If the target time lies outside an active narrowed duration, lift the duration filter
+        // so the sidebar and timeline stay coherent with where the user asked to look.
+        if let bounds = resolvedTimeRange, !bounds.contains(timeMS) {
+            timeRange = .any
+            timelineSpan = nil
+            runSearch()
+            changes.formUnion([.filters, .timeline])
+        }
+        if let open = meeting, !(open.startMS...open.endMS).contains(timeMS) {
+            closeMeeting()
+        }
+        jump(toTime: timeMS)
+        if meeting == nil, source != .screen, let hit = timeline?.meeting(at: timeMS, nowMS: now()) {
+            openMeeting(hit.id, chunkID: nil, timeMS: timeMS)
+        }
+        let nowDate = Date(timeIntervalSince1970: Double(now()) / 1000)
+        showToast("Jumped to \(HUDTheme.stamp(timeMS, now: nowDate))", succeeded: true)
+        notify(changes)
     }
 
     /// Returns true for recent meeting clips shorter than 30 seconds when short-clip hiding is enabled.
@@ -550,7 +637,8 @@ public final class HUDViewModel {
         searchTicket = ticket
         searchTask?.cancel()
         moreTask?.cancel()
-        let request = SearchRequest(query: query, mode: mode, source: source, language: language)
+        let request = SearchRequest(
+            query: query, mode: mode, source: source, language: language, timeRange: resolvedTimeRange)
         matcher = QueryMatcher(query, mode: mode)
         // Highlights on the frame already showing follow the query at once.
         refreshOverlay()
@@ -559,7 +647,10 @@ public final class HUDViewModel {
             let outcome: Result<SearchPage, any Error>
             do {
                 if request.query.allSatisfy(\.isWhitespace) {
-                    outcome = .success(SearchPage(results: try await data.recent(source: request.source, limit: 40)))
+                    outcome = .success(
+                        SearchPage(
+                            results: try await data.recent(
+                                source: request.source, timeRange: request.timeRange, limit: 40)))
                 } else {
                     outcome = .success(try await data.search(request, cursor: nil))
                 }
@@ -582,6 +673,13 @@ public final class HUDViewModel {
         // the list fills in, the viewer stays where the user put it.
         if navigationTicket < ticket, !results.isEmpty {
             select(visibleResultIndices.first ?? 0)
+        } else if navigationTicket < ticket, results.isEmpty, let bounds = resolvedTimeRange,
+            !bounds.contains(playheadMS)
+        {
+            // Even when a narrowed duration has no matching rail items, center the timeline on it.
+            playheadAnimated = true
+            playheadMS = bounds.upperBound
+            notify(.playhead)
         } else if !results.isEmpty {
             selectedResult = matchingResultIndex(
                 for: playheadMS, momentID: currentMoment?.id, meetingID: meeting?.id)
@@ -618,7 +716,8 @@ public final class HUDViewModel {
     private func loadMore() {
         guard let cursor = nextCursor, moreTask == nil else { return }
         let ticket = searchTicket
-        let request = SearchRequest(query: query, mode: mode, source: source, language: language)
+        let request = SearchRequest(
+            query: query, mode: mode, source: source, language: language, timeRange: resolvedTimeRange)
         moreTask = Task { [weak self, data] in
             let page = try? await data.search(request, cursor: cursor)
             guard let self else { return }
@@ -1280,6 +1379,10 @@ public final class HUDViewModel {
     }
 
     public func toggleActions() {
+        if timePanelMode != nil {
+            timePanelMode = nil
+            notify(.timePanel)
+        }
         if actions != nil {
             actions = nil
         } else {
@@ -1851,11 +1954,17 @@ public final class HUDViewModel {
             copy()
         case .open: openSelection()
         case .escape:
-            if isFullScreen {
+            if timePanelMode != nil {
+                closeTimePanel()
+            } else if isFullScreen {
                 setFullScreen(false)
             } else {
                 onDismiss?(true)
             }
+        case .openTimeRange:
+            toggleTimePanel(.range)
+        case .openGoToTime:
+            toggleTimePanel(.jump)
         case .source(let filter): setSource(filter)
         case .cycleLanguage:
             let all = LanguageFilter.allCases

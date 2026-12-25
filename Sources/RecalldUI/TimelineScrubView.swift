@@ -255,6 +255,14 @@ public final class TimelineScrubView: NSView {
     public var onScrub: ((_ timeMS: Int64, _ direction: Int) -> Void)?
     public var onJump: ((Int64) -> Void)?
     public var onSkim: ((Skim?) -> Void)?
+    /// Fired when the user clicks the center playhead timecode badge ("Go to Time…").
+    public var onPlayheadBadgeClick: (() -> Void)?
+    /// When narrowed by a HUD time filter, dims outside the range and brackets its edges.
+    public var highlightedRange: ClosedRange<Int64>? {
+        didSet {
+            if highlightedRange != oldValue { needsDisplay = true }
+        }
+    }
     /// Where the pointer really is. The ghost stops at the ends of the archive, the pointer does not.
     private var pointerX: Double?
     public private(set) var skim: Skim? {
@@ -602,7 +610,16 @@ public final class TimelineScrubView: NSView {
     }
 
     public override func mouseDown(with event: NSEvent) {
-        dragOrigin = convert(event.locationInWindow, from: nil).x
+        let point = convert(event.locationInWindow, from: nil)
+        let now = nowMS()
+        let currentCaption = caption(gap: data?.gap(at: Int64(layout.centerMS), nowMS: now))
+        if currentCaption.bubble.insetBy(dx: -4, dy: -2).contains(point) {
+            dragOrigin = nil
+            dragged = false
+            onPlayheadBadgeClick?()
+            return
+        }
+        dragOrigin = point.x
         dragged = false
     }
 
@@ -765,10 +782,41 @@ public final class TimelineScrubView: NSView {
             drawSegments(context, lane: lane, data: data)
             drawMeetings(context, lane: lane, data: data, now: now)
         }
+        if let highlightedRange {
+            drawHighlightedRange(context, lane: lane, range: highlightedRange)
+        }
         if zoomVisual > 0.01 {
             drawZoomLens(context, lane: lane, avoiding: caption.bubble)
         }
         drawPlayhead(context, lane: lane, caption: caption)
+    }
+
+    /// Visually brackets an active narrowed duration on the timeline strip and gently dims
+    /// moments outside it so the filtered span is obvious at a glance.
+    private func drawHighlightedRange(_ context: CGContext, lane: CGRect, range: ClosedRange<Int64>) {
+        let x0 = layout.x(forTimeMS: range.lowerBound)
+        let x1 = layout.x(forTimeMS: range.upperBound)
+        let leftEdge = max(lane.minX, min(lane.maxX, x0))
+        let rightEdge = max(lane.minX, min(lane.maxX, x1))
+
+        context.setFillColor(HUDTheme.shellSolid.withAlphaComponent(0.55).cgColor)
+        if leftEdge > lane.minX {
+            context.fill([CGRect(x: lane.minX, y: lane.minY, width: leftEdge - lane.minX, height: lane.height)])
+        }
+        if rightEdge < lane.maxX {
+            context.fill([CGRect(x: rightEdge, y: lane.minY, width: lane.maxX - rightEdge, height: lane.height)])
+        }
+        if rightEdge > leftEdge {
+            context.setFillColor(HUDTheme.accent.withAlphaComponent(0.65).cgColor)
+            context.fill([CGRect(x: leftEdge, y: lane.minY, width: rightEdge - leftEdge, height: 2)])
+        }
+        context.setFillColor(HUDTheme.accent.withAlphaComponent(0.85).cgColor)
+        if x0 >= lane.minX && x0 <= lane.maxX {
+            context.fill([CGRect(x: x0.rounded() - 0.75, y: lane.minY - 2, width: 1.5, height: lane.height + 4)])
+        }
+        if x1 >= lane.minX && x1 <= lane.maxX {
+            context.fill([CGRect(x: x1.rounded() - 0.75, y: lane.minY - 2, width: 1.5, height: lane.height + 4)])
+        }
     }
 
     /// Optical vernier ruler: minor ticks grow smoothly in height and opacity as you zoom in,
