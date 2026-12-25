@@ -86,6 +86,7 @@ final class CaptureMenu: NSObject, ObservableObject {
                 try await capture.setMeetingLanguage(saved.meetingLanguage)
                 try await capture.setIndexWhilePaused(saved.indexWhilePaused)
                 try await capture.setAutoTranscribeDuringCalls(saved.autoTranscribeDuringCalls)
+                try await capture.setExcludePrivateBrowsing(saved.excludePrivateBrowsing)
                 try await capture.prepare()
                 if saved.captureEnabled && saved.onboardingDismissed && CGPreflightScreenCaptureAccess() {
                     try await capture.start()
@@ -131,6 +132,11 @@ final class CaptureMenu: NSObject, ObservableObject {
                     try await capture?.setAutoTranscribeDuringCalls(new.autoTranscribeDuringCalls)
                     await refreshHealth()
                 } catch { health.lastError = "auto_transcribe_toggle_failed" }
+            }
+        }
+        if new.excludePrivateBrowsing != old.excludePrivateBrowsing {
+            Task {
+                try? await capture?.setExcludePrivateBrowsing(new.excludePrivateBrowsing)
             }
         }
         if new.mediaBudgetGB != old.mediaBudgetGB { Task { await refreshStatistics() } }

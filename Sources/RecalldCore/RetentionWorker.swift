@@ -4,10 +4,28 @@ import GRDB
 public struct RetentionWorker: Sendable {
     public enum Guard: Sendable { case normal, stopGrowing, pauseVisual }
     public static let gib: Int64 = 1 << 30
+    /// Under `.stopGrowing` (`5–20 GiB` free), protect recent recordings up to this floor so disk
+    /// pressure caused by other apps never wipes a small Recalld archive down to zero.
+    public static let minProtectedMediaBytes: Int64 = 2 * gib
     public static func policy(freeBytes: Int64) -> Guard {
         if freeBytes < 5 * gib { return .pauseVisual }
         if freeBytes < 20 * gib { return .stopGrowing }
         return .normal
+    }
+
+    public static func targetMediaBytes(used: Int64, budget: Int64, freeBytes: Int64) -> Int64 {
+        let clampedFree = max(0, freeBytes)
+        switch policy(freeBytes: clampedFree) {
+        case .normal:
+            return budget
+        case .stopGrowing:
+            let deficit = max(0, 20 * gib - clampedFree)
+            let floor = min(budget, minProtectedMediaBytes)
+            return min(budget, max(floor, used - deficit))
+        case .pauseVisual:
+            let deficit = max(0, 5 * gib - clampedFree)
+            return min(budget, max(0, used - deficit))
+        }
     }
 
     private let store: DatabaseStore
@@ -46,7 +64,7 @@ public struct RetentionWorker: Sendable {
                          + coalesce((SELECT sum(byte_size) FROM audio_segments WHERE status!='pruned'),0)
                     """) ?? 0
         }
-        let target = min(budget, max(0, used - max(0, 20 * Self.gib - max(0, freeBytes))))
+        let target = Self.targetMediaBytes(used: used, budget: budget, freeBytes: freeBytes)
         for table in ["media_chunks", "audio_segments"] {
             let audio = table == "audio_segments"
             while true {

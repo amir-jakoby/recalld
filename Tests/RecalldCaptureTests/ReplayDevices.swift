@@ -54,9 +54,10 @@ final class ReplayClock: CaptureEnvironment {
 
 final class ReplayAX: AXInspecting {
     let reads = Mutex(0)
+    let snapshot = Mutex<AXSnapshot?>(nil)
     func read(pid: pid_t) async -> AXSnapshot? {
         reads.withLock { $0 += 1 }
-        return AXSnapshot(text: "Focused fixture text")
+        return snapshot.withLock { $0 } ?? AXSnapshot(text: "Focused fixture text")
     }
     func cancel() {}
 }

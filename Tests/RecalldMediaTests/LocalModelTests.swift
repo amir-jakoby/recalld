@@ -146,7 +146,7 @@ struct LocalModelTests {
             "Opt-in full WhisperKit inference"))
     func localWhisperSpeech() async throws {
         guard let root, ProcessInfo.processInfo.environment["RECALLD_TEST_COREML"] == "1" else { return }
-        let paths = RecalldPaths(home: try RecalldPaths.resolve().home.appending(path: UUID().uuidString))
+        let paths = RecalldPaths(home: RecalldPaths.testScratch())
         try paths.prepare()
         let worker = BilingualWhisperTranscriber(
             paths: paths, models: LocalModels(root: root.appending(path: "models")),

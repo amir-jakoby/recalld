@@ -11,7 +11,7 @@ struct CoreTests {
     let paths: RecalldPaths
     let store: DatabaseStore
     init() throws {
-        paths = try RecalldPaths(home: RecalldPaths.resolve().home.appending(path: UUID().uuidString))
+        paths = RecalldPaths(home: RecalldPaths.testScratch())
         store = try DatabaseStore(paths, readOnly: false)
     }
 
@@ -202,9 +202,91 @@ struct CoreTests {
         #expect(try store.thumbs?.queue.read { try Int.fetchOne($0, sql: "SELECT count(*) FROM thumbnails") } == 0)
         #expect(!FileManager.default.fileExists(atPath: paths.media.appending(path: "terminal.heic").path))
         #expect(FileManager.default.fileExists(atPath: audio.path))
+        // Under .stopGrowing (5–20 GiB free), small archives under the 2 GiB protected floor stay intact.
         #expect(try worker.run(freeBytes: 19 * RetentionWorker.gib) == .stopGrowing)
-        #expect(!FileManager.default.fileExists(atPath: audio.path))
+        #expect(FileManager.default.fileExists(atPath: audio.path))
+        // Under .pauseVisual (< 5 GiB free), emergency eviction reclaims disk down to 0 and logs a low_disk gap.
         #expect(try worker.run(freeBytes: 4 * RetentionWorker.gib) == .pauseVisual)
+        #expect(!FileManager.default.fileExists(atPath: audio.path))
         #expect(try store.pool.read { try String.fetchOne($0, sql: "SELECT reason FROM capture_gaps") } == "low_disk")
+    }
+
+    @Test func stopGrowingProtectsSmallArchiveAndTrimsLargeArchiveAboveFloor() {
+        let gib = RetentionWorker.gib
+        // 18 GiB free with only 437 MiB used on a 40 GiB budget must never clamp target to 0.
+        let smallUsed: Int64 = 437 * (1 << 20)
+        #expect(
+            RetentionWorker.targetMediaBytes(used: smallUsed, budget: 40 * gib, freeBytes: 18 * gib)
+                == RetentionWorker.minProtectedMediaBytes)
+        // 18 GiB free with 15 GiB used trims the oldest 2 GiB while keeping 13 GiB intact.
+        #expect(
+            RetentionWorker.targetMediaBytes(used: 15 * gib, budget: 40 * gib, freeBytes: 18 * gib)
+                == 13 * gib)
+        // Emergency < 5 GiB free reclaims aggressively down to 0 for small archives.
+        #expect(RetentionWorker.targetMediaBytes(used: smallUsed, budget: 40 * gib, freeBytes: 4 * gib) == 0)
+        // >= 20 GiB free enforces only the configured budget.
+        #expect(RetentionWorker.targetMediaBytes(used: 50 * gib, budget: 40 * gib, freeBytes: 25 * gib) == 40 * gib)
+    }
+
+    @Test func privateBrowsingDetectorCoversDiaChromeSafariAndCommonBrowsersWithoutFalsePositives() {
+        // Positive window-title matches across common macOS browsers + Dia
+        let positives: [(String, String)] = [
+            ("company.thebrowser.dia", "Incognito"),
+            ("company.thebrowser.dia", "Banking — Incognito"),
+            ("company.thebrowser.dia", "New Incognito Window"),
+            ("company.thebrowser.Browser", "Docs (Incognito)"),
+            ("com.google.Chrome", "New Incognito Tab"),
+            ("com.google.Chrome", "Portal - Google Chrome - Incognito"),
+            ("com.google.Chrome.canary", "Search (Incognito)"),
+            ("com.apple.Safari", "Private Browsing — Start Page"),
+            ("com.apple.Safari", "Bank — Private Browsing"),
+            ("com.apple.Safari", "דף פתיחה — גלישה פרטית"),
+            ("com.brave.Browser", "Account - Brave - Private"),
+            ("com.microsoft.edgemac", "Portal - [InPrivate]"),
+            ("org.mozilla.firefox", "Docs — Mozilla Firefox (Private Browsing)"),
+            ("app.zen-browser.zen", "Inbox — Private Browsing"),
+            ("ai.perplexity.comet", "Research (Incognito)"),
+            ("com.vivaldi.Vivaldi", "News - Private"),
+            ("com.operasoftware.Opera", "Page (Private)"),
+            ("com.kagi.kagimacOS", "Search — Private Browsing"),
+        ]
+        for (bundle, title) in positives {
+            #expect(
+                PrivateBrowsingDetector.isPrivateWindowTitle(bundleID: bundle, title: title),
+                "Expected \(bundle) title '\(title)' to be detected as private")
+            #expect(CaptureExclusions(excludePrivateBrowsing: true).excludes(bundle: bundle, title: title))
+            #expect(!CaptureExclusions(excludePrivateBrowsing: false).excludes(bundle: bundle, title: title))
+        }
+
+        // Negative false-positive guards: normal browser tabs mentioning "incognito"/"private" & non-browser apps
+        let negatives: [(String, String)] = [
+            ("company.thebrowser.dia", "GitHub · Add incognito detection to Recalld"),
+            ("com.google.Chrome", "Private repositories - GitHub - Google Chrome"),
+            ("com.apple.Safari", "How incognito mode works"),
+            ("com.apple.Terminal", "vim PrivateBrowsingDetector.swift — Incognito"),
+            ("com.apple.dt.Xcode", "Incognito (Private Browsing)"),
+            ("com.tinyspeck.slackmacgap", "#private-channel - Incognito"),
+        ]
+        for (bundle, title) in negatives {
+            #expect(
+                !PrivateBrowsingDetector.isPrivateWindowTitle(bundleID: bundle, title: title),
+                "Did not expect \(bundle) title '\(title)' to be treated as private")
+        }
+
+        // AX chrome badge & identifier checks (Dia, Chrome, Safari, Edge)
+        #expect(PrivateBrowsingDetector.isPrivateChromeElement(role: "AXButton", title: "Incognito"))
+        #expect(
+            PrivateBrowsingDetector.isPrivateChromeElement(
+                role: "AXButton", identifier: "IncognitoProfileIndicator", title: ""))
+        #expect(PrivateBrowsingDetector.isPrivateChromeElement(role: "AXButton", description: "Incognito (2)"))
+        #expect(PrivateBrowsingDetector.isPrivateChromeElement(role: "AXStaticText", value: "Private"))
+        #expect(PrivateBrowsingDetector.isPrivateChromeElement(role: "AXButton", help: "You're browsing in Incognito"))
+        #expect(PrivateBrowsingDetector.isPrivateChromeElement(role: "AXButton", title: "InPrivate"))
+        // Must ignore "New Incognito Window" / "New Private Window" menu/toolbar actions on normal windows!
+        #expect(!PrivateBrowsingDetector.isPrivateChromeElement(role: "AXButton", title: "New Incognito Window"))
+        #expect(
+            !PrivateBrowsingDetector.isPrivateChromeElement(
+                role: "AXButton", identifier: "newIncognitoWindow", help: "Create a new incognito window"))
+        #expect(!PrivateBrowsingDetector.isPrivateChromeElement(role: "AXButton", title: "Switch to Private"))
     }
 }

@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/amir-jakoby/recalld/releases/latest"><img src="https://img.shields.io/github/v/release/amir-jakoby/recalld?style=flat-square&label=Release&color=0a84ff" alt="Latest Release" /></a>
   <a href="https://github.com/amir-jakoby/recalld/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/amir-jakoby/recalld/ci.yml?branch=main&style=flat-square&label=CI" alt="CI status" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache-2.0 License" /></a>
   <img src="https://img.shields.io/badge/macOS-27%2B%20Apple%20Silicon-black?style=flat-square&logo=apple" alt="macOS 27+ Apple Silicon" />
@@ -17,11 +18,12 @@
 </p>
 
 <p align="center">
+  <a href="#install">Install</a> &bull;
+  <a href="#option-3-install-with-your-coding-agent">Agent Prompt</a> &bull;
   <a href="#60-second-demo-zero-permissions">60s Demo</a> &bull;
   <a href="#why-recalld">Why Recalld</a> &bull;
   <a href="#mcp-for-claude-code-codex--cursor">MCP Setup</a> &bull;
   <a href="#privacy--threat-model">Privacy</a> &bull;
-  <a href="#architecture">Architecture</a> &bull;
   <a href="#build--install-from-source">Build</a>
 </p>
 
@@ -60,6 +62,66 @@ Most screen-memory tools wrap Electron, phone home to cloud APIs, break on code 
     </td>
   </tr>
 </table>
+
+---
+
+## Install
+
+### Option 1: Homebrew (Recommended)
+
+Installs the Apple Developer ID signed & notarized `/Applications/Recalld.app` and puts the `recalld` CLI & stdio MCP server on your `PATH`:
+
+```bash
+brew install --cask amir-jakoby/tap/recalld
+open /Applications/Recalld.app
+```
+
+Upgrade anytime with `brew upgrade --cask recalld`.
+
+### Option 2: Download the Signed & Notarized macOS DMG
+
+Every GitHub release ships a **Developer ID signed, Apple-notarized, and SLSA-attested** macOS `.dmg` for Apple Silicon (`macOS 27.0+`):
+
+1. Download **`Recalld-<version>-arm64.dmg`** from [**GitHub Releases**](https://github.com/amir-jakoby/recalld/releases/latest).
+2. Open the `.dmg` and drag **`Recalld.app`** into **`/Applications`**.
+3. Launch **`/Applications/Recalld.app`**, grant **Screen Recording**, **Accessibility**, and (optional) **Microphone / Calendar** permissions when prompted, and click **Start Capture** in the menu bar.
+4. *(Optional)* To enable local Hebrew OCR, WhisperKit meeting transcription, and speaker diarization (~3.4 GB), click **Install** in Setup / Settings › Capture, or run:
+   ```bash
+   /Applications/Recalld.app/Contents/Resources/fetch-models.sh --prod
+   ```
+
+Or install straight from Terminal with SHA-256 verification:
+
+```bash
+tmp=$(mktemp -d)
+gh release download -R amir-jakoby/recalld --pattern 'Recalld-*-arm64.dmg' --pattern 'SHA256SUMS.txt' -D "$tmp"
+(cd "$tmp" && shasum -a 256 -c --ignore-missing SHA256SUMS.txt)
+mnt=$(hdiutil attach "$tmp"/Recalld-*-arm64.dmg -nobrowse -readonly | awk '/\/Volumes\// {print substr($0, index($0, "/Volumes/"))}')
+ditto "$mnt/Recalld.app" /Applications/Recalld.app
+hdiutil detach "$mnt" -quiet && rm -rf "$tmp"
+open /Applications/Recalld.app
+```
+
+*(Prefer building from source? Jump to [Build & Install From Source](#build--install-from-source).)*
+
+### Option 3: Install With Your Coding Agent
+
+Paste this prompt into **Claude Code**, **Codex CLI**, **Cursor**, **Windsurf**, or **Antigravity** for a guided end-to-end install (Homebrew or signed release DMG, integrity check, optional local models, MCP wiring, and `recalld doctor` verification):
+
+````markdown
+Install Recalld (https://github.com/amir-jakoby/recalld) on this Mac end-to-end:
+
+1. Preflight: verify this Mac is Apple Silicon (`arm64`) on macOS 27.0+ and has at least 6 GB free disk space (10 GB if installing local speech/Hebrew OCR models). Stop and explain clearly if requirements aren't met.
+2. Install `/Applications/Recalld.app`:
+   - If Homebrew is installed, run `brew install --cask amir-jakoby/tap/recalld` (which installs the signed & notarized `/Applications/Recalld.app` and links `recalld` onto `PATH`).
+   - Otherwise, fetch the latest signed & notarized `Recalld-*-arm64.dmg` and `SHA256SUMS.txt` from https://github.com/amir-jakoby/recalld/releases/latest, verify the SHA-256 checksum, mount the DMG, install `Recalld.app` to `/Applications/Recalld.app` with `ditto`, detach the volume, and clean up the temp folder.
+   - Verify Gatekeeper & signature with `codesign --verify --deep --strict /Applications/Recalld.app` and `spctl --assess --type execute --verbose /Applications/Recalld.app`.
+   - (Only if I explicitly ask to build from source instead of the release DMG: clone `https://github.com/amir-jakoby/recalld.git`, run `./scripts/setup-vendor.sh`, `./scripts/dev-sign-setup.sh`, `./scripts/bundle.sh --prod`, `./scripts/verify-bundle.sh build/Recalld.app`, and `ditto build/Recalld.app /Applications/Recalld.app`.)
+3. Ask me two quick questions before continuing:
+   - Whether I want the optional ~3.4 GB on-device models (Hebrew OCR + WhisperKit HE/EN + SpeakerKit diarization). If yes, run `/Applications/Recalld.app/Contents/Resources/fetch-models.sh --prod`.
+   - Which coding agents I want to connect via MCP (Claude Code, Codex CLI, Cursor, or none) and whether I want to scope access with `--since` / `--apps`. Register `/Applications/Recalld.app/Contents/Helpers/recalld` with `mcp --client <agent>` for each chosen agent.
+4. Launch `/Applications/Recalld.app`, run `/Applications/Recalld.app/Contents/Helpers/recalld doctor --json` to check health, and tell me the exact macOS System Settings permissions to approve (Screen Recording, Accessibility, and optionally Microphone/Calendar) plus how to open the HUD (`⌥⇧Space`) and click **Start Capture**.
+````
 
 ---
 
@@ -145,7 +207,7 @@ Recalld is designed around verifiable, structural privacy boundaries rather than
 | **No first-party network code** | Recalld's own Swift code uses no networking APIs (enforced in source by [`scripts/check-no-network.sh`](scripts/check-no-network.sh) and in object files by [`scripts/verify-bundle.sh`](scripts/verify-bundle.sh)), and the CLI/MCP helper binary links zero networking symbols and is verified under `sandbox-exec` with IP networking denied. The app binary links third-party libraries that contain networking symbols: WhisperKit is configured with downloads disabled, and ONNX Runtime telemetry is disabled before initialization and regression-tested (`OrtRuntimeTests`). |
 | **Out-of-process model downloads** | Optional local speech & Hebrew OCR weights (~3.4 GB) are downloaded only when you explicitly run `./scripts/fetch-models.sh` or click **Install** in Setup/Settings. |
 | **Explicit capture consent & audio scope** | Capture starts **off** by default and begins only after you click **Start Capture** (your choice then persists across relaunches). While capture is active, system audio is recorded via Core Audio Process Taps alongside screen capture; microphone capture records only during detected calls or manual recording. Bundle-ID exclusions apply to both visual and system-audio capture; window-title regex exclusions apply to visual capture only. |
-| **Verbatim capture (no false redaction)** | Recalld excludes itself and your explicit rules in `capture_exclusions`. It does **not** claim to auto-detect or redact passwords, private browsing windows, or Secure Input. |
+| **Private browsing & verbatim capture** | Private/incognito browser windows (Dia, Chrome, Safari, Arc, Brave, Edge, Firefox, Comet, and more) are skipped automatically by default using window titles and native Accessibility chrome (configurable in **Settings › Exclusions**). Outside excluded apps/windows, Recalld captures verbatim and does **not** claim to auto-detect or redact passwords or Secure Input fields. |
 | **Local storage hygiene** | Archive lives inside a `.noindex/` folder (`0700`/`0600`), marked excluded from Time Machine (`isExcludedFromBackup`) and Spotlight (`mdfind`), relying on macOS FileVault (checked by `recalld doctor`). |
 | **Audited, untrusted MCP framing** | Every MCP tool-call result sets `"untrusted_evidence": true` to guard agents against indirect prompt injection from captured screens, and logs metadata to `audit.db` (raw query logging is opt-in). |
 

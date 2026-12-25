@@ -5,18 +5,20 @@ import GRDB
 public struct CaptureExclusions: Sendable, Equatable {
     public private(set) var bundles: Set<String>
     public private(set) var titlePatterns: [String]
+    public var excludePrivateBrowsing: Bool
 
-    public init(bundles: Set<String> = [], titlePatterns: [String] = []) {
+    public init(bundles: Set<String> = [], titlePatterns: [String] = [], excludePrivateBrowsing: Bool = true) {
         self.bundles = bundles.union([RecalldPaths.development, RecalldPaths.production])
         self.titlePatterns = titlePatterns
+        self.excludePrivateBrowsing = excludePrivateBrowsing
     }
 
-    public init(store: DatabaseStore) throws {
-        self = try store.pool.read { try Self.load($0) }
+    public init(store: DatabaseStore, excludePrivateBrowsing: Bool = true) throws {
+        self = try store.pool.read { try Self.load($0, excludePrivateBrowsing: excludePrivateBrowsing) }
     }
 
-    package static func load(_ db: Database) throws -> Self {
-        var exclusions = Self()
+    package static func load(_ db: Database, excludePrivateBrowsing: Bool = true) throws -> Self {
+        var exclusions = Self(excludePrivateBrowsing: excludePrivateBrowsing)
         for row in try Row.fetchAll(
             db, sql: "SELECT rule_type,pattern FROM capture_exclusions WHERE enabled=1 ORDER BY id")
         {
@@ -30,8 +32,14 @@ public struct CaptureExclusions: Sendable, Equatable {
         return exclusions
     }
 
+    public var hasWindowFilters: Bool { !titlePatterns.isEmpty || excludePrivateBrowsing }
+
     public func excludes(bundle: String, title: String = "") -> Bool {
-        bundles.contains(bundle) || titlePatterns.contains { title.range(of: $0, options: .regularExpression) != nil }
+        if bundles.contains(bundle) { return true }
+        if excludePrivateBrowsing, PrivateBrowsingDetector.isPrivateWindowTitle(bundleID: bundle, title: title) {
+            return true
+        }
+        return titlePatterns.contains { title.range(of: $0, options: .regularExpression) != nil }
     }
 }
 

@@ -363,7 +363,7 @@ private let repository = URL(filePath: #filePath).deletingLastPathComponent().de
 private let fetchScript = repository.appending(path: "scripts/fetch-models.sh")
 
 private func scratch() throws -> URL {
-    let folder = try RecalldPaths.resolve().home.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    let folder = RecalldPaths.testScratch()
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     return folder
 }

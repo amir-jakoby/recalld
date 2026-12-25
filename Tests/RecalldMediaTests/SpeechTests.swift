@@ -57,7 +57,7 @@ struct SpeechTests {
     }
 
     @Test func missingWeightsAndBrokenTokenizerAreOffline() async throws {
-        let home = try RecalldPaths.resolve().home.appending(path: UUID().uuidString)
+        let home = RecalldPaths.testScratch()
         let paths = RecalldPaths(home: home)
         let local = LocalModels(paths: paths)
         let transcriber = BilingualWhisperTranscriber(paths: paths)

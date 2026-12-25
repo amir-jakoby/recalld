@@ -27,6 +27,36 @@ struct CaptureCoordinatorTests {
         try await capture.stop()
     }
 
+    @Test func privateBrowsingExclusionSkipsDiaChromeAndSafariIncognitoWindows() async throws {
+        let test = try ReplaySession()
+        let capture = test.coordinator
+        try await capture.start()
+        let pixels = try capturePixels()
+
+        // 1. Title-based private browsing exclusion (Chrome + Safari)
+        await test.screens.send(
+            captureFrame(1, pixels: pixels, bundle: "com.google.Chrome", title: "Bank - Google Chrome - Incognito"))
+        await test.screens.send(
+            captureFrame(2, pixels: pixels, bundle: "com.apple.Safari", title: "Private Browsing — Start Page"))
+        // 2. AX chrome-based private browsing exclusion (Dia incognito tab whose window title omits "Incognito"!)
+        test.ax.snapshot.withLock { $0 = AXSnapshot(title: "Gmail", text: "secret", isPrivateWindow: true) }
+        await test.screens.send(captureFrame(3, pixels: pixels, bundle: "company.thebrowser.dia", title: "Gmail"))
+        // 3. Normal Dia window must still be recorded cleanly.
+        test.ax.snapshot.withLock { $0 = AXSnapshot(title: "GitHub — recalld", text: "public code") }
+        await test.screens.send(
+            captureFrame(4, pixels: pixels, bundle: "company.thebrowser.dia", title: "GitHub — recalld"))
+        try await eventually { capture.liveFrames.latest?.id == 1 }
+        #expect(try test.count("SELECT count(*) FROM frames") == 1)
+
+        // 4. Disabling excludePrivateBrowsing allows private windows if the user explicitly opts out.
+        try await capture.setExcludePrivateBrowsing(false)
+        test.ax.snapshot.withLock { $0 = AXSnapshot(title: "Gmail", text: "allowed", isPrivateWindow: true) }
+        await test.screens.send(captureFrame(5, pixels: pixels, bundle: "company.thebrowser.dia", title: "Gmail"))
+        try await eventually { capture.liveFrames.latest?.id == 2 }
+        #expect(try test.count("SELECT count(*) FROM frames") == 2)
+        try await capture.stop()
+    }
+
     @Test func replayVisualDeferredBilingualAndSearch() async throws {
         let test = try ReplaySession()
         let capture = test.coordinator

@@ -10,7 +10,7 @@ struct ReplayTests {
     let driver: ReplayDriver
     let service: SearchService
     init() throws {
-        let home = try RecalldPaths.resolve().home.appending(path: UUID().uuidString)
+        let home = RecalldPaths.testScratch()
         db = try DatabaseStore(.init(home: home), readOnly: false)
         driver = ReplayDriver(store: db)
         service = SearchService(store: db)

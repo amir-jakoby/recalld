@@ -41,6 +41,21 @@ public struct RecalldPaths: Sendable {
         return Self(home: URL.applicationSupportDirectory.appending(path: folder, directoryHint: .isDirectory))
     }
 
+    /// Isolated scratch folder for automated tests: honors `RECALLD_HOME` when CI provides one,
+    /// otherwise uses the OS temporary directory so local `swift test` never leaks into Application Support.
+    public static func testScratch(
+        _ component: String = UUID().uuidString,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        if let path = environment["RECALLD_HOME"], path.hasPrefix("/"), path != "/" {
+            return URL(filePath: path, directoryHint: .isDirectory)
+                .appending(path: component, directoryHint: .isDirectory)
+        }
+        return FileManager.default.temporaryDirectory
+            .appending(path: "recalld-tests.noindex", directoryHint: .isDirectory)
+            .appending(path: component, directoryHint: .isDirectory)
+    }
+
     // SAFETY: open borrows each path synchronously. O_CREAT calls always supply a mode.
     public func prepare() throws {
         for dir in [home, media, media.appending(path: "audio")] {

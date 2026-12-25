@@ -8,10 +8,12 @@ public struct AXSnapshot: Sendable {
     public let title: String?
     public let url: String?
     public let text: String?
-    public init(title: String? = nil, url: String? = nil, text: String? = nil) {
+    public let isPrivateWindow: Bool
+    public init(title: String? = nil, url: String? = nil, text: String? = nil, isPrivateWindow: Bool = false) {
         self.title = title
         self.url = url
         self.text = text
+        self.isPrivateWindow = isPrivateWindow
     }
 }
 
@@ -150,6 +152,48 @@ public final class AXLiteAdapter: AXInspecting, Sendable {
             return AXLiteAdapter.capped(string)
         }
 
+        private func stringAttr(_ element: AXUIElement, _ key: String) -> String {
+            (value(element, key) as? String) ?? ""
+        }
+
+        /// Shallow breadth-first inspection of native browser window chrome (`AXWindow`, `AXToolbar`,
+        /// sidebar profile indicators) while skipping web content, tab strips, and menus so normal
+        /// browsing never false-positives on page text or "New Incognito Window" menu items.
+        private func detectPrivateBrowserChrome(window: AXUIElement) -> Bool {
+            let skippedRoles: Set<String> = [
+                "AXWebArea", "AXScrollArea", "AXMenuBar", "AXMenu", "AXMenuItem", "AXTabGroup", "AXRadioButton",
+            ]
+            var queue: [(AXUIElement, Int)] = [(window, 0)]
+            var index = 0
+            var visited = 0
+            let maxNodes = 48
+            let maxDepth = 4
+            while index < queue.count, visited < maxNodes, remaining > 0.008 {
+                let (node, depth) = queue[index]
+                index += 1
+                visited += 1
+                let role = stringAttr(node, kAXRoleAttribute)
+                if depth > 0, skippedRoles.contains(role) { continue }
+                let identifier = stringAttr(node, kAXIdentifierAttribute)
+                let title = stringAttr(node, kAXTitleAttribute)
+                let desc = stringAttr(node, kAXDescriptionAttribute)
+                let help = stringAttr(node, kAXHelpAttribute)
+                let val = role == "AXStaticText" ? stringAttr(node, kAXValueAttribute) : ""
+                if PrivateBrowsingDetector.isPrivateChromeElement(
+                    role: role, identifier: identifier, title: title, description: desc, help: help, value: val)
+                {
+                    return true
+                }
+                guard depth < maxDepth else { continue }
+                if let children = value(node, kAXChildrenAttribute) as? [AXUIElement] {
+                    for child in children.prefix(24) where queue.count < maxNodes {
+                        queue.append((child, depth + 1))
+                    }
+                }
+            }
+            return false
+        }
+
         func snapshot(pid: pid_t) -> AXSnapshot? {
             let system = AXUIElementCreateSystemWide()
             guard let app = element(system, kAXFocusedApplicationAttribute) else { return nil }
@@ -158,6 +202,15 @@ public final class AXLiteAdapter: AXInspecting, Sendable {
             let window = element(app, kAXFocusedWindowAttribute)
             let focused = element(app, kAXFocusedUIElementAttribute)
             let title = window.flatMap { value($0, kAXTitleAttribute) as? String }
+            let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+            if PrivateBrowsingDetector.isKnownBrowser(bundleID: bundleID) {
+                if let title, PrivateBrowsingDetector.isPrivateWindowTitle(bundleID: bundleID, title: title) {
+                    return AXSnapshot(title: AXLiteAdapter.capped(title), isPrivateWindow: true)
+                }
+                if let window, detectPrivateBrowserChrome(window: window) {
+                    return AXSnapshot(title: title.map(AXLiteAdapter.capped), isPrivateWindow: true)
+                }
+            }
             let rawURL =
                 focused.flatMap { value($0, kAXURLAttribute) }
                 ?? window.flatMap { value($0, kAXDocumentAttribute) }

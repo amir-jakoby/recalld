@@ -9,7 +9,7 @@ import Testing
 struct DoctorTests {
     let store: DatabaseStore
     init() throws {
-        let path = try RecalldPaths.resolve().home.appending(path: UUID().uuidString + ".noindex")
+        let path = RecalldPaths.testScratch(UUID().uuidString + ".noindex")
         store = try DatabaseStore(RecalldPaths(home: path), readOnly: false)
     }
 

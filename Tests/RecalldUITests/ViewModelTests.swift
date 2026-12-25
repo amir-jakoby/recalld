@@ -666,7 +666,7 @@ struct ViewModelTests {
     }
 
     @Test func openReopensWebAndDocumentsButNeverRunsAnything() async throws {
-        let folder = try RecalldPaths.resolve().home.appending(path: UUID().uuidString)
+        let folder = RecalldPaths.testScratch()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let notes = folder.appending(path: "notes.txt")
         let script = folder.appending(path: "run.command")
@@ -1002,5 +1002,61 @@ struct ViewModelTests {
             await model.searchTask?.value
             #expect(model.results.map(\.id) == ["o2", "o1"])
         }
+    }
+
+    @Test func recentAllReservesSlotsForYesterdayMeetingsBehindNewerScreenSegments() async throws {
+        let store = try scratchStore()
+        let now: Int64 = 1_766_600_000_000
+        let yesterday: Int64 = now - 20 * 3_600_000
+        try await store.pool.write { db in
+            try db.execute(
+                sql: "INSERT INTO apps(bundle_id,name,last_seen_ms) VALUES('com.apple.Terminal','Terminal',?)",
+                arguments: [now])
+            let appID = db.lastInsertedRowID
+            try db.execute(
+                sql: """
+                    INSERT INTO displays(display_uuid,cg_display_id,pixel_width,pixel_height,scale_factor,last_seen_ms)
+                    VALUES('d1',1,1280,800,2,?)
+                    """, arguments: [now])
+            let dispID = db.lastInsertedRowID
+            try db.execute(
+                sql: """
+                    INSERT INTO media_chunks(display_id,kind,codec,timescale,quality,gop_length,pixel_width,pixel_height,
+                        file_rel_path,started_at_ms,ended_at_ms,frame_count,byte_size,status)
+                    VALUES(?,'heic_still','heic',1000000,0.78,1,1280,800,'m.heic',?,?,50,1024,'finalized')
+                    """, arguments: [dispID, yesterday, now])
+            let chunkID = db.lastInsertedRowID
+            // 3 meetings from yesterday
+            for i in 0..<3 {
+                let start = yesterday + Int64(i) * 3_600_000
+                try db.execute(
+                    sql: """
+                        INSERT INTO meetings(started_at_ms,ended_at_ms,title,source_bundle_id)
+                        VALUES(?,?,?,'us.zoom.xos')
+                        """, arguments: [start, start + 1_200_000, "Yesterday Sync \(i + 1)"])
+            }
+            // 50 newer screen segments from today (exceeding the default limit=40)
+            for i in 0..<50 {
+                let ts = now - Int64(50 - i) * 60_000
+                try db.execute(
+                    sql:
+                        "INSERT INTO segments(app_id,window_title,url,started_at_ms,ended_at_ms) VALUES(?,'sh','',?,?)",
+                    arguments: [appID, ts, ts + 30_000])
+                let segID = db.lastInsertedRowID
+                try db.execute(
+                    sql: """
+                        INSERT INTO frames(captured_at_ms,monotonic_ns,segment_id,display_id,media_chunk_id,
+                            frame_index,pts_ns,is_keyframe,preceding_sync_idx,pixel_width,pixel_height,scale_factor,ocr_status)
+                        VALUES(?,?,?,?,?,?,?,1,?,1280,800,2,'done')
+                        """,
+                    arguments: [ts + 10_000, Int64(i + 1) * 1_000_000, segID, dispID, chunkID, i, i * 1000, i])
+            }
+        }
+        let archive = HUDArchive(store: store)
+        let results = try await archive.recent(source: .all, timeRange: nil, limit: 40)
+        #expect(results.count == 40)
+        let meetings = results.filter { if case .meeting = $0.kind { true } else { false } }
+        #expect(meetings.count == 3)
+        #expect(meetings.map(\.title) == ["Yesterday Sync 3", "Yesterday Sync 2", "Yesterday Sync 1"])
     }
 }

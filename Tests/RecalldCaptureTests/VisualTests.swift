@@ -141,4 +141,96 @@ struct VisualTests {
         #expect(AXLiteAdapter.capped(prefix + "🤔x") == prefix)
         #expect(AXLiteAdapter.capped("שלום e\u{301}").utf8.elementsEqual("שלום e\u{301}".utf8))
     }
+
+    @Test func visualFilterPlannerSkipsShareableContentAndNeverRestartsOnUnrelatedPIDChurn() {
+        let exclusions = CaptureExclusions(bundles: ["com.blocked.app"], excludePrivateBrowsing: true)
+        let baseApps: [pid_t: String] = [
+            100: RecalldPaths.production,
+            200: "company.thebrowser.dia",
+            300: "com.apple.Terminal",
+        ]
+        let normalWindows = [
+            VisualWindowDescriptor(
+                windowID: 10, ownerPID: 200, bundleID: "company.thebrowser.dia", title: "GitHub — recalld"),
+            VisualWindowDescriptor(windowID: 11, ownerPID: 300, bundleID: "com.apple.Terminal", title: "zsh"),
+        ]
+        let initial = VisualFilterPlanner.planFilter(
+            display: 1, pixels: CGSize(width: 2560, height: 1600), scale: 2,
+            runningApps: baseApps, windows: normalWindows, selfPID: 100, exclusions: exclusions)
+        // With zero excluded windows visible, filter must stay on fast `.excludeApplications` (NOT including all PIDs).
+        #expect(initial.mode == .excludeApplications([100]))
+        #expect(initial.selection.excludedWindows.isEmpty)
+
+        // Unrelated background helpers spawning/exiting must NEVER query SCShareableContent or change Selection!
+        var churnedApps = baseApps
+        churnedApps[401] = "com.apple.xpc.helper"
+        churnedApps[402] = "com.random.daemon"
+        #expect(
+            !VisualFilterPlanner.shouldQueryShareableContent(
+                currentSelection: initial.selection, activeDisplay: 1, runningApps: churnedApps,
+                windows: normalWindows, selfPID: 100, exclusions: exclusions))
+        let afterChurn = VisualFilterPlanner.planFilter(
+            display: 1, pixels: CGSize(width: 2560, height: 1600), scale: 2,
+            runningApps: churnedApps, windows: normalWindows, selfPID: 100, exclusions: exclusions)
+        #expect(afterChurn.selection == initial.selection)
+
+        // Opening an Incognito window in Dia MUST trigger a refresh and switch to `.includeApplicationsExceptWindows`.
+        let withIncognito =
+            normalWindows + [
+                VisualWindowDescriptor(
+                    windowID: 22, ownerPID: 200, bundleID: "company.thebrowser.dia", title: "Banking — Incognito")
+            ]
+        #expect(
+            VisualFilterPlanner.shouldQueryShareableContent(
+                currentSelection: initial.selection, activeDisplay: 1, runningApps: churnedApps,
+                windows: withIncognito, selfPID: 100, exclusions: exclusions))
+        let incognitoPlan = VisualFilterPlanner.planFilter(
+            display: 1, pixels: CGSize(width: 2560, height: 1600), scale: 2,
+            runningApps: churnedApps, windows: withIncognito, selfPID: 100, exclusions: exclusions)
+        #expect(incognitoPlan.selection.excludedWindows == [22])
+        if case .includeApplicationsExceptWindows(_, let excluded) = incognitoPlan.mode {
+            #expect(excluded == [22])
+        } else {
+            Issue.record("Expected includeApplicationsExceptWindows when an incognito window is visible")
+        }
+
+        // Unrelated helper churn WHILE incognito is open must STILL not trigger a stream restart!
+        var churnedAgain = churnedApps
+        churnedAgain.removeValue(forKey: 401)
+        churnedAgain[499] = "com.apple.SpotlightHelper"
+        #expect(
+            !VisualFilterPlanner.shouldQueryShareableContent(
+                currentSelection: incognitoPlan.selection, activeDisplay: 1, runningApps: churnedAgain,
+                windows: withIncognito, selfPID: 100, exclusions: exclusions))
+
+        // Closing the Incognito window cleanly returns to `.excludeApplications([100])`.
+        #expect(
+            VisualFilterPlanner.shouldQueryShareableContent(
+                currentSelection: incognitoPlan.selection, activeDisplay: 1, runningApps: churnedAgain,
+                windows: normalWindows, selfPID: 100, exclusions: exclusions))
+        let backToNormal = VisualFilterPlanner.planFilter(
+            display: 1, pixels: CGSize(width: 2560, height: 1600), scale: 2,
+            runningApps: churnedAgain, windows: normalWindows, selfPID: 100, exclusions: exclusions)
+        #expect(backToNormal.mode == .excludeApplications([100]))
+    }
+
+    @Test func streamRestartWatchdogTripsCooldownOnRestartStormAndRecovers() {
+        var watchdog = StreamRestartWatchdog(
+            windowNS: 60_000_000_000, maxRestartsInWindow: 3, cooldownNS: 30_000_000_000)
+        // First 3 restarts within 60s are allowed.
+        let r1 = watchdog.recordRestart(nowNS: 1_000_000_000)
+        let r2 = watchdog.recordRestart(nowNS: 2_000_000_000)
+        let r3 = watchdog.recordRestart(nowNS: 3_000_000_000)
+        let throttledAt3 = watchdog.isThrottled(nowNS: 3_000_000_000)
+        #expect(r1 && r2 && r3 && !throttledAt3)
+        // 4th restart trips cooldown throttling so replayd / WindowServer can never storm.
+        let r4 = watchdog.recordRestart(nowNS: 4_000_000_000)
+        let throttledAt10 = watchdog.isThrottled(nowNS: 10_000_000_000)
+        let r5 = watchdog.recordRestart(nowNS: 20_000_000_000)
+        #expect(!r4 && throttledAt10 && !r5)
+        // Once cooldown expires and old timestamps age out of the 60s window, restarts are allowed again.
+        let throttledAt70 = watchdog.isThrottled(nowNS: 70_000_000_000)
+        let r6 = watchdog.recordRestart(nowNS: 70_000_000_000)
+        #expect(!throttledAt70 && r6)
+    }
 }

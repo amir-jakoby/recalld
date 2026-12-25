@@ -52,6 +52,7 @@ public actor CaptureCoordinator {
     private var hebrewApps: Set<String> = []
     private var indexWhilePaused = false
     private var autoTranscribeDuringCalls = true
+    private var excludePrivateBrowsing = true
     private var indexingActive = false
 
     public init(store: DatabaseStore) {
@@ -164,6 +165,14 @@ public actor CaptureCoordinator {
         try await evaluate()
     }
 
+    public func setExcludePrivateBrowsing(_ enabled: Bool) async throws {
+        await gate.enter()
+        defer { gate.leave() }
+        guard excludePrivateBrowsing != enabled else { return }
+        excludePrivateBrowsing = enabled
+        if runtime != nil { try await evaluate() }
+    }
+
     /// New models on disk. What waited for them is read now instead of at the next heartbeat.
     public func modelsInstalled() async {
         await indexer.schedulePictures()
@@ -185,10 +194,11 @@ public actor CaptureCoordinator {
     public func status() async -> CaptureStatus {
         let health = await audio.health
         let indexing = await indexer.lastError
+        let visualError = (await visual.telemetry).throttled ? "visual_stream_restart_storm" : nil
         return CaptureStatus(
             profile: profile, pausedReason: pauseReason, meetingID: health.meetingID,
             hardwareHEVC: await video.hardwareAvailable, userIdle: userIdle, audioSilent: health.silent,
-            lastError: lastError ?? health.error ?? indexing, indexingActive: indexingActive,
+            lastError: lastError ?? visualError ?? health.error ?? indexing, indexingActive: indexingActive,
             meetingBundle: health.meetingBundle, meetingTitle: health.meetingTitle,
             meetingStartedAtMS: health.meetingStartedAtMS, activeSpeaker: health.activeSpeaker)
     }
@@ -240,7 +250,7 @@ public actor CaptureCoordinator {
                     UPDATE capture_gaps SET ended_at_ms=max(?,started_at_ms) WHERE ended_at_ms IS NULL
                     """, arguments: [now])
         }
-        exclusions = try CaptureExclusions(store: store)
+        exclusions = try CaptureExclusions(store: store, excludePrivateBrowsing: excludePrivateBrowsing)
         runtime = CaptureRuntime(store: store, started: now)
         session &+= 1
         let token = session
@@ -356,7 +366,7 @@ public actor CaptureCoordinator {
 
         if reason == nil {
             let next: CaptureExclusions
-            do { next = try CaptureExclusions(store: store) } catch {
+            do { next = try CaptureExclusions(store: store, excludePrivateBrowsing: excludePrivateBrowsing) } catch {
                 await suspendSources()
                 throw error
             }
@@ -366,7 +376,7 @@ public actor CaptureCoordinator {
                 await resumeSources()
             } else if screens == nil && conditions.screenAccess {
                 await startVisual()
-            } else if !exclusions.titlePatterns.isEmpty {
+            } else if exclusions.hasWindowFilters {
                 await refreshVisual()
             }
             await audio.retryUnavailableDevices()
@@ -662,6 +672,7 @@ public actor CaptureCoordinator {
         let context = await ax.read(pid: input.pid)
         if let title = context?.title { input.frame.title = title }
         if let url = context?.url { input.frame.url = url }
+        if exclusions.excludePrivateBrowsing, context?.isPrivateWindow == true { return }
         guard !exclusions.excludes(bundle: input.frame.bundle, title: input.frame.title) else { return }
         let hints = OCRHints(
             title: input.frame.title, axText: context?.text ?? "",
