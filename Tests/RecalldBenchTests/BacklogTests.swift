@@ -134,3 +134,37 @@ struct BacklogParityTests {
         }
     }
 }
+
+extension PerformanceTests {
+    @Test(.enabled(if: Bench.stress)) func healthRefreshes() throws {
+        for scale in [1, 5, 10] {
+            let archive = try PerfArchive.database {
+                try PerfArchive.frames($0, count: scale * 135_000, pending: scale * 90_000)
+                try PerfArchive.audio($0, count: scale * 36_000)
+            }
+            // 720 refreshes represent one hour at a five-second polling interval.
+            // Mutations share a snapshot across variants and stay outside timing.
+            try archive.writeWithoutTransaction { db in
+                func advance(_ index: Int) throws {
+                    try db.inTransaction {
+                        try db.execute(
+                            sql: """
+                                INSERT INTO frames(captured_at_ms,monotonic_ns,segment_id,display_id,pixel_width,
+                                    pixel_height,scale_factor) VALUES(\(index),\(index),1,1,10,10,1);
+                                UPDATE frames SET ocr_status='done' WHERE id=\(scale * 135_000 - index);
+                                UPDATE audio_segments SET asr_status='done' WHERE id=\(3 * index);
+                                UPDATE audio_segments SET status='recovered',asr_status='pending' WHERE id=\(3 * index + 1);
+                                UPDATE audio_segments SET status='pruned' WHERE id=\(3 * index + 2);
+                                DELETE FROM frames WHERE id=\(index);
+                                """)
+                        return index.isMultiple(of: 7) ? .rollback : .commit
+                    }
+                }
+                try Bench.compare(
+                    "health-\(scale)x", samples: 720, prepare: advance,
+                    before: { try DatabaseStore.scanBacklog(db) }, after: { try DatabaseStore.readBacklog(db) })
+                try #require(try DatabaseStore.backlogIsConsistent(db))
+            }
+        }
+    }
+}

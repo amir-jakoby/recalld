@@ -38,12 +38,21 @@ extension PerformanceTests {
     }
 
     @Test func ocrQueue() throws {
-        let old = try PerfArchive.database(v7: true) { try PerfArchive.frames($0) }
-        let new = try PerfArchive.database { try PerfArchive.frames($0) }
-        for (limit, forward) in [(180, true), (12, false), (1, false)] {
-            try Bench.compare(
-                "ocr-\(limit)", before: { try jobs(old, limit, forward: forward) },
-                after: { try jobs(new, limit, forward: forward) })
+        for pending in (Bench.stress ? [0, 100, 10_000, 90_000, 500_000] : [90_000]) {
+            func seed(_ db: Database) throws {
+                try PerfArchive.frames(db, count: max(135_000, pending), pending: pending)
+            }
+            let old = try PerfArchive.database(v7: true, seed: seed)
+            let new = try PerfArchive.database(seed: seed)
+            for limit in [180, 12, 1] {
+                let typical = limit == 180
+                for forward in (Bench.stress ? [true, false] : [typical]) {
+                    let suffix = pending == 90_000 && forward == typical ? "" : "-q\(pending)-forward-\(forward)"
+                    try Bench.compare(
+                        "ocr-\(limit)\(suffix)", before: { try jobs(old, limit, forward: forward) },
+                        after: { try jobs(new, limit, forward: forward) })
+                }
+            }
         }
     }
 }
