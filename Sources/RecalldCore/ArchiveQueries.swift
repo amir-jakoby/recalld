@@ -2,14 +2,18 @@ import Foundation
 import GRDB
 
 extension SearchService {
-    func status(_ db: Database, _ request: Request, _ runtime: Row?) throws -> Object {
+    static func statusTimes(_ db: Database, _ request: Request) throws -> Row? {
         let f = request.filter(time: "r.captured_at_ms", app: "a.bundle_id")
-        let times = try Row.fetchOne(
+        return try Row.fetchOne(
             db,
             sql: """
                 SELECT min(r.captured_at_ms) AS first,max(r.captured_at_ms) AS last FROM frames r
                 JOIN segments s ON s.id=r.segment_id JOIN apps a ON a.id=s.app_id WHERE \(f.sql)
                 """, arguments: f.arguments)
+    }
+
+    func status(_ db: Database, _ request: Request, _ runtime: Row?) throws -> Object {
+        let times = try Self.statusTimes(db, request)
         let age = (runtime?["heartbeat_at_ms"] as Int64?).flatMap {
             $0 <= request.frozen.now ? request.frozen.now - $0 : nil
         }
@@ -72,21 +76,28 @@ extension SearchService {
                 """, arguments: f.arguments)
     }
 
+    static func timelineRows(_ db: Database, _ request: Request, limit: Int) throws -> RowCursor {
+        let snap = request.frozen
+        var f = request.filter(time: "r.captured_at_ms", app: "a.bundle_id")
+        f.clauses.append("r.id<=\(f.bind(snap.max_capture_id))")
+        let sql = """
+            SELECT s.id AS segment_id,a.name AS app_name,a.bundle_id,s.window_title,s.url,
+              min(r.captured_at_ms) AS start,max(r.captured_at_ms) AS end,
+              count(*) AS frame_count,max(r.id) AS frame_id
+            FROM frames r JOIN segments s ON s.id=r.segment_id JOIN apps a ON a.id=s.app_id
+            WHERE \(f.sql) GROUP BY s.id ORDER BY start,segment_id
+            """
+        return try Row.fetchCursor(db, sql: sql + " LIMIT -1 OFFSET \(snap.position)", arguments: f.arguments)
+    }
+
     func list(_ db: Database, _ request: Request, _ page: inout Page) throws {
         let snap = request.frozen
         var f: Filter
         var sql: String
         switch request.tool {
         case .timeline:
-            f = request.filter(time: "r.captured_at_ms", app: "a.bundle_id")
-            f.clauses.append("r.id<=\(f.bind(snap.max_capture_id))")
-            sql = """
-                SELECT s.id AS segment_id,a.name AS app_name,a.bundle_id,s.window_title,s.url,
-                  min(r.captured_at_ms) AS start,max(r.captured_at_ms) AS end,
-                  count(*) AS frame_count,max(r.id) AS frame_id
-                FROM frames r JOIN segments s ON s.id=r.segment_id JOIN apps a ON a.id=s.app_id
-                WHERE \(f.sql) GROUP BY s.id ORDER BY start,segment_id
-                """
+            let cursor = try Self.timelineRows(db, request, limit: page.limit)
+            return try appendRows(cursor, db, request, &page)
         case .activity:
             f = Filter()
             f.allow("a.bundle_id", request.scope.apps)
@@ -143,6 +154,10 @@ extension SearchService {
         default: throw ArchiveError.invalid
         }
         let cursor = try Row.fetchCursor(db, sql: sql + " LIMIT -1 OFFSET \(snap.position)", arguments: f.arguments)
+        try appendRows(cursor, db, request, &page)
+    }
+
+    private func appendRows(_ cursor: RowCursor, _ db: Database, _ request: Request, _ page: inout Page) throws {
         while let row = try cursor.next() {
             var item: Object = [:]
             for (key, value) in row {
