@@ -54,10 +54,14 @@ final class ReplayClock: CaptureEnvironment {
 
 final class ReplayAX: AXInspecting {
     let reads = Mutex(0)
-    let snapshot = Mutex<AXSnapshot?>(nil)
+    // A frame can remain queued after send returns. Consume one scripted
+    // snapshot per inspection, even if the producer has already moved on.
+    let snapshots = Mutex<[AXSnapshot]>([])
     func read(pid: pid_t) async -> AXSnapshot? {
         reads.withLock { $0 += 1 }
-        return snapshot.withLock { $0 } ?? AXSnapshot(text: "Focused fixture text")
+        return snapshots.withLock {
+            $0.isEmpty ? AXSnapshot(text: "Focused fixture text") : $0.removeFirst()
+        }
     }
     func cancel() {}
 }
