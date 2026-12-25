@@ -116,19 +116,16 @@ public struct ChunkReconciler: Sendable {
     }
 
     private func decodedPrefix(_ file: URL) async throws -> [Int64] {
-        let asset = AVURLAsset(url: file)
         var times: [Int64] = []
         do {
-            guard let track = try await asset.loadTracks(withMediaType: .video).first else { return [] }
-            let reader = try AVAssetReader(asset: asset)
-            let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
-            let provider = reader.outputProvider(for: output)
-            try reader.start()
-            defer { reader.cancelReading() }
+            let result = try await VideoSampleReader.read(file: file, initial: [EncodedSample]()) { samples, sample in
+                samples.append(sample)
+                return true
+            }
+            guard result.hasVideoTrack else { return [] }
             var decoder: (any SampleDecoding)?
-            while let sample = try await provider.next() {
+            for sample in result.value {
                 try Task.checkCancellation()
-                guard sample.contentType == .dataBuffer else { continue }
                 if decoder == nil {
                     guard sample.isSyncSample, let format = sample.formatDescription else { break }
                     decoder = try makeDecoder(format)
@@ -141,6 +138,7 @@ public struct ChunkReconciler: Sendable {
                 _ = try await decoder.decode([sample][...])
                 times.append(ns)
             }
+            if let readError = result.readError { throw readError }
         } catch is CancellationError {
             throw CancellationError()
         } catch VideoError.status(kVTVideoDecoderBadDataErr), VideoError.missingSample {

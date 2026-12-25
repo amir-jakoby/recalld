@@ -185,45 +185,44 @@ public actor HEVCDecoder {
     private static func group(file: URL, target: Int, sync: SyncPoint?) async throws -> (
         start: Int, samples: [EncodedSample]
     ) {
-        let asset = AVURLAsset(url: file)
-        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw ArchiveError.damaged }
-        let reader = try AVAssetReader(asset: asset)
-        if let sync {
-            reader.timeRange = CMTimeRange(
-                start: CMTime(value: sync.ptsNS, timescale: 1_000_000_000),
+        struct State: Sendable {
+            var samples: [EncodedSample] = []
+            var first: Int
+            var index: Int
+        }
+        let timeRange = sync.map {
+            CMTimeRange(
+                start: CMTime(value: $0.ptsNS, timescale: 1_000_000_000),
                 duration: .positiveInfinity)
         }
-        let provider = reader.outputProvider(for: AVAssetReaderTrackOutput(track: track, outputSettings: nil))
-        try reader.start()
-        defer { reader.cancelReading() }
-        var samples: [EncodedSample] = []
-        var first = sync?.index ?? 0
-        var index = first
-        do {
-            while let sample = try await provider.next() {
-                try Task.checkCancellation()
-                guard sample.contentType == .dataBuffer else { continue }
-                if let sync, index == sync.index {
-                    let expected = CMTime(value: sync.ptsNS, timescale: 1_000_000_000)
-                    guard sample.isSyncSample, sample.presentationTimeStamp == expected else {
-                        throw ArchiveError.damaged
-                    }
+        let initial = State(first: sync?.index ?? 0, index: sync?.index ?? 0)
+        let result = try await VideoSampleReader.read(file: file, timeRange: timeRange, initial: initial) {
+            state, sample in
+            if let sync, state.index == sync.index {
+                let expected = CMTime(value: sync.ptsNS, timescale: 1_000_000_000)
+                guard sample.isSyncSample, sample.presentationTimeStamp == expected else {
+                    throw ArchiveError.damaged
                 }
-                if sample.isSyncSample {
-                    if index > target { break }
-                    first = index
-                    samples.removeAll(keepingCapacity: true)
-                }
-                guard samples.count < 60 else { throw ArchiveError.damaged }
-                samples.append(sample)
-                index += 1
             }
-        } catch {
-            // A torn tail may follow a completely decodable target.
-            guard index > target, !Task.isCancelled else { throw error }
+            if sample.isSyncSample {
+                if state.index > target { return false }
+                state.first = state.index
+                state.samples.removeAll(keepingCapacity: true)
+            }
+            guard state.samples.count < 60 else { throw ArchiveError.damaged }
+            state.samples.append(sample)
+            state.index += 1
+            return true
         }
-        guard samples.first?.isSyncSample == true, index > target else { throw ArchiveError.damaged }
-        return (first, samples)
+        guard result.hasVideoTrack else { throw ArchiveError.damaged }
+        if let error = result.readError {
+            // A torn tail may follow a completely decodable target.
+            guard result.value.index > target, !Task.isCancelled else { throw error }
+        }
+        guard result.value.samples.first?.isSyncSample == true, result.value.index > target else {
+            throw ArchiveError.damaged
+        }
+        return (result.value.first, result.value.samples)
     }
 }
 

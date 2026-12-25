@@ -41,16 +41,13 @@ enum SyntheticMovie {
             """, options: .ignoreUnknownCharacters)!
 
     static func samples(_ file: URL) async throws -> [EncodedSample] {
-        let asset = AVURLAsset(url: file)
-        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw ArchiveError.invalid }
-        let reader = try AVAssetReader(asset: asset)
-        let provider = reader.outputProvider(for: AVAssetReaderTrackOutput(track: track, outputSettings: nil))
-        try reader.start()
-        var result: [EncodedSample] = []
-        while let sample = try await provider.next() {
-            if sample.contentType == .dataBuffer { result.append(sample) }
+        let result = try await VideoSampleReader.read(file: file, initial: [EncodedSample]()) { samples, sample in
+            samples.append(sample)
+            return true
         }
-        return result
+        guard result.hasVideoTrack else { throw ArchiveError.invalid }
+        if let error = result.readError { throw error }
+        return result.value
     }
 }
 
