@@ -1,0 +1,197 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Apple HIG continuous macOS squircle (824x824 centered at 512,512) -->
+    <path id="squircle" d="
+      M 512,100
+      C 706,100 798,100 861,163
+      C 924,226 924,318 924,512
+      C 924,706 924,798 861,861
+      C 798,924 706,924 512,924
+      C 318,924 226,924 163,861
+      C 100,798 100,706 100,512
+      C 100,318 100,226 163,163
+      C 226,100 318,100 512,100 Z
+    "/>
+    <clipPath id="chassisClip">
+      <use href="#squircle"/>
+    </clipPath>
+
+    <!-- Deep obsidian studio chassis gradients -->
+    <radialGradient id="chassisBase" cx="62%" cy="18%" r="86%" fx="64%" fy="14%">
+      <stop offset="0%" stop-color="#2D3644"/>
+      <stop offset="38%" stop-color="#1B212B"/>
+      <stop offset="78%" stop-color="#12161E"/>
+      <stop offset="100%" stop-color="#0D1016"/>
+    </radialGradient>
+
+    <linearGradient id="chassisRim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="18%" stop-color="#B8C7DC" stop-opacity="0.14"/>
+      <stop offset="65%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.45"/>
+    </linearGradient>
+
+    <!-- Ambient blue underglow inside chassis -->
+    <radialGradient id="beamAmbient" cx="50%" cy="54%" r="34%">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#2563EB" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#1D4ED8" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Back glass slab (deep smoked glass) -->
+    <linearGradient id="slab1Fill" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5B677A" stop-opacity="0.34"/>
+      <stop offset="48%" stop-color="#364050" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#202631" stop-opacity="0.38"/>
+    </linearGradient>
+    <linearGradient id="slab1Stroke" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E5EDF8" stop-opacity="0.50"/>
+      <stop offset="45%" stop-color="#94A3B8" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#CBD5E1" stop-opacity="0.34"/>
+    </linearGradient>
+
+    <!-- Middle glass slab (frosted smoked silver) -->
+    <linearGradient id="slab2Fill" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#B0BECE" stop-opacity="0.48"/>
+      <stop offset="52%" stop-color="#6F7D91" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#485364" stop-opacity="0.44"/>
+    </linearGradient>
+    <linearGradient id="slab2Stroke" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72"/>
+      <stop offset="45%" stop-color="#CBD5E1" stop-opacity="0.36"/>
+      <stop offset="100%" stop-color="#E2E8F0" stop-opacity="0.48"/>
+    </linearGradient>
+
+    <!-- Front glass slab (bright frosted sapphire crystal) -->
+    <linearGradient id="slab3Fill" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F1F5FB" stop-opacity="0.82"/>
+      <stop offset="45%" stop-color="#D2DCE9" stop-opacity="0.68"/>
+      <stop offset="100%" stop-color="#9AA8BC" stop-opacity="0.62"/>
+    </linearGradient>
+    <linearGradient id="slab3Stroke" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.96"/>
+      <stop offset="50%" stop-color="#E2E8F0" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.82"/>
+    </linearGradient>
+
+    <!-- Smooth top-right studio softbox sheen (zero hard ellipse arc) -->
+    <radialGradient id="studioSheen" cx="72%" cy="18%" r="58%">
+      <stop offset="0%" stop-color="#647896" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#3E4C63" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#1E2530" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Frosted specular sheen across front slab (full-height seamless fade) -->
+    <linearGradient id="slab3Sheen" x1="0%" y1="0%" x2="35%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="42%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Playhead blue optical beam -->
+    <linearGradient id="beamBody" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="28%" stop-color="#60A5FA"/>
+      <stop offset="50%" stop-color="#EFF8FF"/>
+      <stop offset="72%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="beamFade" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#60A5FA" stop-opacity="0.92"/>
+      <stop offset="15%" stop-color="#93C5FD" stop-opacity="1"/>
+      <stop offset="88%" stop-color="#60A5FA" stop-opacity="1"/>
+      <stop offset="100%" stop-color="#2563EB" stop-opacity="0.88"/>
+    </linearGradient>
+
+    <!-- Brushed titanium shield playhead handle -->
+    <linearGradient id="handleMetal" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="45%" stop-color="#DCE3ED"/>
+      <stop offset="100%" stop-color="#B0BAC9"/>
+    </linearGradient>
+    <linearGradient id="handleStroke" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#64748B" stop-opacity="0.65"/>
+    </linearGradient>
+
+    <!-- Crisp filters -->
+    <filter id="chassisShadow" x="-14%" y="-10%" width="128%" height="132%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#000000" flood-opacity="0.48"/>
+    </filter>
+    <filter id="slabShadow" x="-15%" y="-15%" width="130%" height="145%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#05080F" flood-opacity="0.52"/>
+    </filter>
+    <filter id="beamGlowWide" x="-300%" y="-8%" width="700%" height="116%">
+      <feGaussianBlur stdDeviation="22"/>
+    </filter>
+    <filter id="beamGlowTight" x="-180%" y="-4%" width="460%" height="108%">
+      <feGaussianBlur stdDeviation="7"/>
+    </filter>
+    <filter id="handleShadow" x="-25%" y="-20%" width="150%" height="165%">
+      <feDropShadow dx="0" dy="8" stdDeviation="8" flood-color="#03060C" flood-opacity="0.62"/>
+    </filter>
+  </defs>
+
+  <!-- Outer chassis with subtle elevation shadow -->
+  <g filter="url(#chassisShadow)">
+    <use href="#squircle" fill="url(#chassisBase)"/>
+  </g>
+
+  <!-- Interior clipped cleanly to Apple squircle -->
+  <g clip-path="url(#chassisClip)">
+    <!-- Smooth top-right studio softbox sheen -->
+    <rect x="100" y="100" width="824" height="824" fill="url(#studioSheen)"/>
+    <!-- Ambient blue refraction aura -->
+    <rect x="100" y="100" width="824" height="824" fill="url(#beamAmbient)"/>
+
+    <!-- Back slab (oldest time slice) -->
+    <g filter="url(#slabShadow)">
+      <rect x="194" y="286" width="458" height="266" rx="52" ry="52"
+            fill="url(#slab1Fill)" stroke="url(#slab1Stroke)" stroke-width="3.5"/>
+    </g>
+
+    <!-- Middle slab -->
+    <g filter="url(#slabShadow)">
+      <rect x="278" y="392" width="458" height="266" rx="52" ry="52"
+            fill="url(#slab2Fill)" stroke="url(#slab2Stroke)" stroke-width="4"/>
+    </g>
+
+    <!-- Optical blue glow behind & through slabs -->
+    <rect x="488" y="256" width="24" height="584" rx="12" fill="#2563EB" opacity="0.72" filter="url(#beamGlowWide)"/>
+
+    <!-- Front slab (present frosted crystal glass) -->
+    <g filter="url(#slabShadow)">
+      <rect x="364" y="498" width="466" height="268" rx="52" ry="52"
+            fill="url(#slab3Fill)" stroke="url(#slab3Stroke)" stroke-width="4.5"/>
+      <rect x="366" y="500" width="462" height="264" rx="50" ry="50"
+            fill="url(#slab3Sheen)"/>
+    </g>
+
+    <!-- Crisp sapphire-blue laser playhead slicing through all 3 glass planes -->
+    <rect x="491" y="254" width="18" height="586" rx="9" fill="#3B82F6" opacity="0.88" filter="url(#beamGlowTight)"/>
+    <rect x="493.5" y="254" width="13" height="584" rx="6.5" fill="url(#beamBody)"/>
+    <rect x="497.5" y="258" width="5" height="576" rx="2.5" fill="#F0F9FF" opacity="0.96"/>
+
+    <!-- Brushed-titanium playhead shield handle -->
+    <g filter="url(#handleShadow)">
+      <path d="
+        M 464,178
+        H 536
+        Q 550,178 550,192
+        V 226
+        Q 550,235 543,241
+        L 507,269
+        Q 500,274 493,269
+        L 457,241
+        Q 450,235 450,226
+        V 192
+        Q 450,178 464,178 Z
+      " fill="url(#handleMetal)" stroke="url(#handleStroke)" stroke-width="3"/>
+      <!-- Subtle top chamfer gleam -->
+      <line x1="466" y1="184" x2="534" y2="184" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" opacity="0.85"/>
+    </g>
+
+    <!-- Inner chassis specular rim -->
+    <use href="#squircle" fill="none" stroke="url(#chassisRim)" stroke-width="4"/>
+  </g>
+</svg>
