@@ -1082,8 +1082,11 @@ public final class TimelineScrubView: NSView {
 
     /// Calm monochrome graphite blocks with 1px borders; the segment under the playhead
     /// lifts subtly with a crisp blue bottom hairline.
-    private func drawSegments(_ context: CGContext, lane: CGRect, data: TimelineData) {
+    func drawSegments(_ context: CGContext, lane: CGRect, data: TimelineData) {
         let playX = bounds.width / 2
+        // Retain the current paint only within this draw. Dynamic colors
+        // resolve again for each appearance, contrast or backing-scale change.
+        var narrowFill: NSColor?
         for span in layout.spans(data.segments, gaps: data.gaps) {
             let width = span.x1 - span.x0
             let rect = CGRect(x: span.x0, y: lane.minY, width: width > 3 ? width - 1 : width, height: lane.height)
@@ -1093,10 +1096,15 @@ public final class TimelineScrubView: NSView {
                 ? HUDTheme.timelineBlockQuiet
                 : (isUnderPlayhead ? HUDTheme.timelineBlockActive : HUDTheme.timelineBlock)
             guard rect.width >= 6 else {
-                context.setFillColor(fill.cgColor)
-                context.fill([rect])
+                if narrowFill !== fill {
+                    context.setFillColor(fill.cgColor)
+                    narrowFill = fill
+                }
+                // Preserve source-over order even for overlapping subpixel edges.
+                context.fill(rect)
                 continue
             }
+            narrowFill = nil
             HUDTheme.drawSurface(rect, radius: 4, fill: fill, rim: HUDTheme.timelineBorder, lit: false, in: context)
             if isUnderPlayhead {
                 context.setFillColor(HUDTheme.accent.cgColor)
