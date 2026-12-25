@@ -71,6 +71,12 @@ struct VideoTests {
                 }
             }
             let source = CVReadOnlyPixelBuffer(pixels)
+            var attempted = false
+            let fallback = try source.cgImage(materializeNV12: {
+                attempted = true
+                throw VideoError.missingSample
+            })
+            #expect(attempted && fallback.width == 960 && fallback.height == height)
             let preview = try scaler.scaled(source)
             #expect(preview.width == 480 && preview.height == height / 2)
             let original = try source.cgImage()
