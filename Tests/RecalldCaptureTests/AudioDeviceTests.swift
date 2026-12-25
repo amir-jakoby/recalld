@@ -54,12 +54,32 @@ private final class OutputFixture: OutputObserving, Sendable {
     }
 
     func signal(_ value: Bool?) {
-        active.withLock { $0 = value }
+        setWithoutNotification(value)
         callback.withLock { $0 }?(.output)
+    }
+
+    func setWithoutNotification(_ value: Bool?) {
+        active.withLock { $0 = value }
     }
 }
 
 struct AudioDeviceTests {
+    @Test(.timeLimit(.minutes(1))) func transientObserverFailureRecoversWithoutAnotherNotification() async throws {
+        let hal = SimulatedHAL()
+        let output = OutputFixture()
+        output.setWithoutNotification(nil)
+        let driver = AudioDeviceDriver(
+            channel: .system, makeObserver: { output }, quietDelay: .zero, initialDelay: .zero, makeDevice: hal.device)
+        let stream = try await driver.start(exclusions: [])
+        #expect(hal.history == ["open"])
+        output.setWithoutNotification(false)
+        var events = stream.makeAsyncIterator()
+        guard case .systemIdle = await events.next() else { Issue.record("missing recovery"); return }
+        #expect(hal.history == ["open", "park"])
+        await driver.stop()
+        #expect(await events.next() == nil)
+    }
+
     @Test(.timeLimit(.minutes(1))) func parksOnlyWithKnownQuietOutputAndNoMeeting() async throws {
         let hal = SimulatedHAL()
         let output = OutputFixture()

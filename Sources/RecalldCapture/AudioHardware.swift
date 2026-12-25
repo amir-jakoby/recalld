@@ -131,6 +131,7 @@ actor AudioDeviceDriver {
     private let makeObserver: (@Sendable () -> any OutputObserving)?
     private var observer: (any OutputObserving)?
     private var outputActive: Bool?
+    private var outputRetry: ContinuousClock.Instant?
     private var meetingActive = false
     private var cooldown: Task<Void, Never>?
     private var lastSignal: ContinuousClock.Instant?
@@ -199,6 +200,7 @@ actor AudioDeviceDriver {
     private func pollOnce(_ token: UInt64) -> Bool {
         guard generation == token, poll != nil else { return false }
         drain()
+        if let outputRetry, ContinuousClock.now >= outputRetry { updateDemand(token) }
         return true
     }
 
@@ -208,9 +210,18 @@ actor AudioDeviceDriver {
     }
 
     private func readOutput(_ token: UInt64) -> Bool? {
-        try? observer?.refresh { [weak self] change in
+        guard let observer else { return nil }
+        let active = try? observer.refresh { [weak self] change in
             Task(priority: .userInitiated) { await self?.updateDemand(token, changed: change) }
         }
+        // A failed subscription may never provide another edge. Retry on the already-running
+        // drain until the inventory is complete. Only a reliable quiet reading permits parking.
+        if active == nil || !observer.monitoringComplete {
+            outputRetry = .now + .seconds(2)
+            return active == true ? true : nil
+        }
+        outputRetry = nil
+        return active
     }
 
     private func updateDemand(_ token: UInt64, initial: Bool = false, changed: OutputChange? = nil) {
@@ -297,6 +308,7 @@ actor AudioDeviceDriver {
         poll?.cancel()
         poll = nil
         observer = nil
+        outputRetry = nil
         device?.close()
         drain()
         if silence.warning { emit(.silent(false)) }
