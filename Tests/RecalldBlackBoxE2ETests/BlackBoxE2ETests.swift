@@ -15,6 +15,8 @@ import Testing
 /// Headless black-box E2E tests against the real built `recalld-cli` / bundled `Recalld.app`
 /// binaries over real OS pipes, `sandbox-exec`, real muted `AVAudioPlayer`, and offscreen AppKit
 /// layout checks. Runs with zero TCC prompts and zero arbitrary sleeps.
+/// Serialized so the offscreen AppKit/CoreText HUD render tests never race `HUDFixture` CoreText synthesis.
+@Suite(.serialized)
 struct BlackBoxE2ETests {
     private final class TestBundle {}
 
@@ -736,6 +738,8 @@ struct BlackBoxE2ETests {
         // 7. Offscreen render with the industrial picker open succeeds cleanly in both Dark & Light mode.
         model.setTimeRange(.last30Minutes)
         await model.searchTask?.value
+        await model.rangeSummaryTask?.value
+        await model.timelineTask?.value
         model.openTimePanel(.range)
         for dark in [true, false] {
             controller.panel.appearance = HUDTheme.appearance(dark: dark, highContrast: false)

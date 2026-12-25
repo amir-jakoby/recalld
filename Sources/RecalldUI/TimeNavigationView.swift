@@ -405,6 +405,9 @@ final class QuickRangeRow: NSView {
     let filter: TimeRangeFilter
     var selected = false { didSet { if selected != oldValue { needsDisplay = true } } }
     private var hovering = false { didSet { if hovering != oldValue { needsDisplay = true } } }
+    private static let codeFont = HUDTheme.mono(10, .semibold)
+    private static let regularFont = HUDTheme.font(11.5, .regular)
+    private static let selectedFont = HUDTheme.font(11.5, .semibold)
 
     init(filter: TimeRangeFilter) {
         self.filter = filter
@@ -449,7 +452,7 @@ final class QuickRangeRow: NSView {
         let code = NSAttributedString(
             string: filter.codeBadge,
             attributes: [
-                .font: HUDTheme.mono(10, .semibold),
+                .font: Self.codeFont,
                 .foregroundColor: selected ? HUDTheme.accent : HUDTheme.tertiaryText,
             ])
         let cs = code.size()
@@ -458,7 +461,7 @@ final class QuickRangeRow: NSView {
         let label = NSAttributedString(
             string: filter.presetTitle,
             attributes: [
-                .font: HUDTheme.font(11.5, selected ? .semibold : .regular),
+                .font: selected ? Self.selectedFont : Self.regularFont,
                 .foregroundColor: selected
                     ? HUDTheme.primaryText : (hovering ? HUDTheme.primaryText : HUDTheme.secondaryText),
             ])
