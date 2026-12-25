@@ -43,7 +43,8 @@ actor ArchiveIndexer {
     private var audioWaiters: [CheckedContinuation<Void, Never>] = []
     private var pictures: Task<Void, Never>?
     private var audio: Task<Void, Never>?
-    private var revision = 0
+    private var pictureRevision = 0
+    private var audioRevision = 0
     private var ocrError: String?
     private var speechError: String?
     var lastError: String? { ocrError ?? speechError }
@@ -114,7 +115,7 @@ actor ArchiveIndexer {
 
     func schedulePictures() {
         guard picturesActive else { return }
-        revision &+= 1
+        pictureRevision &+= 1
         if pictures == nil {
             pictures = Task(priority: .utility) { [weak self] in await self?.runPictures() }
         }
@@ -122,7 +123,7 @@ actor ArchiveIndexer {
 
     func scheduleAudio() {
         guard audioActive else { return }
-        revision &+= 1
+        audioRevision &+= 1
         if audio == nil {
             audio = Task(priority: .utility) { [weak self] in await self?.runAudio() }
         }
@@ -134,7 +135,8 @@ actor ArchiveIndexer {
     func forceIndexNow() async {
         forceDrainPictures = true
         forceDrainAudio = true
-        revision &+= 1
+        pictureRevision &+= 1
+        audioRevision &+= 1
         if pictures == nil {
             pictures = Task(priority: .userInitiated) { [weak self] in await self?.runPictures() }
         }
@@ -156,7 +158,7 @@ actor ArchiveIndexer {
                     """, arguments: [meetingID])
         }
         forcedAudioMeetingID = meetingID
-        revision &+= 1
+        audioRevision &+= 1
         if audio == nil {
             audio = Task(priority: .userInitiated) { [weak self] in await self?.runAudio() }
         }
@@ -311,7 +313,7 @@ actor ArchiveIndexer {
             do { try await Task.sleep(for: pictureStartDelay) } catch { return }
         }
         while picturesActive && !Task.isCancelled {
-            let version = revision
+            let version = pictureRevision
             do {
                 let hebrewReady = await ocr.hasHebrewModel()
                 let fastCatchUp = (adaptivePacing && dynamicPicturePace <= .milliseconds(40)) || forceDrainPictures
@@ -320,7 +322,7 @@ actor ArchiveIndexer {
                 {
                     let jobs = try await nextImageBatch(hebrewReady: true, limit: 180, chronologicalGOPs: true)
                     guard !jobs.isEmpty else {
-                        if version == revision {
+                        if version == pictureRevision {
                             if forceDrainPictures {
                                 forceDrainPictures = false
                                 if !(enabled && picturesEnabled) { await ocr.releaseMemory() }
@@ -342,7 +344,7 @@ actor ArchiveIndexer {
                 let batchLimit = fastCatchUp ? 12 : 1
                 let jobs = try await nextImageBatch(hebrewReady: hebrewReady, limit: batchLimit)
                 guard !jobs.isEmpty else {
-                    if version == revision {
+                    if version == pictureRevision {
                         if forceDrainPictures {
                             forceDrainPictures = false
                             if !(enabled && picturesEnabled) { await ocr.releaseMemory() }
@@ -1029,7 +1031,7 @@ actor ArchiveIndexer {
             do { try await Task.sleep(for: audioStartDelay) } catch { return }
         }
         while audioActive && !Task.isCancelled {
-            let version = revision
+            let version = audioRevision
             let wasForced = forcedAudioMeetingID
             let wasForceDrain = forceDrainAudio
             do {
@@ -1045,7 +1047,7 @@ actor ArchiveIndexer {
                         if enabled { continue }
                         break
                     }
-                    if version == revision {
+                    if version == audioRevision {
                         // Release Whisper CoreML models once transcription drains, then run
                         // post-call speaker diarization & local meeting briefs on finished meetings.
                         await speech.releaseMemory()
@@ -1053,6 +1055,9 @@ actor ArchiveIndexer {
                         await diarizer.releaseMemory()
                         await generatePendingMeetingBriefs()
                         setAudioPriority(false)
+                        // A seal or meeting close during any of the awaits above sees a running
+                        // worker. Consume its notification before relinquishing the worker slot.
+                        if version != audioRevision { continue }
                         break
                     }
                     continue
