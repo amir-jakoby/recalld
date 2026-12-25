@@ -47,6 +47,12 @@ enum HAL {
         }
     }
 
+    /// A stopped client cannot have active input or output. If the query races a process
+    /// transition or is unsupported, fall through to the original per-stream checks.
+    static func knownIdle(_ id: AudioObjectID) -> Bool {
+        (try? read(id, kAudioProcessPropertyIsRunning, initial: UInt32(0))) == 0
+    }
+
     static func bundleID(_ object: AudioObjectID) throws -> String {
         var addr = address(kAudioProcessPropertyBundleID)
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)

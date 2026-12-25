@@ -141,24 +141,8 @@ public actor MacCallWindowCapturer: CallWindowCapturing {
             }
         guard !candidateBundles.isEmpty else { return nil }
 
-        // Cheap CGWindowList pre-check avoids hammering WindowServer with SCShareableContent
-        // every poll cycle when browsers or Slack are open without an active call/huddle window.
-        let rawWindows =
-            CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        let hasLikelyCallWindow = rawWindows.contains { info in
-            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
-                let canon = candidatePIDs[pid],
-                (info[kCGWindowLayer as String] as? Int) == 0,
-                let bounds = info[kCGWindowBounds as String] as? [String: Any],
-                let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double,
-                w >= 320, h >= 200
-            else { return false }
-            let title = ((info[kCGWindowName as String] as? String) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !title.isEmpty, !Self.isUtilityWindowTitle(title) else { return false }
-            return MacMeetingContextObserver.looksLikeMeetingWindow(title: title, bundle: canon)
-        }
-        guard hasLikelyCallWindow else { return nil }
+        let windows = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID)
+        guard Self.needsWindowScan(windows as? [[String: Any]], candidates: candidatePIDs) else { return nil }
 
         guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         else { return nil }
@@ -430,6 +414,26 @@ public actor MacCallWindowCapturer: CallWindowCapturing {
                     isSlideKeyframe: diff >= Self.slideKeyframeThreshold))
         }
         return results
+    }
+
+    /// Only a conclusive negative can bypass ScreenCaptureKit. WindowServer can withhold
+    /// titles and other metadata even when the window is present in SCShareableContent.
+    nonisolated static func needsWindowScan(_ windows: [[String: Any]]?, candidates: [pid_t: String]) -> Bool {
+        guard let windows, !windows.isEmpty else { return true }
+        return windows.contains { info in
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t else { return true }
+            guard let bundle = candidates[pid] else { return false }
+            if let layer = info[kCGWindowLayer as String] as? Int, layer != 0 { return false }
+            if let bounds = info[kCGWindowBounds as String] as? [String: Any],
+                let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double,
+                w < 320 || h < 200
+            {
+                return false
+            }
+            guard let name = info[kCGWindowName as String] as? String else { return true }
+            let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return title.isEmpty || MacMeetingContextObserver.looksLikeMeetingWindow(title: title, bundle: bundle)
+        }
     }
 
     private static func isUtilityWindowTitle(_ title: String) -> Bool {

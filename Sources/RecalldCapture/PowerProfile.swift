@@ -94,6 +94,7 @@ public struct MacCaptureEnvironment: CaptureEnvironment {
         guard let objects = try? HAL.processes() else { return false }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         for id in objects {
+            if HAL.knownIdle(id) { continue }
             guard let pid: pid_t = try? HAL.read(id, kAudioProcessPropertyPID, initial: 0),
                 pid > 0, pid != ownPID
             else { continue }

@@ -89,6 +89,17 @@ struct VisualTests {
         }
     }
 
+    @Test func missingWindowMetadataCannotSuppressBackgroundMeetings() {
+        let candidates: [pid_t: String] = [71: "com.google.Chrome"]
+        var info: [String: Any] = [kCGWindowOwnerPID as String: pid_t(71), kCGWindowLayer as String: 0]
+        #expect(MacCallWindowCapturer.needsWindowScan(nil, candidates: candidates))
+        #expect(MacCallWindowCapturer.needsWindowScan([info], candidates: candidates))
+        info[kCGWindowName as String] = "Project notes"
+        #expect(!MacCallWindowCapturer.needsWindowScan([info], candidates: candidates))
+        info[kCGWindowName as String] = "Meet - abc-defg-hij"
+        #expect(MacCallWindowCapturer.needsWindowScan([info], candidates: candidates))
+    }
+
     @Test func liveRingEvictionAndLatest() throws {
         let pixels = try capturePixels()
         let ring = LiveFrameRing()

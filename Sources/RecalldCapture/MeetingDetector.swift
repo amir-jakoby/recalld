@@ -45,11 +45,11 @@ public actor MeetingDetector: MeetingDetecting {
         stream = pair.continuation
         refresh(token)
         // Core Audio does not always deliver `kAudioProcessPropertyIsRunningInput` callbacks for
-        // already-running processes (e.g. Zoom starting a call later). A low-frequency 8s safety
-        // heartbeat guarantees we never miss a call start or end without burning CoreAudio XPC wakeups.
+        // already-running processes (e.g. Zoom starting a call later). Keep the two-second fallback
+        // for dropped notifications and calls joined while muted.
         heartbeat = Task(priority: .utility) { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(8)) } catch { return }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
                 await self?.refresh(token)
             }
         }
@@ -119,6 +119,7 @@ public actor MeetingDetector: MeetingDetecting {
                 }
                 if inputs[id] == nil { incomplete = true }
             }
+            if HAL.knownIdle(id) { continue }
             guard let runningIn = try? HAL.read(id, kAudioProcessPropertyIsRunningInput, initial: UInt32(0)),
                 let pid = try? HAL.read(id, kAudioProcessPropertyPID, initial: pid_t(-1))
             else {
