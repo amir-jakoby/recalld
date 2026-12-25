@@ -278,7 +278,7 @@ extension DatabaseStore {
         let snapshot = try DatabaseQueue(path: "")
         try pool.backup(to: snapshot)
         return try snapshot.writeWithoutTransaction { db in
-            let databaseOK = try intact(db)
+            let databaseOK = try intact(db) && Self.backlogIsConsistent(db)
             let foreignKeysOK = try Row.fetchOne(db, sql: "PRAGMA foreign_key_check") == nil
             let tables = try String.fetchAll(
                 db,

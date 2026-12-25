@@ -92,7 +92,7 @@ struct CoreTests {
                 try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations ORDER BY rowid") == [
                     "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8",
                 ])
-            #expect(try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master WHERE type='trigger'") == 6)
+            #expect(try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master WHERE type='trigger'") == 12)
             #expect(try Int.fetchOne(db, sql: "SELECT count(*) FROM pragma_foreign_key_check") == 0)
             for (table, column, prefix) in [
                 ("text_observations", "body", "text"), ("transcript_chunks", "text", "transcript"),

@@ -52,7 +52,7 @@ struct CaptureRuntime: Sendable {
                     INSERT INTO runtime_status(singleton_id,app_pid,app_version,bundle_id,started_at_ms,heartbeat_at_ms,
                       power_profile,capture_paused,perm_screen_recording,perm_accessibility,perm_system_audio,
                       perm_microphone,hw_hevc_available,ocr_queue_depth,audio_tap_silent_warning,last_error)
-                    VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT count(*) FROM frames WHERE ocr_status='pending'),?,?)
+                    VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT pictures FROM backlog_counts WHERE state='pending'),?,?)
                     ON CONFLICT(singleton_id) DO UPDATE SET app_pid=excluded.app_pid,app_version=excluded.app_version,
                       bundle_id=excluded.bundle_id,started_at_ms=excluded.started_at_ms,heartbeat_at_ms=excluded.heartbeat_at_ms,
                       power_profile=excluded.power_profile,capture_paused=excluded.capture_paused,

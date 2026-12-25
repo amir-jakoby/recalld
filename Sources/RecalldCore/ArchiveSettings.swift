@@ -152,45 +152,90 @@ extension DatabaseStore {
     }
 
     public func backlog() async throws -> Backlog {
-        try await pool.read { db in
-            var pendingPic = 0
-            var donePic = 0
-            var skippedPic = 0
-            var totalPic = 0
-            for row in try Row.fetchAll(db, sql: "SELECT ocr_status, count(*) AS cnt FROM frames GROUP BY ocr_status") {
-                let status: String = row["ocr_status"] ?? ""
-                let count: Int = row["cnt"] ?? 0
-                totalPic += count
-                switch status {
-                case "pending": pendingPic = count
-                case "done": donePic = count
-                case "skipped": skippedPic = count
-                default: break
-                }
+        try await pool.read { try Self.readBacklog($0) }
+    }
+
+    static func readBacklog(_ db: Database) throws -> Backlog {
+        // A read-only helper may open an older archive before the app upgrades it.
+        guard try db.tableExists("backlog_counts") else { return try scanBacklog(db) }
+        var result = Backlog()
+        for row in try Row.fetchAll(db, sql: "SELECT state,pictures,audio FROM backlog_counts") {
+            let pictures: Int = row["pictures"]
+            let audio: Int = row["audio"]
+            result.picturesTotal += pictures
+            result.audioTotal += audio
+            switch row["state"] as String {
+            case "pending":
+                result.pictures = pictures
+                result.audio = audio
+            case "done":
+                result.picturesDone = pictures
+                result.audioDone += audio
+            case "skipped":
+                result.picturesSkipped = pictures
+                result.audioDone += audio
+            default: break
             }
-            var pendingAud = 0
-            var doneAud = 0
-            var totalAud = 0
-            for row in try Row.fetchAll(
-                db,
-                sql: """
-                    SELECT asr_status, count(*) AS cnt FROM audio_segments
-                    WHERE status IN ('finalized','recovered') GROUP BY asr_status
-                    """)
-            {
-                let status: String = row["asr_status"] ?? ""
-                let count: Int = row["cnt"] ?? 0
-                totalAud += count
-                switch status {
-                case "pending": pendingAud = count
-                case "done", "skipped": doneAud += count
-                default: break
-                }
-            }
-            return Backlog(
-                pictures: pendingPic, audio: pendingAud, picturesDone: donePic, picturesSkipped: skippedPic,
-                picturesTotal: totalPic, audioDone: doneAud, audioTotal: totalAud)
         }
+        return result
+    }
+
+    /// Audit all eight values independently, including the two states the menu combines.
+    static func backlogIsConsistent(_ db: Database) throws -> Bool {
+        guard try db.tableExists("backlog_counts") else {
+            guard try db.tableExists("grdb_migrations") else { return true }
+            return try Int.fetchOne(db, sql: "SELECT 1 FROM grdb_migrations WHERE identifier='v8'") == nil
+        }
+        return try Bool.fetchOne(
+            db,
+            sql: """
+                WITH p AS (SELECT ocr_status AS state,count(*) AS n FROM frames GROUP BY ocr_status),
+                     a AS (SELECT asr_status AS state,count(*) AS n FROM audio_segments
+                           WHERE status IN ('finalized','recovered') GROUP BY asr_status)
+                SELECT count(*)=4 FROM backlog_counts
+                LEFT JOIN p USING(state) LEFT JOIN a USING(state)
+                WHERE pictures=coalesce(p.n,0) AND audio=coalesce(a.n,0)
+                """) == true
+    }
+
+    static func scanBacklog(_ db: Database) throws -> Backlog {
+        var pendingPic = 0
+        var donePic = 0
+        var skippedPic = 0
+        var totalPic = 0
+        for row in try Row.fetchAll(db, sql: "SELECT ocr_status, count(*) AS cnt FROM frames GROUP BY ocr_status") {
+            let status: String = row["ocr_status"] ?? ""
+            let count: Int = row["cnt"] ?? 0
+            totalPic += count
+            switch status {
+            case "pending": pendingPic = count
+            case "done": donePic = count
+            case "skipped": skippedPic = count
+            default: break
+            }
+        }
+        var pendingAud = 0
+        var doneAud = 0
+        var totalAud = 0
+        for row in try Row.fetchAll(
+            db,
+            sql: """
+                SELECT asr_status, count(*) AS cnt FROM audio_segments
+                WHERE status IN ('finalized','recovered') GROUP BY asr_status
+                """)
+        {
+            let status: String = row["asr_status"] ?? ""
+            let count: Int = row["cnt"] ?? 0
+            totalAud += count
+            switch status {
+            case "pending": pendingAud = count
+            case "done", "skipped": doneAud += count
+            default: break
+            }
+        }
+        return Backlog(
+            pictures: pendingPic, audio: pendingAud, picturesDone: donePic, picturesSkipped: skippedPic,
+            picturesTotal: totalPic, audioDone: doneAud, audioTotal: totalAud)
     }
 }
 
