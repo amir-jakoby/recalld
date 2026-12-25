@@ -3,6 +3,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import RecalldCore
+import RecalldUI
 import Synchronization
 import Testing
 
@@ -140,6 +141,7 @@ private struct SeekMeasurements {
 
 extension PerformanceTests {
     @Test func hevcSettle() async throws {
+        defer { Bench.resources("hevcSettle") }
         let file = try movie()
         let factory = try await backend(file)
         for (first, count) in [(0, 12), (12, 30), (42, 60)] {
@@ -168,5 +170,120 @@ extension PerformanceTests {
             try #require(baseline.submitted == count * 21 && candidate.submitted == 0)
             print("SETTLE gop=\(count) submitted before=\(baseline.submitted) after=\(candidate.submitted)")
         }
+    }
+}
+
+extension PerformanceTests {
+    /// Exercise every frame, then reverse direction across randomly chosen GOPs.
+    @Test(.enabled(if: Bench.stress)) func seekSweep() async throws {
+        defer { Bench.resources("seekSweep") }
+        let file = try movie()
+        let factory = try await backend(file)
+        var old = SeekMeasurements()
+        var new = SeekMeasurements()
+        var seed: UInt64 = 0x53E7
+        for i in -3..<1_000 {
+            if i == 0 {
+                old = SeekMeasurements()
+                new = SeekMeasurements()
+            }
+            seed = seed &* 6_364_136_223_846_793_005 &+ 1
+            let target = (0..<102).contains(i) ? i : Int((seed >> 32) % 102)
+            let first = target < 12 ? 0 : (target < 42 ? 12 : 42)
+            let count = target - first + 1
+            let before, after: [Data]
+            if i.isMultiple(of: 2) {
+                before = try await old.measure(file, factory, first: first, count: count, cacheBytes: 256 << 10)
+                after = try await new.measure(file, factory, first: first, count: count, cacheBytes: 96 << 20)
+            } else {
+                after = try await new.measure(file, factory, first: first, count: count, cacheBytes: 96 << 20)
+                before = try await old.measure(file, factory, first: first, count: count, cacheBytes: 256 << 10)
+            }
+            try #require(before == after, "Seek pixel mismatch, frame \(target)")
+        }
+        try #require(new.submitted == 0)
+        print("BENCH hevc-all-settle n=1000 before \(old.settle.summary) after \(new.settle.summary)")
+        print("BENCH hevc-all-total n=1000 before \(old.overall.summary) after \(new.overall.summary)")
+        print("SETTLE mixed submitted before=\(old.submitted) after=\(new.submitted)")
+    }
+}
+
+/// Measure the real navigation callback, including the default settle deadline.
+/// Only the HEVC input is populated. Playback, clipboard and GPU presentation
+/// are excluded, and each variant owns one long-lived decoder.
+@MainActor
+private final class WarmScrubber {
+    let engine: ScrubEngine
+    var preview = Bench.Times()
+    var exact = Bench.Times()
+
+    init(_ factory: @escaping DecoderFactory, bytes: Int) {
+        engine = ScrubEngine(
+            sources: .init(
+                live: { _ in nil }, thumbnail: { _ in nil },
+                decoder: HEVCDecoder(cacheBytes: bytes, makeDecoder: factory),
+                still: { _ in throw ArchiveError.invalid }, adjacentSync: { _, _, _ in nil }))
+    }
+
+    func measure(_ target: Moment, generation: UInt64) async throws -> [Data] {
+        let (events, continuation) = AsyncStream<(FrameDisplay, UInt64)>.makeStream()
+        engine.onDisplay = { frame, tag in continuation.yield((frame, tag)) }
+        defer {
+            engine.onDisplay = nil
+            continuation.finish()
+        }
+        let start = Bench.Instant()
+        engine.show(target, generation: generation)
+        var first: CGImage?
+        for await (frame, tag) in events {
+            switch frame.fidelity {
+            case .preview:
+                preview.record(since: start)
+                first = frame.image
+            case .exact:
+                exact.record(since: start)
+            case .approximate:
+                throw ArchiveError.damaged
+            }
+            try #require(frame.frameID == target.id && tag == generation)
+            if frame.fidelity == .exact {
+                return try [pixels(#require(first)), pixels(#require(frame.image))]
+            }
+        }
+        throw CancellationError()
+    }
+}
+
+extension PerformanceTests {
+    @MainActor @Test(.timeLimit(.minutes(1))) func warmedHUDFullSettle() async throws {
+        defer { Bench.resources("warmedHUDFullSettle") }
+        let file = try movie()
+        let factory = try await backend(file)
+        let target = Moment(
+            id: 42, timeMS: 82_000,
+            media: MediaRef(
+                chunkID: 1, file: file, isMovie: true, frameIndex: 41, ptsNS: 82_000_000_000,
+                sync: SyncRef(frameID: 13, index: 12, ptsNS: 24_000_000_000)))
+        let old = WarmScrubber(factory, bytes: 256 << 10)
+        let new = WarmScrubber(factory, bytes: 96 << 20)
+        defer {
+            old.engine.cancel()
+            new.engine.cancel()
+        }
+        for tag: UInt64 in 0..<24 {
+            if tag == 3 {
+                old.preview = Bench.Times()
+                new.preview = Bench.Times()
+                old.exact = Bench.Times()
+                new.exact = Bench.Times()
+            }
+            let first = tag.isMultiple(of: 2) ? old : new
+            let second = tag.isMultiple(of: 2) ? new : old
+            let left = try await first.measure(target, generation: tag)
+            let right = try await second.measure(target, generation: tag)
+            try #require(left == right, "Scrubber preview or exact pixels differ")
+        }
+        print("BENCH hud-warm-preview n=21 before \(old.preview.summary) after \(new.preview.summary)")
+        print("BENCH hud-warm-settle n=21 before \(old.exact.summary) after \(new.exact.summary)")
     }
 }
