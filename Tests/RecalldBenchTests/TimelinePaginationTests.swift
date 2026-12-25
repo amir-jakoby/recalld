@@ -90,3 +90,27 @@ struct TimelinePaginationParityTests {
         }
     }
 }
+
+extension PerformanceTests {
+    @Test func scopedTimeline() throws {
+        let archive = try PerfArchive.database { try PerfArchive.frames($0, pending: 0, perSegment: 6) }
+        try archive.read { db in
+            let scenarios: [(String, [String], String?, Int)] = [
+                ("empty", [], nil, 0), ("none", ["missing"], nil, 0), ("one", ["app.1"], nil, 0),
+                ("both", ["app.1", "app.2"], "app.2", 0), ("one-deep", ["app.1"], nil, 1000),
+            ]
+            for (name, bundles, filter, offset) in scenarios {
+                var args: Object = [
+                    "start_iso": .string(Timestamp.iso(PerfArchive.epoch)),
+                    "end_iso": .string(Timestamp.iso(PerfArchive.epoch + 604_800_000)),
+                ]
+                if let filter { args["bundle_id"] = .string(filter) }
+                let request = try PerfArchive.request(
+                    db, .timeline, args: args, scope: Scope(apps: bundles), position: offset)
+                try Bench.compare(
+                    "timeline-scope-\(name)", before: { try visits(db, request, baseline: true) },
+                    after: { try visits(db, request, baseline: false) })
+            }
+        }
+    }
+}
