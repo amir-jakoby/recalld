@@ -59,51 +59,90 @@ public final class VisualCaptureAdapter: VisualCapturing {
         return pair.stream
     }
 
+    private func runningBundleMap() -> [pid_t: String] {
+        var map: [pid_t: String] = [:]
+        for app in NSWorkspace.shared.runningApplications {
+            if let bundle = app.bundleIdentifier {
+                map[app.processIdentifier] = bundle
+            }
+        }
+        return map
+    }
+
+    private func localBlockedPIDs(from bundlesByPID: [pid_t: String]) -> Set<pid_t> {
+        var blocked: Set<pid_t> = [getpid()]
+        for (pid, bundle) in bundlesByPID where exclusions.bundles.contains(bundle) {
+            blocked.insert(pid)
+        }
+        return blocked
+    }
+
+    private func localExcludedWindowIDs(from bundlesByPID: [pid_t: String]) -> Set<CGWindowID> {
+        guard exclusions.hasWindowFilters else { return [] }
+        let windows =
+            CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        var excluded: Set<CGWindowID> = []
+        for window in windows {
+            guard window[kCGWindowLayer as String] as? Int == 0,
+                let id = window[kCGWindowNumber as String] as? Int,
+                let name = window[kCGWindowName as String] as? String, !name.isEmpty
+            else { continue }
+            let ownerPID = window[kCGWindowOwnerPID as String] as? pid_t ?? 0
+            let ownerBundle = bundlesByPID[ownerPID] ?? ""
+            if exclusions.excludes(bundle: ownerBundle, title: name) {
+                excluded.insert(CGWindowID(clamping: id))
+            }
+        }
+        return excluded
+    }
+
     /// Called on activation, display changes and changes to window exclusions.
     public func refresh() async throws {
         guard sink != nil else { return }
         let active = NSScreen.main?.cgDirectDisplayID ?? CGMainDisplayID()
-        // Avoid hammering WindowServer with SCShareableContent on every app switch when the
-        // active display did not change and no exclusion filters could have shifted.
-        if current != nil, let selected, selected.display == active,
-            exclusions.bundles.isEmpty, !exclusions.hasWindowFilters
-        {
-            return
+        let bundles = runningBundleMap()
+        bundleByPID = bundles
+        // Fast local pre-check: avoid hammering WindowServer / replayd with SCShareableContent
+        // on every 5s tick or app switch when display, blocked apps, and excluded windows are unchanged.
+        if current != nil, let selected, selected.display == active {
+            let blockedPIDs = localBlockedPIDs(from: bundles)
+            let excludedWindows = localExcludedWindowIDs(from: bundles)
+            if blockedPIDs == selected.processes, excludedWindows == selected.windows {
+                return
+            }
         }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first(where: { $0.displayID == active }) ?? content.displays.first
         else { throw VisualCaptureError.noDisplay }
-        bundleByPID = Dictionary(
-            content.applications.map { ($0.processID, $0.bundleIdentifier) },
-            uniquingKeysWith: { first, _ in first })
         let blocked = content.applications.filter {
             $0.processID == getpid() || exclusions.bundles.contains($0.bundleIdentifier)
         }
         let blockedPIDs = Set(blocked.map(\.processID))
         let titled = content.windows.filter { window in
-            guard let title = window.title, exclusions.hasWindowFilters else { return false }
+            guard window.windowLayer == 0, let title = window.title, !title.isEmpty, exclusions.hasWindowFilters
+            else { return false }
             let bundle = window.owningApplication?.bundleIdentifier ?? ""
             return exclusions.excludes(bundle: bundle, title: title)
         }
         let filter: SCContentFilter
-        let processSet: Set<pid_t>
-        if !exclusions.hasWindowFilters {
+        if titled.isEmpty {
             filter = SCContentFilter(display: display, excludingApplications: blocked, exceptingWindows: [])
-            processSet = blockedPIDs
         } else {
             // With an *excluding* application filter, exceptions re-include
-            // windows. Use the including form so title matches are subtracted.
+            // windows. Use the including form only while excluded windows are actually on screen.
             let allowed = content.applications.filter { !blockedPIDs.contains($0.processID) }
             filter = SCContentFilter(display: display, including: allowed, exceptingWindows: titled)
-            processSet = Set(allowed.map(\.processID))
         }
         let scale = Double(filter.pointPixelScale)
         let size = CGSize(
             width: (filter.contentRect.width * scale).rounded(),
             height: (filter.contentRect.height * scale).rounded())
+        // Track only blockedPIDs + subtracted window IDs so unrelated background daemons
+        // starting or exiting never tear down and restart SCStream.
         let next = Selection(
             display: display.displayID, pixels: size, scale: scale,
-            processes: processSet, windows: Set(titled.map(\.windowID)))
+            processes: blockedPIDs, windows: Set(titled.map(\.windowID)))
         guard selected != next else { return }
         await disconnect()
         guard sink != nil else { return }
