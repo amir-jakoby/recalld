@@ -25,7 +25,7 @@ func eventually(
 }
 
 func scratchStore() throws -> DatabaseStore {
-    let home = try RecalldPaths.resolve().home.appending(path: UUID().uuidString)
+    let home = RecalldPaths.testScratch()
     return try DatabaseStore(.init(home: home), readOnly: false)
 }
 

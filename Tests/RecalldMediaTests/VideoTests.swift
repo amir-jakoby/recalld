@@ -36,7 +36,7 @@ func syntheticPixels(_ index: Int = 0, width: Int = 640, height: Int = 360, surf
 struct VideoTests {
     let store: DatabaseStore
     init() throws {
-        let root = try RecalldPaths.resolve().home.appending(path: UUID().uuidString)
+        let root = RecalldPaths.testScratch()
         store = try DatabaseStore(RecalldPaths(home: root), readOnly: false)
     }
 

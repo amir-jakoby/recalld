@@ -18,7 +18,7 @@ struct ContractTests {
     let end = "2023-11-14T23:00:00Z"
 
     init() throws {
-        let paths = try RecalldPaths(home: RecalldPaths.resolve().home.appending(path: UUID().uuidString))
+        let paths = RecalldPaths(home: RecalldPaths.testScratch())
         store = try DatabaseStore(paths, readOnly: false)
         let replay = ReplayDriver(store: store)
         for name in ["terminal-compiler-error", "hebrish-slack-ocr", "bilingual-meeting"] {

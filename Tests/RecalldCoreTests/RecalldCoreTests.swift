@@ -11,7 +11,7 @@ struct CoreTests {
     let paths: RecalldPaths
     let store: DatabaseStore
     init() throws {
-        paths = try RecalldPaths(home: RecalldPaths.resolve().home.appending(path: UUID().uuidString))
+        paths = RecalldPaths(home: RecalldPaths.testScratch())
         store = try DatabaseStore(paths, readOnly: false)
     }
 
@@ -202,9 +202,29 @@ struct CoreTests {
         #expect(try store.thumbs?.queue.read { try Int.fetchOne($0, sql: "SELECT count(*) FROM thumbnails") } == 0)
         #expect(!FileManager.default.fileExists(atPath: paths.media.appending(path: "terminal.heic").path))
         #expect(FileManager.default.fileExists(atPath: audio.path))
+        // Under .stopGrowing (5–20 GiB free), small archives under the 2 GiB protected floor stay intact.
         #expect(try worker.run(freeBytes: 19 * RetentionWorker.gib) == .stopGrowing)
-        #expect(!FileManager.default.fileExists(atPath: audio.path))
+        #expect(FileManager.default.fileExists(atPath: audio.path))
+        // Under .pauseVisual (< 5 GiB free), emergency eviction reclaims disk down to 0 and logs a low_disk gap.
         #expect(try worker.run(freeBytes: 4 * RetentionWorker.gib) == .pauseVisual)
+        #expect(!FileManager.default.fileExists(atPath: audio.path))
         #expect(try store.pool.read { try String.fetchOne($0, sql: "SELECT reason FROM capture_gaps") } == "low_disk")
+    }
+
+    @Test func stopGrowingProtectsSmallArchiveAndTrimsLargeArchiveAboveFloor() {
+        let gib = RetentionWorker.gib
+        // 18 GiB free with only 437 MiB used on a 40 GiB budget must never clamp target to 0.
+        let smallUsed: Int64 = 437 * (1 << 20)
+        #expect(
+            RetentionWorker.targetMediaBytes(used: smallUsed, budget: 40 * gib, freeBytes: 18 * gib)
+                == RetentionWorker.minProtectedMediaBytes)
+        // 18 GiB free with 15 GiB used trims the oldest 2 GiB while keeping 13 GiB intact.
+        #expect(
+            RetentionWorker.targetMediaBytes(used: 15 * gib, budget: 40 * gib, freeBytes: 18 * gib)
+                == 13 * gib)
+        // Emergency < 5 GiB free reclaims aggressively down to 0 for small archives.
+        #expect(RetentionWorker.targetMediaBytes(used: smallUsed, budget: 40 * gib, freeBytes: 4 * gib) == 0)
+        // >= 20 GiB free enforces only the configured budget.
+        #expect(RetentionWorker.targetMediaBytes(used: 50 * gib, budget: 40 * gib, freeBytes: 25 * gib) == 40 * gib)
     }
 }

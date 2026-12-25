@@ -329,7 +329,8 @@ public struct HUDArchive: HUDDataSource {
 
     public func recent(source: SourceFilter, timeRange: ClosedRange<Int64>?, limit: Int) async throws -> [HUDResult] {
         try await store.pool.read { db in
-            var results: [HUDResult] = []
+            var screenResults: [HUDResult] = []
+            var meetingResults: [HUDResult] = []
             if source != .meetings {
                 let rows: [Row]
                 if let range = timeRange {
@@ -372,7 +373,7 @@ public struct HUDArchive: HUDDataSource {
                     let start: Int64 = row["started_at_ms"]
                     let end: Int64 = row["ended_at_ms"]
                     let timeMS = (row["frame_ms"] as Int64?) ?? end
-                    results.append(
+                    screenResults.append(
                         HUDResult(
                             id: "s\(row["id"] as Int64)", kind: .screen(frameID: frame), appName: row["name"],
                             bundleID: row["bundle_id"], title: title, timeMS: timeMS,
@@ -416,14 +417,24 @@ public struct HUDArchive: HUDDataSource {
                     let participants: Int = row["participants"]
                     let cleanTitle = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                     let displayTitle = cleanTitle.isEmpty ? "\(appLabel) Call" : cleanTitle
-                    results.append(
+                    meetingResults.append(
                         HUDResult(
                             id: "m\(id)", kind: .meeting(meetingID: id, chunkID: nil), appName: appLabel,
                             bundleID: bundleID, title: displayTitle, timeMS: start, snippet: displayTitle,
                             durationMS: duration, participantCount: participants))
                 }
             }
-            return Array(results.sorted { ($0.timeMS, $0.id) > ($1.timeMS, $1.id) }.prefix(limit))
+            if source == .all, !meetingResults.isEmpty, !screenResults.isEmpty {
+                // Reserve slots for recent meetings so high-frequency screen segments today never
+                // completely bury yesterday's recorded calls in the combined "All" rail.
+                let reservedMeetings = min(meetingResults.count, min(limit / 4, timeRange == nil ? 8 : 20))
+                let keptMeetings = Array(meetingResults.prefix(reservedMeetings))
+                let screenBudget = max(0, limit - keptMeetings.count)
+                let combined = Array(screenResults.prefix(screenBudget)) + keptMeetings
+                return combined.sorted { ($0.timeMS, $0.id) > ($1.timeMS, $1.id) }
+            }
+            return Array(
+                (screenResults + meetingResults).sorted { ($0.timeMS, $0.id) > ($1.timeMS, $1.id) }.prefix(limit))
         }
     }
 

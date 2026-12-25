@@ -19,8 +19,7 @@ private func names(in folder: URL) throws -> Set<String> {
 }
 
 private func scratchFolder(_ name: String) throws -> URL {
-    let folder = try RecalldPaths.resolve().home.appending(
-        path: "\(UUID().uuidString)/\(name)", directoryHint: .isDirectory)
+    let folder = RecalldPaths.testScratch("\(UUID().uuidString)/\(name)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     return folder
 }

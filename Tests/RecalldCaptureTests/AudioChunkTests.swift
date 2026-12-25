@@ -8,7 +8,7 @@ import Testing
 @testable import RecalldCapture
 
 func captureStore() throws -> DatabaseStore {
-    let home = try RecalldPaths.resolve().home.appending(path: UUID().uuidString)
+    let home = RecalldPaths.testScratch()
     return try DatabaseStore(RecalldPaths(home: home), readOnly: false)
 }
 
