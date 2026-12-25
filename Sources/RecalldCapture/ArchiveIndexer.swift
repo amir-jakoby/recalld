@@ -237,33 +237,40 @@ actor ArchiveIndexer {
         "net.whatsapp.WhatsApp", "ru.keepcoder.Telegram", "com.apple.MobileSMS",
     ]
 
+    static func imageRows(
+        _ db: Database, hebrewReady: Bool, oldest: Int64, limit: Int, chronologicalGOPs: Bool
+    ) throws -> [Row] {
+        let gopOrder = chronologicalGOPs ? "ASC" : "DESC"
+        // Newest movie chunk first; inside each chunk decode strictly forward (frame_index ASC)
+        // so HEVCDecoder streams each GOP linearly in O(N) hardware passes.
+        return try Row.fetchAll(
+            db,
+            sql: """
+                SELECT f.id,f.segment_id,f.media_chunk_id,f.captured_at_ms,f.frame_index,f.hebrew_hint,
+                    a.bundle_id,m.file_rel_path,m.status,s.window_title,ax.body,
+                    keyframe.frame_index AS sync_index,keyframe.pts_ns AS sync_pts
+                FROM frames f JOIN media_chunks m ON m.id=f.media_chunk_id
+                JOIN segments s ON s.id=f.segment_id
+                JOIN apps a ON a.id=s.app_id
+                LEFT JOIN frames keyframe ON keyframe.media_chunk_id=m.id
+                    AND keyframe.frame_index=f.preceding_sync_idx AND keyframe.is_keyframe=1
+                LEFT JOIN text_observations ax ON ax.id=4*f.id+1
+                WHERE f.ocr_status='pending'
+                  AND (? OR f.hebrew_hint=0 OR NOT EXISTS (SELECT 1 FROM text_observations WHERE id=4*f.id))
+                  AND (m.status IN ('finalized','recovered')
+                  OR (m.status='open' AND f.id>=?))
+                ORDER BY f.media_chunk_id DESC, coalesce(f.preceding_sync_idx, 0) \(gopOrder), f.frame_index ASC
+                LIMIT ?
+                """, arguments: [hebrewReady, oldest, max(1, limit)])
+    }
+
     private func nextImageBatch(hebrewReady: Bool, limit: Int, chronologicalGOPs: Bool = false) async throws
         -> [ImageJob]
     {
         let oldest = frames.newestFirst.last?.id ?? Int64.max
-        let gopOrder = chronologicalGOPs ? "ASC" : "DESC"
         return try await store.pool.read { db in
-            // Newest movie chunk first; inside each chunk decode strictly forward (frame_index ASC)
-            // so HEVCDecoder streams each GOP linearly in O(N) hardware passes.
-            let rows = try Row.fetchAll(
-                db,
-                sql: """
-                    SELECT f.id,f.segment_id,f.media_chunk_id,f.captured_at_ms,f.frame_index,f.hebrew_hint,
-                        a.bundle_id,m.file_rel_path,m.status,s.window_title,ax.body,
-                        keyframe.frame_index AS sync_index,keyframe.pts_ns AS sync_pts
-                    FROM frames f JOIN media_chunks m ON m.id=f.media_chunk_id
-                    JOIN segments s ON s.id=f.segment_id
-                    JOIN apps a ON a.id=s.app_id
-                    LEFT JOIN frames keyframe ON keyframe.media_chunk_id=m.id
-                        AND keyframe.frame_index=f.preceding_sync_idx AND keyframe.is_keyframe=1
-                    LEFT JOIN text_observations ax ON ax.id=4*f.id+1
-                    WHERE f.ocr_status='pending'
-                      AND (? OR f.hebrew_hint=0 OR NOT EXISTS (SELECT 1 FROM text_observations WHERE id=4*f.id))
-                      AND (m.status IN ('finalized','recovered')
-                      OR (m.status='open' AND f.id>=?))
-                    ORDER BY f.media_chunk_id DESC, coalesce(f.preceding_sync_idx, 0) \(gopOrder), f.frame_index ASC
-                    LIMIT ?
-                    """, arguments: [hebrewReady, oldest, max(1, limit)])
+            let rows = try Self.imageRows(
+                db, hebrewReady: hebrewReady, oldest: oldest, limit: limit, chronologicalGOPs: chronologicalGOPs)
             return rows.map { row in
                 var sync: HEVCDecoder.SyncPoint?
                 if let index: Int = row["sync_index"], let pts: Int64 = row["sync_pts"] {

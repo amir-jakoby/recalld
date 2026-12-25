@@ -122,17 +122,21 @@ public struct DatabaseStore: Sendable {
         }
         pool = try DatabasePool(path: paths.database.path, configuration: config)
         if !readOnly {
-            var migrator = DatabaseMigrator()
-            migrator.registerMigration("v1") { try $0.execute(sql: Schema.v1) }
-            migrator.registerMigration("v2") { try $0.execute(sql: Schema.v2) }
-            migrator.registerMigration("v3") { try $0.execute(sql: Schema.v3) }
-            migrator.registerMigration("v4") { try $0.execute(sql: Schema.v4) }
-            migrator.registerMigration("v5") { try $0.execute(sql: Schema.v5) }
-            migrator.registerMigration("v6") { try $0.execute(sql: Schema.v6) }
-            migrator.registerMigration("v7") { try $0.execute(sql: Schema.v7) }
-            try migrator.migrate(pool)
+            try Self.migrator.migrate(pool)
         }
         thumbs = readOnly ? nil : try ThumbsStore(paths, writer: pool)
+    }
+
+    static var migrator: DatabaseMigrator {
+        var migrator = DatabaseMigrator()
+        migrator.registerMigration("v1") { try $0.execute(sql: Schema.v1) }
+        migrator.registerMigration("v2") { try $0.execute(sql: Schema.v2) }
+        migrator.registerMigration("v3") { try $0.execute(sql: Schema.v3) }
+        migrator.registerMigration("v4") { try $0.execute(sql: Schema.v4) }
+        migrator.registerMigration("v5") { try $0.execute(sql: Schema.v5) }
+        migrator.registerMigration("v6") { try $0.execute(sql: Schema.v6) }
+        migrator.registerMigration("v7") { try $0.execute(sql: Schema.v7) }
+        return migrator
     }
 }
 
