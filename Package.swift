@@ -78,7 +78,8 @@ let package = Package(
         .testTarget(
             name: "RecalldUITests", dependencies: tests + ["RecalldCapture", "RecalldUI"], swiftSettings: warnings),
         .testTarget(
-            name: "RecalldBenchTests", dependencies: tests + ["RecalldCapture", "RecalldUI"], swiftSettings: warnings),
+            name: "RecalldBenchTests", dependencies: tests + ["RecalldCapture", "RecalldUI"],
+            resources: [.copy("hevc-seek.fixture")], swiftSettings: warnings),
         .testTarget(
             name: "RecalldMCPContractTests", dependencies: tests + ["RecalldTool", "RecalldApp", mcp],
             swiftSettings: warnings),

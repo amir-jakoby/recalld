@@ -11,17 +11,25 @@ import Testing
 struct PerformanceTests {}
 
 enum Bench {
-    private struct Times {
+    struct Instant {
+        let cpu = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)
+        let wall = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+    }
+
+    struct Times {
         var wall = [UInt64]()
         var cpu = [UInt64]()
 
         mutating func sample<T>(_ body: () throws -> T) rethrows -> T {
-            let process = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)
-            let start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            let start = Instant()
             let result = try body()
-            wall.append(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start)
-            cpu.append(clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) - process)
+            record(since: start)
             return result
+        }
+
+        mutating func record(since start: Instant) {
+            wall.append(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start.wall)
+            cpu.append(clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) - start.cpu)
         }
 
         var summary: String {
