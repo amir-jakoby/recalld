@@ -317,7 +317,8 @@ extension SearchService {
         if let ids = try sparseScreenIDs(db, needles: needles),
             ids.count <= db.maximumStatementArgumentCount - f.count
         {
-            let placeholders = ids.map { _ in "?" }.joined(separator: ",")
+            let placeholders = String(repeating: "?,", count: ids.count).dropLast()
+            let bindings = StatementArguments(ids)
             let tied =
                 try person != nil && ids.count > 1
                 && Int.fetchOne(
@@ -325,10 +326,11 @@ extension SearchService {
                     sql: """
                         SELECT 1 FROM text_observations WHERE id IN (\(placeholders))
                         GROUP BY captured_at_ms HAVING count(*)>1 LIMIT 1
-                        """, arguments: StatementArguments(ids)) != nil
+                        """, arguments: bindings) != nil
             if !tied {
-                let keys = ids.map { f.bind($0) }.joined(separator: ",")
-                f.clauses.append("o.id IN (\(keys))")
+                // These anonymous parameters follow the numbered scope and LIKE bindings.
+                f.clauses.append("o.id IN (\(placeholders))")
+                f.arguments += bindings
                 access = "NOT INDEXED"
             }
         }

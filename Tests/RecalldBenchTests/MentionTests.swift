@@ -55,6 +55,28 @@ extension PerformanceTests {
 }
 
 struct MentionParityTests {
+    @Test func candidateIDsFollowScopeAndSnapshotBindingsAtTheDensityCutoff() throws {
+        let archive = try PerfArchive.database { db in
+            try PerfArchive.text(db, count: 540)
+            try db.execute(sql: "UPDATE text_observations SET body='Rina' WHERE frame_id<=512")
+        }
+        try archive.write { db in
+            let request = try PerfArchive.request(
+                db, .personTimeline,
+                args: ["person": .string("Rina"), "end_iso": .string(Timestamp.iso(PerfArchive.epoch + 540_000))],
+                scope: Scope(since: PerfArchive.epoch + 400_000, apps: ["app.1", "app.3"]),
+                ceiling: 264, published: 330)
+            let expected = try mentions(db, request, baseline: true)
+            let frames: [Int] = expected.map { $0["frame_id"] }
+            #expect(frames == Array((211...264).reversed()))
+            #expect(try SearchService.sparseScreenIDs(db, needles: ["Rina"])?.count == 512)
+            #expect(try mentions(db, request, baseline: false) == expected)
+            try db.execute(sql: "UPDATE text_observations SET body='Rina' WHERE frame_id=513")
+            #expect(try SearchService.sparseScreenIDs(db, needles: ["Rina"]) == nil)
+            #expect(try mentions(db, request, baseline: false) == expected)
+        }
+    }
+
     @Test func sparseAndDenseMatchOnAllSignaturesAndContinuationBytes() throws {
         let store = try DatabaseStore(RecalldPaths(home: RecalldPaths.testScratch()), readOnly: false)
         let service = SearchService(store: store)
