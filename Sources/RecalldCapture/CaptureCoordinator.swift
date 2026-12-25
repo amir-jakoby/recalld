@@ -194,10 +194,11 @@ public actor CaptureCoordinator {
     public func status() async -> CaptureStatus {
         let health = await audio.health
         let indexing = await indexer.lastError
+        let visualError = (await visual.telemetry).throttled ? "visual_stream_restart_storm" : nil
         return CaptureStatus(
             profile: profile, pausedReason: pauseReason, meetingID: health.meetingID,
             hardwareHEVC: await video.hardwareAvailable, userIdle: userIdle, audioSilent: health.silent,
-            lastError: lastError ?? health.error ?? indexing, indexingActive: indexingActive,
+            lastError: lastError ?? visualError ?? health.error ?? indexing, indexingActive: indexingActive,
             meetingBundle: health.meetingBundle, meetingTitle: health.meetingTitle,
             meetingStartedAtMS: health.meetingStartedAtMS, activeSpeaker: health.activeSpeaker)
     }
