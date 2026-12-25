@@ -39,17 +39,19 @@ private func previousSummary(_ db: Database, _ range: ClosedRange<Int64>) throws
 }
 extension PerformanceTests {
     @Test func timePicker() throws {
-        let archive = try PerfArchive.database { try PerfArchive.frames($0, pending: 0, perSegment: 6) }
+        func seed(_ db: Database) throws {
+            try PerfArchive.frames(db, pending: 0, perSegment: 6)
+        }
+        let old = try PerfArchive.database(v7: true, seed: seed)
+        let new = try PerfArchive.database(seed: seed)
         let first = PerfArchive.epoch
         let last = first + 135_000 * 2_000
-        try archive.read { db in
-            for (name, range) in [
-                ("recent", (last - 600_000)...last), ("early", first...(first + 600_000)), ("all", first...last),
-            ] {
-                try Bench.compare(
-                    "range-\(name)", before: { try previousSummary(db, range) },
-                    after: { try HUDArchive.rangeSummary(db, range) })
-            }
+        for (name, range) in [
+            ("recent", (last - 600_000)...last), ("early", first...(first + 600_000)), ("all", first...last),
+        ] {
+            try Bench.compare(
+                "range-\(name)", before: { try old.read { try previousSummary($0, range) } },
+                after: { try new.read { try HUDArchive.rangeSummary($0, range) } })
         }
     }
 }
@@ -57,7 +59,7 @@ extension PerformanceTests {
 struct TimePickerParityTests {
     @Test func inclusiveEndpointsAndOnlyDisplayVisits() throws {
         let archive = try PerfArchive.database { db in
-            try PerfArchive.frames(db, count: 800, pending: 0, perSegment: 6)
+            try PerfArchive.frames(db, count: 5_600, pending: 0, perSegment: 6)
             try PerfArchive.audio(db, count: 4)
             try db.execute(
                 sql: """

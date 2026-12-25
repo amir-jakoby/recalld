@@ -576,3 +576,7 @@ CREATE INDEX idx_capture_gaps_open ON capture_gaps(pipeline, reason) WHERE ended
 
 -- Avoid rescanning every observation to enforce the FK for each deleted orphan.
 CREATE INDEX idx_text_obs_content ON text_observations(text_content_id);
+
+-- Cover the picker summary and discovery of visits in a narrow display interval.
+CREATE INDEX idx_display_time_segment ON frames(captured_at_ms DESC, id DESC, segment_id)
+    WHERE capture_kind='display';

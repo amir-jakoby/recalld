@@ -451,18 +451,35 @@ public struct HUDArchive: HUDDataSource {
                 SELECT count(*) AS c, min(captured_at_ms) AS lo, max(captured_at_ms) AS hi
                 FROM frames WHERE capture_kind='display' AND captured_at_ms BETWEEN ? AND ?
                 """, arguments: [range.lowerBound, range.upperBound])
-        let segCount =
-            try Int.fetchOne(
-                db,
-                sql: """
-                    SELECT count(*) FROM segments s
-                    WHERE s.started_at_ms <= ? AND s.ended_at_ms >= ?
-                      AND EXISTS (
-                        SELECT 1 FROM frames f WHERE f.segment_id=s.id AND f.capture_kind='display'
-                          AND f.captured_at_ms BETWEEN ? AND ?
-                      )
-                    """,
-                arguments: [range.upperBound, range.lowerBound, range.lowerBound, range.upperBound]) ?? 0
+        let frameCount: Int = frameRow?["c"] ?? 0
+        // Avoid walking historical segments for a small edit. Bound the temporary
+        // distinct set for large ranges by retaining the original existence probe.
+        let segCount: Int
+        if frameCount <= 4096 {
+            segCount =
+                try Int.fetchOne(
+                    db,
+                    sql: """
+                        SELECT count(*) FROM (
+                            SELECT DISTINCT segment_id FROM frames
+                            WHERE capture_kind='display' AND captured_at_ms BETWEEN ? AND ?
+                        ) AS visits CROSS JOIN segments s ON s.id=visits.segment_id
+                        WHERE s.started_at_ms <= ? AND s.ended_at_ms >= ?
+                        """, arguments: [range.lowerBound, range.upperBound, range.upperBound, range.lowerBound]) ?? 0
+        } else {
+            segCount =
+                try Int.fetchOne(
+                    db,
+                    sql: """
+                        SELECT count(*) FROM segments s
+                        WHERE s.started_at_ms <= ? AND s.ended_at_ms >= ?
+                          AND EXISTS (
+                            SELECT 1 FROM frames f WHERE f.segment_id=s.id AND f.capture_kind='display'
+                              AND f.captured_at_ms BETWEEN ? AND ?
+                          )
+                        """,
+                    arguments: [range.upperBound, range.lowerBound, range.lowerBound, range.upperBound]) ?? 0
+        }
         let meetingCount =
             try Int.fetchOne(
                 db,
@@ -474,7 +491,7 @@ public struct HUDArchive: HUDDataSource {
                           m.started_at_ms) >= ?
                     """, arguments: [range.upperBound, range.lowerBound]) ?? 0
         return TimeRangeSummary(
-            frameCount: frameRow?["c"] ?? 0, segmentCount: segCount, meetingCount: meetingCount,
+            frameCount: frameCount, segmentCount: segCount, meetingCount: meetingCount,
             firstMS: frameRow?["lo"], lastMS: frameRow?["hi"])
     }
 
