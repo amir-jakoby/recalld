@@ -108,13 +108,16 @@ extension SearchService {
         sf.clauses.append("o.captured_at_ms >= \(sf.bind(cutoff))")
         sf.clauses.append("o.frame_id <= \(sf.bind(request.frozen.max_capture_id))")
         sf.clauses.append("o.published_seq <= \(sf.bind(request.frozen.max_published_seq))")
+        // An unrestricted scan can stop at 120 recent observations. A sparse
+        // app scope may never reach 120, so let SQLite start from the owners.
+        let access = request.scope.apps == nil ? "INDEXED BY idx_text_obs_time_id" : ""
         return try Row.fetchAll(
             db,
             sql: """
                 SELECT o.frame_id, o.captured_at_ms, o.source_code, o.body,
                        a.name AS app_name, a.bundle_id, s.window_title, s.url,
                        r.capture_kind, bc.kind AS bg_kind
-                FROM text_observations o INDEXED BY idx_text_obs_time_id
+                FROM text_observations o \(access)
                 JOIN frames r ON r.id = o.frame_id
                 JOIN segments s ON s.id = r.segment_id
                 JOIN apps a ON a.id = o.app_id

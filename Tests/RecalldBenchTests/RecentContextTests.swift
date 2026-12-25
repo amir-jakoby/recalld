@@ -85,6 +85,29 @@ extension PerformanceTests {
 }
 
 struct RecentContextParityTests {
+    @Test func sparseScopesDoNotWalkUnrelatedHistory() throws {
+        let archive = try PerfArchive.database { try recentFixture($0, observations: 2_700) }
+        for analyzed in [false, true] {
+            if analyzed { try archive.write { try $0.execute(sql: "ANALYZE") } }
+            try archive.read { db in
+                for apps in [["app.21"], ["app.21", "app.22"], ["missing.1", "missing.2"]] {
+                    let request = try PerfArchive.request(
+                        db, .recentContext, args: ["minutes": .int(1440)],
+                        scope: Scope(since: PerfArchive.epoch + 600_000, apps: apps),
+                        now: PerfArchive.epoch + 5_400_000)
+                    var expected: [Row] = []
+                    var actual: [Row] = []
+                    let original = try QueryCost.measure(db) { expected = try recent(db, request, baseline: true) }
+                    let current = try QueryCost.measure(db) { actual = try recent(db, request, baseline: false) }
+                    #expect(expected.count == (apps.contains("app.22") ? 90 : 0))
+                    #expect(actual == expected)
+                    // Compare VM work on the same connection, independent of machine speed.
+                    #expect(original.steps > 0 && current.steps <= 2 * original.steps)
+                }
+            }
+        }
+    }
+
     @Test func tiedBackgroundAndDelayedSources() throws {
         let archive = try PerfArchive.database { db in
             try PerfArchive.text(db, count: 450)
