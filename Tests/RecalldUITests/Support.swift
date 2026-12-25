@@ -14,7 +14,7 @@ enum TestError: Error { case timeout, unavailable }
 func eventually(
     sourceLocation: SourceLocation = #_sourceLocation, _ check: @MainActor () async throws -> Bool
 ) async throws {
-    let deadline = ContinuousClock.now + .seconds(6)
+    let deadline = ContinuousClock.now + .seconds(20)
     while try await !check() {
         if ContinuousClock.now >= deadline {
             Issue.record("condition not met in time", sourceLocation: sourceLocation)

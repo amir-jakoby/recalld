@@ -225,7 +225,11 @@ struct BlackBoxE2ETests {
         let result = try Self.runBinary(
             Self.helperBinary, args: ["mcp", "--client", "bb-e2e"], home: home, requests: requests)
         #expect(result.status == 0)
-        #expect(result.stderr.isEmpty)
+        // Virtualized Apple Silicon CI VMs emit a benign IOKit scaler driver line to stderr on ImageIO/IOSurface use.
+        let filteredStderr = String(decoding: result.stderr, as: UTF8.self)
+            .split(separator: "\n")
+            .filter { !$0.hasPrefix("IOServiceMatchingfailed for: AppleM2ScalerParavirtDriver") }
+        #expect(filteredStderr.isEmpty)
 
         // Every single stdout line must be strict JSON-RPC 2.0!
         let lines = result.stdout.split(separator: 10)

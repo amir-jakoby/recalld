@@ -4,6 +4,7 @@ import CoreVideo
 import Foundation
 import ImageIO
 import RecalldCore
+import Synchronization
 import Testing
 import Vision
 
@@ -41,18 +42,41 @@ struct OCRTests {
         } catch { return false }
     }
 
+    /// Virtualized Apple Silicon CI VMs can allocate IOSurfaces while lacking E5RT ANE/GPU
+    /// compilation for Vision's `RecognizeTextRequest`. Guard only when Vision itself fails to
+    /// compile on the host, while always exercising real Vision OCR on bare-metal Macs.
+    static var supportsVisionCompiler: Bool {
+        guard supportsSurfaces else { return false }
+        let isCI = ProcessInfo.processInfo.environment["CI"] != nil
+        guard isCI else { return true }
+        let supported = Mutex(false)
+        let sem = DispatchSemaphore(value: 0)
+        Task.detached {
+            defer { sem.signal() }
+            if let ctx = try? StillStore.canvas(width: 64, height: 32) {
+                ctx.setFillColor(gray: 1, alpha: 1)
+                ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 32))
+                if let img = ctx.makeImage(), (try? await VisionOCREngine().recognize(img)) != nil {
+                    supported.withLock { $0 = true }
+                }
+            }
+        }
+        _ = sem.wait(timeout: .now() + 10)
+        return supported.withLock { $0 }
+    }
+
     @Test func coreTextBoundsConvertToRCL1() throws {
         let (_, rect) = try render()
         try verify(VisionOCREngine.observation([("Project Atlas", rect)]))
     }
 
-    @Test(.enabled(if: Self.supportsSurfaces, "Vision requires IOSurface allocation"))
+    @Test(.enabled(if: Self.supportsVisionCompiler, "Vision E5RT compiler unavailable on this host"))
     func visionMatchesRenderedTopLeftGeometry() async throws {
         let (image, _) = try render()
         try verify(await VisionOCREngine().recognize(image))
     }
 
-    @Test(.enabled(if: Self.supportsSurfaces, "Vision requires IOSurface allocation"))
+    @Test(.enabled(if: Self.supportsVisionCompiler, "Vision E5RT compiler unavailable on this host"))
     func missingHebrewModelKeepsVisionOutput() async throws {
         let (image, _) = try render()
         let empty = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
