@@ -277,9 +277,8 @@ final class TimeStampButton: NSView {
         NSCursor.arrow.set()
     }
 
-    override func mouseUp(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        if bounds.contains(pt), !stringValue.isEmpty { onClick?() }
+    override func mouseDown(with event: NSEvent) {
+        if !stringValue.isEmpty { onClick?() }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -367,7 +366,7 @@ final class RailRangeBannerView: NSView {
         needsLayout = true
     }
 
-    override func mouseUp(with event: NSEvent) {
+    override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         if self.bounds.contains(pt), !clearBtn.frame.contains(pt) {
             onEdit?()
@@ -401,7 +400,7 @@ final class RailRangeBannerView: NSView {
 }
 
 /// Crisp preset row in the left column of the industrial picker (Grafana/Datadog style).
-private final class QuickRangeRow: NSView {
+final class QuickRangeRow: NSView {
     var onClick: (() -> Void)?
     let filter: TimeRangeFilter
     var selected = false { didSet { if selected != oldValue { needsDisplay = true } } }
@@ -413,6 +412,7 @@ private final class QuickRangeRow: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityLabel(filter.presetTitle)
+        setAccessibilityIdentifier("recalld.time.preset.\(filter.codeBadge.lowercased())")
     }
 
     @available(*, unavailable)
@@ -431,9 +431,7 @@ private final class QuickRangeRow: NSView {
 
     override func mouseEntered(with event: NSEvent) { hovering = true }
     override func mouseExited(with event: NSEvent) { hovering = false }
-    override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
-    }
+    override func mouseDown(with event: NSEvent) { onClick?() }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
@@ -470,7 +468,7 @@ private final class QuickRangeRow: NSView {
 }
 
 /// Compact pill button used for quick spans & jump shortcuts inside `TimeNavigationView`.
-private final class TimeActionPill: NSView {
+final class TimeActionPill: NSView {
     var onClick: (() -> Void)?
     let title: String
     var selected = false { didSet { if selected != oldValue { needsDisplay = true } } }
@@ -501,9 +499,7 @@ private final class TimeActionPill: NSView {
 
     override func mouseEntered(with event: NSEvent) { hovering = true }
     override func mouseExited(with event: NSEvent) { hovering = false }
-    override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
-    }
+    override func mouseDown(with event: NSEvent) { onClick?() }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
@@ -571,7 +567,7 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
 
     // Left column: Quick ranges
     private let quickHeader = hudLabel(10.5, .semibold, color: HUDTheme.tertiaryText)
-    private var quickRows: [QuickRangeRow] = []
+    var quickRows: [QuickRangeRow] = []
 
     // Right column header tabs
     private let modeChips = ChipGroup(
@@ -589,10 +585,10 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
     private let toNowBtn = TimeActionPill(title: "Now")
     private let rangeCalendar = NSDatePicker()
     private let rangeCalTargetLabel = hudLabel(10, .medium, color: HUDTheme.tertiaryText)
-    private var spanPills: [(label: String, seconds: Int64?, view: TimeActionPill)] = []
+    var spanPills: [(label: String, seconds: Int64?, view: TimeActionPill)] = []
     private let rangeStatsLabel = hudLabel(11, .medium, color: HUDTheme.accent, digits: true)
     private let resetRangeBtn = HUDButton(title: "All time", tip: "Reset time filter", look: .quiet)
-    private let applyRangeBtn = HUDButton(
+    let applyRangeBtn = HUDButton(
         title: "Apply Range ↩", tip: "Filter HUD to selected range (↩)", look: .primary)
 
     // Right column: Go to Time
@@ -624,6 +620,9 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    // Consume stray clicks inside the floating card so they never bubble out to DismissBackdropView.
+    override func mouseDown(with event: NSEvent) {}
 
     var preferredSize: CGSize { CGSize(width: Self.panelWidth, height: Self.panelHeight) }
 
@@ -924,6 +923,9 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
             if let nextDay = cal.date(byAdding: .day, value: 1, to: dayStart) {
                 draftEndMS = min(nowMS, Int64((nextDay.timeIntervalSince1970 * 1000).rounded()) - 1)
             }
+        }
+        for item in spanPills {
+            item.view.selected = item.seconds == seconds
         }
         syncRangeFields()
         refreshRangeStats()

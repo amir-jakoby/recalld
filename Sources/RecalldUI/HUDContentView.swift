@@ -573,7 +573,7 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
     private let timePanelBackdrop = DismissBackdropView()
     let timePanelView = TimeNavigationView()
     private let timePanelCard = GlassCard(
-        radius: 12, wash: HUDTheme.floating, solid: HUDTheme.elevated, interactive: true)
+        radius: 12, wash: HUDTheme.floating, solid: HUDTheme.elevated, interactive: false)
     private let skimCard = SkimCardView()
     private let skimmer = GlassCard(radius: 10, wash: HUDTheme.floating, solid: HUDTheme.elevated)
 

@@ -587,11 +587,60 @@ struct BlackBoxE2ETests {
                     charactersIgnoringModifiers: chars, isARepeat: false, keyCode: UInt16(keyCode)))
         }
 
-        // 1. Real ⌘T key event opens the industrial time picker in .range mode.
+        // 1. Real mouse click through HUDPanel.sendEvent + hitTest on TimeFilterButton opens the picker,
+        //    and a real mouse click on the "Last 1h" QuickRangeRow inside NSGlassEffectView applies it immediately!
+        func clickView(_ target: NSView, at localPoint: CGPoint? = nil) throws {
+            view.layoutSubtreeIfNeeded()
+            let pt = localPoint ?? CGPoint(x: target.bounds.midX, y: target.bounds.midY)
+            let winPt = target.convert(pt, to: nil)
+            let hit = view.hitTest(winPt)
+            #expect(hit === target || hit?.isDescendant(of: target) == true)
+            let down = try #require(
+                NSEvent.mouseEvent(
+                    with: .leftMouseDown, location: winPt, modifierFlags: [], timestamp: 0,
+                    windowNumber: controller.panel.windowNumber, context: nil, eventNumber: 10,
+                    clickCount: 1, pressure: 1))
+            let up = try #require(
+                NSEvent.mouseEvent(
+                    with: .leftMouseUp, location: winPt, modifierFlags: [], timestamp: 0.05,
+                    windowNumber: controller.panel.windowNumber, context: nil, eventNumber: 11,
+                    clickCount: 1, pressure: 1))
+            hit?.mouseDown(with: down)
+            hit?.mouseUp(with: up)
+        }
+
+        try clickView(view.timeFilterBtn)
+        #expect(view.isTimePanelOpen && model.timePanelMode == .range)
+        let row1h = try #require(view.timePanelView.quickRows.first { $0.filter == .lastHour })
+        try clickView(row1h)
+        await model.searchTask?.value
+        await model.rangeSummaryTask?.value
+        #expect(!view.isTimePanelOpen)
+        #expect(model.timeRange == .lastHour)
+        #expect(model.results.contains { $0.appName == "Terminal" })
+        #expect(model.results.contains { $0.appName == "Xcode" })
+        #expect(!model.results.contains { $0.appName == "Slack" })
+
+        // Real mouse click on "×" clear segment of TimeFilterButton resets back to All time.
+        try clickView(view.timeFilterBtn, at: CGPoint(x: view.timeFilterBtn.bounds.width - 10, y: 13))
+        await model.searchTask?.value
+        #expect(model.timeRange == .any && model.results.count == 4)
+
+        // Real mouse click on right-column "1h" quick span pill updates FROM draft & Apply Range commits it.
+        try clickView(view.timeFilterBtn)
+        #expect(view.isTimePanelOpen)
+        let span1h = try #require(view.timePanelView.spanPills.first { $0.label == "1h" })
+        try clickView(span1h.view)
+        #expect(span1h.view.selected)
+        view.timePanelView.applyRangeBtn.performClick(nil)
+        await model.searchTask?.value
+        #expect(!view.isTimePanelOpen && model.timeRange.isActive)
+        #expect(!model.results.contains { $0.appName == "Slack" })
+
+        // 2. Real ⌘T key event opens the industrial time picker in .range mode,
+        //    and typing "last 30 minutes" + Return narrows strictly to Window C.
         #expect(controller.handleKey(try keyEvent(kVK_ANSI_T, flags: .command, chars: "t")))
         #expect(view.isTimePanelOpen && model.timePanelMode == .range)
-
-        // 2. Typing "last 30 minutes" into the command bar and pressing Return narrows strictly to Window C.
         view.timePanelView.commandInput.stringValue = "last 30 minutes"
         view.timePanelView.controlTextDidChange(
             Notification(name: NSControl.textDidChangeNotification, object: view.timePanelView.commandInput))
