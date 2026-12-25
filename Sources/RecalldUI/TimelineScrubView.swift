@@ -868,11 +868,24 @@ public final class TimelineScrubView: NSView {
 
     // MARK: Drawing
 
-    private func label(_ text: String, _ color: NSColor, _ font: NSFont) -> NSAttributedString {
+    private func label(
+        _ content: String, _ color: NSColor, _ font: NSFont, meeting: Bool = false
+    ) -> NSAttributedString {
+        let text = meeting ? HUDTheme.isolate(content) : content
         let key = text + "\u{1}" + font.fontName + "\(font.pointSize)" + "\(ObjectIdentifier(color).hashValue)"
         if let cached = labels[key] { return cached }
         if labels.count > 400 { labels.removeAll(keepingCapacity: true) }
-        let value = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+        var value = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+        // Resolve the system font's Hebrew fallback once per cached meeting title.
+        // Other scripts, controls and combining marks can change line metrics when
+        // resolved ahead of layout. Leave them to AppKit at the actual draw width.
+        if meeting, content.unicodeScalars.contains(where: { (0x05D0...0x05EA).contains($0.value) }),
+            content.unicodeScalars.allSatisfy({ (32...126).contains($0.value) || (0x05D0...0x05EA).contains($0.value) })
+        {
+            let resolved = NSMutableAttributedString(attributedString: value)
+            resolved.fixFontAttribute(in: NSRange(location: 0, length: resolved.length))
+            value = NSAttributedString(attributedString: resolved)
+        }
         labels[key] = value
         return value
     }
@@ -1123,8 +1136,8 @@ public final class TimelineScrubView: NSView {
 
     func meetingLabel(_ title: String, active: Bool) -> NSAttributedString {
         label(
-            HUDTheme.isolate(title), active ? HUDTheme.primaryText : HUDTheme.secondaryText,
-            HUDTheme.font(9.5, active ? .medium : .regular))
+            title, active ? HUDTheme.primaryText : HUDTheme.secondaryText,
+            HUDTheme.font(9.5, active ? .medium : .regular), meeting: true)
     }
 
     /// Meetings run below the lane as a restrained blue hairline with their title.
