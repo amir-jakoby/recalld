@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/amir-jakoby/recalld/releases/latest"><img src="https://img.shields.io/github/v/release/amir-jakoby/recalld?style=flat-square&label=Release&color=0a84ff" alt="Latest Release" /></a>
   <a href="https://github.com/amir-jakoby/recalld/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/amir-jakoby/recalld/ci.yml?branch=main&style=flat-square&label=CI" alt="CI status" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache-2.0 License" /></a>
   <img src="https://img.shields.io/badge/macOS-27%2B%20Apple%20Silicon-black?style=flat-square&logo=apple" alt="macOS 27+ Apple Silicon" />
@@ -17,11 +18,12 @@
 </p>
 
 <p align="center">
+  <a href="#install">Install</a> &bull;
+  <a href="#option-2-install-with-your-coding-agent">Agent Prompt</a> &bull;
   <a href="#60-second-demo-zero-permissions">60s Demo</a> &bull;
   <a href="#why-recalld">Why Recalld</a> &bull;
   <a href="#mcp-for-claude-code-codex--cursor">MCP Setup</a> &bull;
   <a href="#privacy--threat-model">Privacy</a> &bull;
-  <a href="#architecture">Architecture</a> &bull;
   <a href="#build--install-from-source">Build</a>
 </p>
 
@@ -60,6 +62,56 @@ Most screen-memory tools wrap Electron, phone home to cloud APIs, break on code 
     </td>
   </tr>
 </table>
+
+---
+
+## Install
+
+### Option 1: Download the Signed & Notarized macOS App (Recommended)
+
+Every GitHub release ships a **Developer ID signed, Apple-notarized, and SLSA-attested** macOS `.dmg` for Apple Silicon (`macOS 27.0+`):
+
+1. Download **`Recalld-<version>-arm64.dmg`** from [**GitHub Releases**](https://github.com/amir-jakoby/recalld/releases/latest).
+2. Open the `.dmg` and drag **`Recalld.app`** into **`/Applications`**.
+3. Launch **`/Applications/Recalld.app`**, grant **Screen Recording**, **Accessibility**, and (optional) **Microphone / Calendar** permissions when prompted, and click **Start Capture** in the menu bar.
+4. *(Optional)* To enable local Hebrew OCR, WhisperKit meeting transcription, and speaker diarization (~3.4 GB), click **Install** in Setup / Settings › Capture, or run:
+   ```bash
+   /Applications/Recalld.app/Contents/Resources/fetch-models.sh --prod
+   ```
+
+Or install straight from Terminal with SHA-256 verification:
+
+```bash
+tmp=$(mktemp -d)
+gh release download -R amir-jakoby/recalld --pattern 'Recalld-*-arm64.dmg' --pattern 'SHA256SUMS.txt' -D "$tmp"
+(cd "$tmp" && shasum -a 256 -c --ignore-missing SHA256SUMS.txt)
+mnt=$(hdiutil attach "$tmp"/Recalld-*-arm64.dmg -nobrowse -readonly | awk '/\/Volumes\// {print substr($0, index($0, "/Volumes/"))}')
+ditto "$mnt/Recalld.app" /Applications/Recalld.app
+hdiutil detach "$mnt" -quiet && rm -rf "$tmp"
+open /Applications/Recalld.app
+```
+
+*(Prefer building from source? Jump to [Build & Install From Source](#build--install-from-source).)*
+
+### Option 2: Install With Your Coding Agent
+
+Paste this prompt into **Claude Code**, **Codex CLI**, **Cursor**, **Windsurf**, or **Antigravity** for a guided end-to-end install (signed release download, integrity check, optional local models, MCP wiring, and `recalld doctor` verification):
+
+````markdown
+Install Recalld (https://github.com/amir-jakoby/recalld) on this Mac end-to-end:
+
+1. Preflight: verify this Mac is Apple Silicon (`arm64`) on macOS 27.0+ and has at least 6 GB free disk space (10 GB if installing local speech/Hebrew OCR models). Stop and explain clearly if requirements aren't met.
+2. Install `/Applications/Recalld.app`:
+   - Fetch the latest signed & notarized `Recalld-*-arm64.dmg` and `SHA256SUMS.txt` from https://github.com/amir-jakoby/recalld/releases/latest (via `gh release download` or `curl -fsSL` against the GitHub Releases API).
+   - Verify the DMG checksum against `SHA256SUMS.txt`.
+   - Mount the DMG, copy `Recalld.app` to `/Applications/Recalld.app` with `ditto`, detach the volume, and clean up the temp folder.
+   - Verify Gatekeeper & signature with `codesign --verify --deep --strict /Applications/Recalld.app` and `spctl --assess --type execute --verbose /Applications/Recalld.app`.
+   - (Only if I explicitly ask to build from source instead of the release DMG: clone `https://github.com/amir-jakoby/recalld.git`, run `./scripts/setup-vendor.sh`, `./scripts/dev-sign-setup.sh`, `./scripts/bundle.sh --prod`, `./scripts/verify-bundle.sh build/Recalld.app`, and `ditto build/Recalld.app /Applications/Recalld.app`.)
+3. Ask me two quick questions before continuing:
+   - Whether I want the optional ~3.4 GB on-device models (Hebrew OCR + WhisperKit HE/EN + SpeakerKit diarization). If yes, run `/Applications/Recalld.app/Contents/Resources/fetch-models.sh --prod`.
+   - Which coding agents I want to connect via MCP (Claude Code, Codex CLI, Cursor, or none) and whether I want to scope access with `--since` / `--apps`. Register `/Applications/Recalld.app/Contents/Helpers/recalld` with `mcp --client <agent>` for each chosen agent.
+4. Launch `/Applications/Recalld.app`, run `/Applications/Recalld.app/Contents/Helpers/recalld doctor --json` to check health, and tell me the exact macOS System Settings permissions to approve (Screen Recording, Accessibility, and optionally Microphone/Calendar) plus how to open the HUD (`⌥⇧Space`) and click **Start Capture**.
+````
 
 ---
 
