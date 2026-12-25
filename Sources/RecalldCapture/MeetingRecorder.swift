@@ -46,6 +46,7 @@ actor MeetingRecorder {
     private var active = false
     private var mode: MeetingLanguageMode = .auto
     private var rewindBuffer = LiveRewindBuffer(maxSeconds: 50)
+    private var idleSinceNS: Int64?
     private var ambientSystemOpen = false
     private var ambientQuietSeconds: Double = 0
 
@@ -150,6 +151,7 @@ actor MeetingRecorder {
                 return db.lastInsertedRowID
             }
             health.meetingID = id
+            await (system as? any MeetingAwareAudio)?.setMeetingActive(true)
             health.meetingBundle = source
             health.meetingStartedAtMS = now
             health.meetingTitle = nil
@@ -277,6 +279,7 @@ actor MeetingRecorder {
         guard let id = health.meetingID else { return }
         await finish(.mic)
         health.meetingID = nil
+        await (system as? any MeetingAwareAudio)?.setMeetingActive(false)
         health.meetingBundle = nil
         health.meetingTitle = nil
         health.meetingStartedAtMS = nil
@@ -340,9 +343,11 @@ actor MeetingRecorder {
             case .samples(let block):
                 guard channel == block.channel, channel != .mic || health.meetingID != nil else { return }
                 if channel == .system {
+                    advanceIdleRewind(until: block.monotonicNS)
+                    idleSinceNS = nil
                     rewindBuffer.append(samples: block.samples, sampleRate: block.sampleRate)
                     if health.meetingID == nil {
-                        let audible = block.samples.contains { abs($0) >= 0.0002 }
+                        let audible = block.samples.contains { $0 != 0 }
                         if audible {
                             ambientQuietSeconds = 0
                             ambientSystemOpen = true
@@ -365,6 +370,10 @@ actor MeetingRecorder {
                     try gaps.end("audio", "audio_write_failed", at: clock.nowMS)
                     health.error = nil
                 }
+            case .systemIdle:
+                guard channel == .system else { return }
+                if idleSinceNS == nil { idleSinceNS = clock.monotonicNS }
+                if health.meetingID == nil { await seal(.system) }
             case .silent(let silent):
                 if channel == .system { health.silent = silent }
             case .routeChanged:
@@ -423,17 +432,29 @@ actor MeetingRecorder {
         if channel == .system { health.silent = false }
     }
 
+    // Age the rolling window on demand while the tap is parked. Never write these zeros to AAC.
+    private func advanceIdleRewind(until now: Int64) {
+        guard let idleSinceNS, now > idleSinceNS else { return }
+        let elapsed = min(now - idleSinceNS, 50_000_000_000)
+        let rate = LiveRewindBuffer.targetRate
+        let count = Int(elapsed * Int64(rate) / 1_000_000_000)
+        rewindBuffer.append(samples: Array(repeating: 0, count: count), sampleRate: rate)
+        self.idleSinceNS = now
+    }
+
     func snapshotSystemRewind(seconds: Int = 45) -> (
         samples: [Float], mode: MeetingLanguageMode, speaker: String?
     ) {
-        (rewindBuffer.snapshot(lastSeconds: seconds), mode, health.activeSpeaker)
+        advanceIdleRewind(until: clock.monotonicNS)
+        return (rewindBuffer.snapshot(lastSeconds: seconds), mode, health.activeSpeaker)
     }
 
     func stop() async throws {
         active = false
         signal = .idle
-        rewindBuffer.clear()
         await finish(.system)
+        idleSinceNS = nil
+        rewindBuffer.clear()
         try await closeMeeting()
         try gaps.end("audio", "audio_write_failed", at: clock.nowMS)
     }

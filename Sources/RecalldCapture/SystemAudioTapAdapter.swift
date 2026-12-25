@@ -3,11 +3,20 @@ import Foundation
 import RecalldCore
 import Synchronization
 
-public struct SystemAudioTapAdapter: AudioCapturing {
+public struct SystemAudioTapAdapter: MeetingAwareAudio {
     private static let verified = Mutex(false)
     public static var accessVerified: Bool { verified.withLock { $0 } }
-    private let driver = AudioDeviceDriver(channel: .system) { SystemTap() }
-    public init() {}
+    private let driver: AudioDeviceDriver
+
+    public init() {
+        driver = AudioDeviceDriver(channel: .system, makeObserver: { HALOutputObserver() }) { SystemTap() }
+    }
+
+    private init(driver: AudioDeviceDriver) {
+        self.driver = driver
+    }
+
+    func setMeetingActive(_ active: Bool) async { await driver.setMeetingActive(active) }
 
     public func start(exclusions: CaptureExclusions) async throws -> AsyncStream<AudioCaptureEvent> {
         let stream = try await driver.start(exclusions: exclusions.bundles)
@@ -21,7 +30,7 @@ public struct SystemAudioTapAdapter: AudioCapturing {
     /// ask. This runs one for a moment. Nothing it hears is read or stored.
     @discardableResult
     public static func requestAccess() async -> Bool {
-        let probe = SystemAudioTapAdapter()
+        let probe = SystemAudioTapAdapter(driver: AudioDeviceDriver(channel: .system) { SystemTap() })
         guard (try? await probe.start(exclusions: CaptureExclusions())) != nil else { return false }
         try? await Task.sleep(for: .milliseconds(250))
         await probe.stop()
@@ -29,7 +38,7 @@ public struct SystemAudioTapAdapter: AudioCapturing {
     }
 }
 
-private final class SystemTap: AudioDeviceSession {
+private final class SystemTap: PausableTap {
     let ring = LockFreeAudioRing()
     private(set) var rate = 0
     private var tap = AudioObjectID(kAudioObjectUnknown)
@@ -70,7 +79,7 @@ private final class SystemTap: AudioDeviceSession {
         ]
         try HAL.check(AudioHardwareCreateAggregateDevice(composition as CFDictionary, &aggregate))
         try HAL.check(AudioDeviceCreateIOProcID(aggregate, systemTapIOProc, ring.context, &proc))
-        guard let proc else { throw AudioCaptureError.unsupportedFormat }
+        guard proc != nil else { throw AudioCaptureError.unsupportedFormat }
         listeners.append(try HALListener(HAL.system, kAudioHardwarePropertyDefaultOutputDevice, onChange: routeChanged))
         listeners.append(
             try HALListener(HAL.system, kAudioHardwarePropertyDefaultSystemOutputDevice, onChange: routeChanged))
@@ -80,8 +89,14 @@ private final class SystemTap: AudioDeviceSession {
         let sampleRate = try HAL.read(aggregate, kAudioDevicePropertyNominalSampleRate, initial: Float64(0))
         guard (8_000...192_000).contains(sampleRate) else { throw AudioCaptureError.unsupportedFormat }
         rate = Int(sampleRate.rounded())
-        try HAL.check(AudioDeviceStart(aggregate, proc))
-        started = true
+        try setRunning(true)
+    }
+
+    func setRunning(_ running: Bool) throws {
+        guard running != started else { return }
+        guard let proc else { throw AudioCaptureError.unsupportedFormat }
+        try HAL.check(running ? AudioDeviceStart(aggregate, proc) : AudioDeviceStop(aggregate, proc))
+        started = running
     }
 
     /// Unwind every completed stage, including partial failures during open.

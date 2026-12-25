@@ -37,6 +37,7 @@ public struct PCMBlock: Sendable {
 
 public enum AudioCaptureEvent: Sendable {
     case samples(PCMBlock)
+    case systemIdle
     case routeChanged
     case unavailable
     case silent(Bool)

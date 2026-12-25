@@ -47,17 +47,6 @@ enum HAL {
         }
     }
 
-    static func hasActiveSystemOutput() -> Bool {
-        guard let list = try? processes() else { return false }
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        for id in list {
-            if let pid = try? read(id, kAudioProcessPropertyPID, initial: pid_t(0)), pid == ownPID { continue }
-            if let running = try? read(id, kAudioProcessPropertyIsRunningOutput, initial: UInt32(0)), running != 0 {
-                return true
-            }
-        }
-        return false
-    }
     static func bundleID(_ object: AudioObjectID) throws -> String {
         var addr = address(kAudioProcessPropertyBundleID)
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
@@ -98,7 +87,7 @@ struct SilenceDetector {
     private var quietSeconds: Double = 0
     private(set) var warning = false
 
-    /// Returns a value only on a transition. Quiet packets still reach the AAC writer.
+    /// Returns a value only on a transition. Meeting packets still reach the AAC writer.
     /// Only accumulates silence toward a permission warning when `activeOutput` is true
     /// (another process is actually outputting system audio).
     mutating func observe(_ mono: [Float], rate: Int, activeOutput: Bool = true) -> Bool? {
@@ -133,12 +122,25 @@ actor AudioDeviceDriver {
     private var generation: UInt64 = 0
     private var exclusions = Set<String>()
     private var silence = SilenceDetector()
-    private var lastOutputProbe: ContinuousClock.Instant?
-    private var cachedActiveOutput = false
+    private let makeObserver: (@Sendable () -> any OutputObserving)?
+    private var observer: (any OutputObserving)?
+    private var outputActive: Bool?
+    private var meetingActive = false
+    private var cooldown: Task<Void, Never>?
+    private var lastSignal: ContinuousClock.Instant?
+    private let quietDelay: Duration
+    private let initialDelay: Duration
     private var drops: UInt64 = 0
     private var overflow = false
 
-    init(channel: AudioChannel, makeDevice: @escaping @Sendable () -> any AudioDeviceSession) {
+    init(
+        channel: AudioChannel, makeObserver: (@Sendable () -> any OutputObserving)? = nil,
+        quietDelay: Duration = .seconds(15), initialDelay: Duration = .milliseconds(250),
+        makeDevice: @escaping @Sendable () -> any AudioDeviceSession
+    ) {
+        self.makeObserver = makeObserver
+        self.quietDelay = quietDelay
+        self.initialDelay = initialDelay
         self.channel = channel
         self.makeDevice = makeDevice
     }
@@ -152,13 +154,6 @@ actor AudioDeviceDriver {
             self.continuation = nil
             continuation.finish()
             throw error
-        }
-        poll = Task(priority: .utility) { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                await self.drain()
-                try? await Task.sleep(for: .milliseconds(100))
-            }
         }
         return stream
     }
@@ -179,6 +174,91 @@ actor AudioDeviceDriver {
         drops = 0
         overflow = false
         silence = SilenceDetector()
+        lastSignal = nil
+        observer = makeObserver?()
+        startPolling()
+        updateDemand(token, initial: true)
+    }
+
+    private func startPolling() {
+        let token = generation
+        poll = Task(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                guard let self, await self.pollOnce(token) else { return }
+                do { try await Task.sleep(for: .milliseconds(15)) } catch { return }
+            }
+        }
+    }
+
+    private func pollOnce(_ token: UInt64) -> Bool {
+        guard generation == token, poll != nil else { return false }
+        drain()
+        return true
+    }
+
+    func setMeetingActive(_ active: Bool) {
+        meetingActive = active
+        updateDemand(generation)
+    }
+
+    private func readOutput(_ token: UInt64) -> Bool? {
+        try? observer?.refresh { [weak self] change in
+            Task(priority: .userInitiated) { await self?.updateDemand(token, changed: change) }
+        }
+    }
+
+    private func updateDemand(_ token: UInt64, initial: Bool = false, changed: OutputChange? = nil) {
+        guard generation == token, observer != nil, let tap = device as? any PausableTap else { return }
+        // An output edge or meeting wakes the prepared graph before an inventory scan.
+        // Unrelated HAL client launches alone should not wake the tap.
+        if poll == nil && (meetingActive || changed == .output), !resume(tap, token: token) { return }
+        outputActive = readOutput(token)
+        if meetingActive || outputActive != false {
+            cooldown?.cancel()
+            cooldown = nil
+            if poll == nil { _ = resume(tap, token: token) }
+            return
+        }
+        guard poll != nil, cooldown == nil else { return }
+        // An initial start still exercises the real authorization path. Later pauses wait for
+        // the tail of an output session, including the recorder's ambient AAC silence tail.
+        let delay = initial ? initialDelay : quietDelay
+        cooldown = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            await self?.parkIfQuiet(token)
+        }
+    }
+
+    private func resume(_ tap: any PausableTap, token: UInt64) -> Bool {
+        do {
+            try tap.setRunning(true)
+            startPolling()
+            return true
+        } catch {
+            rebuild(token: token)
+            return false
+        }
+    }
+
+    private func parkIfQuiet(_ token: UInt64) {
+        guard generation == token, !Task.isCancelled, !meetingActive,
+            let tap = device as? any PausableTap
+        else { return }
+        cooldown = nil
+        outputActive = readOutput(token)
+        guard outputActive == false else { return }
+        drain()
+        if let lastSignal, ContinuousClock.now - lastSignal < quietDelay {
+            updateDemand(token)
+            return
+        }
+        do { try tap.setRunning(false) } catch { return }
+        poll?.cancel()
+        poll = nil
+        drain()
+        if silence.warning { emit(.silent(false)) }
+        silence = SilenceDetector()
+        emit(.systemIdle)
     }
 
     private func emit(_ event: AudioCaptureEvent) {
@@ -194,17 +274,10 @@ actor AudioDeviceDriver {
             let block = PCMBlock(channel: channel, rate: device.rate, packet: packet, discontinuity: discontinuity)
             emit(.samples(block))
             if channel == .system {
-                let quiet = packet.mono.allSatisfy { abs($0) < 0.00001 }
-                if quiet {
-                    let now = ContinuousClock.now
-                    if lastOutputProbe.map({ now - $0 >= .seconds(5) }) ?? true {
-                        cachedActiveOutput = HAL.hasActiveSystemOutput()
-                        lastOutputProbe = now
-                    }
+                if outputActive == false, packet.mono.contains(where: { $0 != 0 }) {
+                    lastSignal = .now
                 }
-                if let warning = silence.observe(
-                    packet.mono, rate: device.rate, activeOutput: quiet ? cachedActiveOutput : true)
-                {
+                if let warning = silence.observe(packet.mono, rate: device.rate, activeOutput: outputActive == true) {
                     emit(.silent(warning))
                 }
             }
@@ -213,6 +286,11 @@ actor AudioDeviceDriver {
 
     private func remove() {
         generation &+= 1
+        cooldown?.cancel()
+        cooldown = nil
+        poll?.cancel()
+        poll = nil
+        observer = nil
         device?.close()
         drain()
         if silence.warning { emit(.silent(false)) }
@@ -230,8 +308,6 @@ actor AudioDeviceDriver {
     }
 
     func stop() {
-        poll?.cancel()
-        poll = nil
         remove()
         continuation?.finish()
         continuation = nil

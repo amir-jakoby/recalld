@@ -16,7 +16,7 @@ private final class SimulatedHAL: Sendable {
 
     init(failAt: Int = -1) { self.failAt = failAt }
 
-    final class Device: AudioDeviceSession {
+    final class Device: PausableTap {
         let owner: SimulatedHAL
         var ring = LockFreeAudioRing(capacity: 2, maxFrames: 8)
         var rate = 48_000
@@ -30,6 +30,11 @@ private final class SimulatedHAL: Sendable {
             }
             if number == owner.failAt { throw AudioCaptureError.unsupportedFormat }
         }
+        func setRunning(_ running: Bool) {
+            owner.state.withLock {
+                $0.history.append(running ? "resume" : "park"); return
+            }
+        }
         func close() { owner.state.withLock { $0.history.append("close") } }
     }
 
@@ -38,7 +43,52 @@ private final class SimulatedHAL: Sendable {
     func signal(_ index: Int) { state.withLock { $0.callbacks[index] }() }
 }
 
+private final class OutputFixture: OutputObserving, Sendable {
+    private let active = Mutex<Bool?>(false)
+    private let callback = Mutex<(@Sendable (OutputChange) -> Void)?>(nil)
+
+    func refresh(onChange: @escaping @Sendable (OutputChange) -> Void) throws -> Bool {
+        callback.withLock { $0 = onChange }
+        guard let value = active.withLock({ $0 }) else { throw AudioCaptureError.unsupportedFormat }
+        return value
+    }
+
+    func signal(_ value: Bool?) {
+        active.withLock { $0 = value }
+        callback.withLock { $0 }?(.output)
+    }
+}
+
 struct AudioDeviceTests {
+    @Test(.timeLimit(.minutes(1))) func parksOnlyWithKnownQuietOutputAndNoMeeting() async throws {
+        let hal = SimulatedHAL()
+        let output = OutputFixture()
+        let driver = AudioDeviceDriver(
+            channel: .system, makeObserver: { output }, quietDelay: .zero, initialDelay: .zero, makeDevice: hal.device)
+        let stream = try await driver.start(exclusions: [])
+        var events = stream.makeAsyncIterator()
+        guard case .systemIdle = await events.next() else { Issue.record("missing initial park"); return }
+        #expect(hal.history == ["open", "park"])
+        output.signal(true)
+        try await eventually { hal.history.last == "resume" }
+        await driver.setMeetingActive(true)
+        output.signal(false)
+        await driver.setMeetingActive(true)
+        #expect(hal.history == ["open", "park", "resume"])
+        await driver.setMeetingActive(false)
+        guard case .systemIdle = await events.next() else { Issue.record("missing cooldown"); return }
+        output.signal(nil)
+        try await eventually { hal.history.last == "resume" }
+        output.signal(false)
+        guard case .systemIdle = await events.next() else { Issue.record("missing recovery"); return }
+        await driver.setMeetingActive(true)
+        #expect(hal.history.last == "resume")
+        await driver.stop()
+        output.signal(true)
+        #expect(await events.next() == nil)
+        #expect(hal.history == ["open", "park", "resume", "park", "resume", "park", "resume", "close"])
+    }
+
     @Test(.timeLimit(.minutes(1))) func routeRebuildAndStaleCallbacks() async throws {
         let hal = SimulatedHAL(failAt: 3)
         let driver = AudioDeviceDriver(channel: .system, makeDevice: hal.device)
