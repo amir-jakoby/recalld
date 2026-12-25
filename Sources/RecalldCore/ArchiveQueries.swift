@@ -87,6 +87,34 @@ extension SearchService {
                 """, arguments: f.arguments)
     }
 
+    /// An unrestricted page only needs the first occurrence of each segment.
+    /// A frame always has a segment and app via non-null foreign keys. Scan the
+    /// time index once, including *all* IDs tied at the boundary, since frame
+    /// ID order and segment ID order need not agree after a clock change.
+    private static func firstVisits(_ db: Database, _ filter: Filter, count: Int) throws -> Set<Int64>? {
+        let frames = try Row.fetchCursor(
+            db,
+            sql: """
+                SELECT r.segment_id,r.captured_at_ms FROM frames r INDEXED BY idx_frames_time_id
+                WHERE \(filter.sql) ORDER BY r.captured_at_ms,r.id
+                """, arguments: filter.arguments)
+        let capacity = min(512, db.maximumStatementArgumentCount - filter.count)
+        var ids = Set<Int64>()
+        var last: Int64?
+        var boundary: Int64?
+        while let row = try frames.next() {
+            if let boundary, (row[1] as Int64) != boundary { break }
+            let id: Int64 = row[0]
+            if id == last { continue }
+            last = id
+            guard ids.insert(id).inserted else { continue }
+            // A large timestamp tie can use the same plan as a deep page.
+            guard ids.count <= capacity else { return nil }
+            if ids.count == count { boundary = row[1] }
+        }
+        return ids
+    }
+
     static func timelineRows(_ db: Database, _ request: Request, limit: Int) throws -> RowCursor {
         let snap = request.frozen
         var f = request.filter(time: "r.captured_at_ms", app: "a.bundle_id")
@@ -98,28 +126,24 @@ extension SearchService {
             // stop the time scan when enough distinct visits have been found.
             let visible = f.sql
             let visit = "FROM frames r WHERE r.segment_id=s.id AND \(visible)"
-            let ordering: String
-            if snap.position >= 200 || request.scope.apps != nil || request.args["bundle_id"] != nil {
-                // The application predicates are the first numbered bindings in
-                // the full filter. Apply them before seeking each visit's first frame.
-                let owners = request.appFilter("a.bundle_id")
-                ordering = """
-                    SELECT s.id AS segment_id, (SELECT min(r.captured_at_ms) \(visit)) AS first_ms
-                    FROM segments s JOIN apps a ON a.id=s.app_id WHERE \(owners.sql)
-                    ORDER BY first_ms NULLS LAST,segment_id
-                    """
+            let owners: String
+            if snap.position < 200, request.scope.apps == nil, request.args["bundle_id"] == nil,
+                let ids = try firstVisits(db, f, count: snap.position + limit + 1)
+            {
+                owners = "s.id IN (" + ids.map { _ in "?" }.joined(separator: ",") + ")"
+                f.arguments += StatementArguments(ids)
             } else {
-                ordering = """
-                    SELECT r.segment_id,r.captured_at_ms AS first_ms FROM frames r INDEXED BY idx_frames_time_id
-                    JOIN segments s ON s.id=r.segment_id JOIN apps a ON a.id=s.app_id
-                    WHERE \(visible) AND r.id=(SELECT r.id \(visit) ORDER BY r.captured_at_ms,r.id LIMIT 1)
-                    ORDER BY first_ms,r.segment_id
-                    """
+                // Application predicates reuse the first numbered bindings in the full filter.
+                owners = request.appFilter("a.bundle_id").sql
             }
             // Page needs one additional visit to detect continuation. Hydrate
             // only those visits, with the same authorization and frozen cutoff.
             let query = """
-                WITH page AS MATERIALIZED (\(ordering) LIMIT \(limit + 1) OFFSET \(snap.position))
+                WITH page AS MATERIALIZED (
+                    SELECT s.id AS segment_id, (SELECT min(r.captured_at_ms) \(visit)) AS first_ms
+                    FROM segments s JOIN apps a ON a.id=s.app_id WHERE \(owners)
+                    ORDER BY first_ms NULLS LAST,segment_id LIMIT \(limit + 1) OFFSET \(snap.position)
+                )
                 SELECT s.id AS segment_id,a.name AS app_name,a.bundle_id,s.window_title,s.url,
                   p.first_ms AS start,(SELECT max(r.captured_at_ms) \(visit)) AS end,
                   (SELECT count(*) \(visit)) AS frame_count,(SELECT max(r.id) \(visit)) AS frame_id

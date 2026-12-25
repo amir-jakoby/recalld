@@ -28,11 +28,12 @@ private func visits(_ db: Database, _ request: Request, baseline: Bool) throws -
 
 extension PerformanceTests {
     @Test func timelinePages() throws {
-        for size in [90, 6] {
+        for size in (Bench.stress ? [90, 6, 450] : [90, 6]) {
             let archive = try PerfArchive.database { try PerfArchive.frames($0, pending: 0, perSegment: size) }
             try archive.read { db in
                 for (name, first, last, ceiling, offset) in [
-                    ("all", 0, 135000, 135000, 0), ("late", 0, 135000, 135000, 1000),
+                    ("all", 0, 135000, 135000, 0), ("second", 0, 135000, 135000, 40),
+                    ("late", 0, 135000, 135000, 1000),
                     ("middle", 45550, 99500, 90912, 0), ("recent", 120000, 135000, 135000, 0),
                     ("narrow", 134850, 135000, 135000, 0),
                 ] {
@@ -53,6 +54,33 @@ extension PerformanceTests {
 }
 
 struct TimelinePaginationParityTests {
+    @Test func aBoundaryIncludesAllTiedVisitsEvenInReverseCaptureOrder() throws {
+        for count in [17, 600] {
+            let archive = try PerfArchive.database { db in
+                try PerfArchive.frames(db, count: count, pending: 0, perSegment: 1)
+                try db.execute(
+                    sql: """
+                        UPDATE frames SET segment_id=\(count + 1)-id,captured_at_ms=\(PerfArchive.epoch);
+                        UPDATE frames SET captured_at_ms=captured_at_ms+1 WHERE id=\(count);
+                        """)
+            }
+            try archive.read { db in
+                for position in [0, 4, 12, 16, 199, 200, 596] {
+                    for ceiling in [Int64(count - 1), Int64(count)] {
+                        let request = try PerfArchive.request(
+                            db, .timeline,
+                            args: [
+                                "start_iso": .string(Timestamp.iso(PerfArchive.epoch)),
+                                "end_iso": .string(Timestamp.iso(PerfArchive.epoch + 7_200_000)), "limit": .int(4),
+                            ], ceiling: ceiling, position: position)
+                        let expected = try visits(db, request, baseline: true)
+                        #expect(try visits(db, request, baseline: false) == expected)
+                    }
+                }
+            }
+        }
+    }
+
     @Test func everyPagePreservesClippingTiesScopeAndFrozenCounts() throws {
         let archive = try PerfArchive.database { db in
             try PerfArchive.frames(db, count: 301, pending: 0, perSegment: 6)
