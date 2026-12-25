@@ -80,3 +80,79 @@ extension PerformanceTests {
         try Bench.compare("paint-6000", before: { draw(baseline: true) }, after: { draw(baseline: false) })
     }
 }
+
+@MainActor
+private struct MeetingLabels {
+    let canvas: CGContext
+    let view = TimelineScrubView(frame: CGRect(x: 0, y: 0, width: 2_000, height: 86))
+    let slots: [(CGRect, NSAttributedString, NSAttributedString)]
+
+    init(_ titles: [String], scale: Int = 1, width: CGFloat = 68) throws {
+        canvas = try StillStore.canvas(width: 2_000 * scale, height: 28 * scale)
+        canvas.translateBy(x: 0, y: CGFloat(canvas.height))
+        canvas.scaleBy(x: CGFloat(scale), y: -CGFloat(scale))
+        let view = view
+        slots = titles.enumerated().map { i, title in
+            let active = i.isMultiple(of: 2)
+            let rect = CGRect(x: 1.25 + CGFloat(i) * 80.125, y: active ? 5 : 4.5, width: width, height: 12)
+            let original = NSAttributedString(
+                string: HUDTheme.isolate(title),
+                attributes: [
+                    .font: HUDTheme.font(9.5, active ? .medium : .regular),
+                    .foregroundColor: active ? HUDTheme.primaryText : HUDTheme.secondaryText,
+                ])
+            return (rect, original, view.meetingLabel(title, active: active))
+        }
+    }
+
+    func paint(original: Bool) throws -> Data {
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: canvas, flipped: true)
+        canvas.setFillColor(HUDTheme.shellSolid.cgColor)
+        canvas.fill(view.bounds)
+        for (rect, before, after) in slots {
+            (original ? before : after).draw(with: rect, options: [.truncatesLastVisibleLine, .usesLineFragmentOrigin])
+        }
+        canvas.flush()
+        return try Data(bytes: #require(canvas.data), count: canvas.bytesPerRow * canvas.height)
+    }
+}
+
+extension PerformanceTests {
+    @MainActor @Test func timelineTitles() throws {
+        let labels = try MeetingLabels((1...24).map { "שלום Zoom \($0)" })
+        try Bench.compare(
+            "meeting-labels-24", before: { try labels.paint(original: true) },
+            after: { try labels.paint(original: false) })
+    }
+}
+
+extension TimelinePaintTests {
+    @Test func titlePixelsPreserveBidiTruncationAndFallbackFonts() throws {
+        let titles = [
+            "Zoom", "בוקר טוב", "שלום Zoom", "Review מס׳ 123", "א", "ערב טוב 123",
+            "שם פגישה ארוך מאוד שלא נכנס לשורה אחת", "Zoom: 123 (פגישה) — #4", "zoom שלום",
+            "תִּקְוָה", "שגיאה: ERROR", "🙂 אב", "A\nב", "A\u{0301} א", "مرحبا שלום", "परिणाम", "יציאה / go",
+        ]
+        for scale in [1, 2] {
+            for width in [60.0, 75.5] {
+                let labels = try MeetingLabels(titles, scale: scale, width: width)
+                for (_, original, candidate) in labels.slots {
+                    #expect(Array(original.string.utf8) == Array(candidate.string.utf8))
+                }
+                for dark in [true, false] {
+                    let appearance = try #require(HUDTheme.appearance(dark: dark, highContrast: !dark))
+                    var original: Data?
+                    var candidate: Data?
+                    appearance.performAsCurrentDrawingAppearance {
+                        original = try? labels.paint(original: true)
+                        candidate = try? labels.paint(original: false)
+                    }
+                    let matches = original != nil && original == candidate
+                    #expect(matches)
+                }
+            }
+        }
+    }
+}

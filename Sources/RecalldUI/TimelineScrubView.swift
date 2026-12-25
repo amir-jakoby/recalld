@@ -1121,6 +1121,12 @@ public final class TimelineScrubView: NSView {
         }
     }
 
+    func meetingLabel(_ title: String, active: Bool) -> NSAttributedString {
+        label(
+            HUDTheme.isolate(title), active ? HUDTheme.primaryText : HUDTheme.secondaryText,
+            HUDTheme.font(9.5, active ? .medium : .regular))
+    }
+
     /// Meetings run below the lane as a restrained blue hairline with their title.
     private func drawMeetings(_ context: CGContext, lane: CGRect, data: TimelineData, now: Int64) {
         let centerMS = Int64(layout.centerMS)
@@ -1138,10 +1144,7 @@ public final class TimelineScrubView: NSView {
             let next = boundaries[index]
             let room = min(bounds.width, next ?? bounds.width) - x0 - 8
             guard room >= 60 else { continue }
-            label(
-                HUDTheme.isolate(title), active ? HUDTheme.primaryText : HUDTheme.secondaryText,
-                HUDTheme.font(9.5, active ? .medium : .regular)
-            ).draw(
+            meetingLabel(title, active: active).draw(
                 with: CGRect(x: x0 + 1, y: bar.maxY + 2, width: room, height: 12),
                 options: [.truncatesLastVisibleLine, .usesLineFragmentOrigin])
         }
