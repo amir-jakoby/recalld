@@ -2,6 +2,7 @@ import AVFoundation
 import CoreGraphics
 import CoreMedia
 import CoreVideo
+import Darwin
 import Foundation
 import RecalldCore
 import Synchronization
@@ -23,22 +24,62 @@ public actor HEVCDecoder {
         }
     }
 
+    /// Paths can outlive an open chunk or be reused by a replacement. Never
+    /// satisfy a new request from pixels or samples of an earlier generation.
+    private struct Movie: Hashable {
+        let url: URL
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modified, modifiedNS, changed, changedNS: Int
+
+        init(_ url: URL) throws {
+            var info = stat()
+            let status = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+                guard let path else { return -1 }
+                return stat(path, &info)
+            }
+            guard status == 0 else { throw ArchiveError.unavailable }
+            self.url = url
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            modified = info.st_mtimespec.tv_sec
+            modifiedNS = info.st_mtimespec.tv_nsec
+            changed = info.st_ctimespec.tv_sec
+            changedNS = info.st_ctimespec.tv_nsec
+        }
+    }
+
     private struct Key: Hashable {
-        let file: URL
+        let movie: Movie
         let index: Int
     }
-    private struct Preview {
+
+    private struct Anchor {
+        let index: Int
+        let pts: CMTime
+
+        func accepts(_ sync: SyncPoint?) -> Bool {
+            guard let sync else { return true }
+            return sync.index == index && pts == CMTime(value: sync.ptsNS, timescale: 1_000_000_000)
+        }
+    }
+
+    private struct CachedFrame {
         let image: CGImage
+        let anchor: Anchor
         var stamp: UInt64
         var bytes: Int { image.bytesPerRow * image.height }
     }
     private let byteLimit: Int
-    private var previews: [Key: Preview] = [:]
+    private var previews: [Key: CachedFrame] = [:]
+    private var exact: (key: Key, frame: CachedFrame)?
     private var timestamp: UInt64 = 0
     public private(set) var cachedBytes = 0
     public private(set) var cacheHits = 0
     private let gate = OperationGate()
-    private var currentFile: URL?
+    private var currentMovie: Movie?
     private var firstIndex = 0
     private var samples: [EncodedSample] = []
     private let makeDecoder: DecoderFactory
@@ -59,25 +100,29 @@ public actor HEVCDecoder {
         file: URL, frameIndex: Int, resolution: Resolution = .quarter,
         precedingSync: SyncPoint? = nil
     ) async throws -> CGImage {
+        try await image(
+            file: file, frameIndex: frameIndex, resolution: resolution, precedingSync: precedingSync, foreground: true)
+    }
+
+    private func image(
+        file: URL, frameIndex: Int, resolution: Resolution, precedingSync: SyncPoint?, foreground: Bool
+    ) async throws -> CGImage {
         guard file.isFileURL, (0...Int.max - 60).contains(frameIndex) else { throw ArchiveError.invalid }
         if let point = precedingSync {
             guard (0...frameIndex).contains(point.index), point.ptsNS >= 0 else { throw ArchiveError.invalid }
         }
-        let key = Key(file: file, index: frameIndex)
-        if resolution == .quarter, let hit = lookup(key) { return hit }
+        try Task.checkCancellation()
+        // A ready exact frame must not queue behind speculative neighbor decodes.
+        let initial = try Key(movie: Movie(file), index: frameIndex)
+        if let hit = lookup(initial, resolution, precedingSync) { return hit }
         await gate.enter()
         defer { gate.leave() }
         try Task.checkCancellation()
-        if resolution == .quarter, let hit = lookup(key) { return hit }
-        if currentFile != file || !(firstIndex..<(firstIndex + samples.count)).contains(frameIndex) {
-            let group = try await Self.group(file: file, target: frameIndex, sync: precedingSync)
-            currentFile = file
-            firstIndex = group.start
-            samples = group.samples
-            session = nil
-        }
+        let key = try Key(movie: Movie(file), index: frameIndex)
+        if let hit = lookup(key, resolution, precedingSync) { return hit }
+        try await loadGroup(key, sync: precedingSync)
         let target = frameIndex - firstIndex
-        guard let format = samples.first?.formatDescription else { throw ArchiveError.damaged }
+        guard let sample = samples.first, let format = sample.formatDescription else { throw ArchiveError.damaged }
         if session == nil || target < nextIndex {
             session = try makeDecoder(format)
             nextIndex = 0
@@ -85,16 +130,32 @@ public actor HEVCDecoder {
         guard let session else { throw VideoError.missingSample }
         do {
             let pixels = try await session.decode(samples[nextIndex...target])
+            try Task.checkCancellation()
             nextIndex = target + 1
+            guard try Movie(file) == key.movie else { throw ArchiveError.unavailable }
             let full = try pixels.cgImage()
             if resolution == .full { return full }
             let scaled = try StillStore.resized(full, width: max(1, full.width / 4))
-            insert(scaled, for: key)
+            let anchor = Anchor(index: firstIndex, pts: sample.presentationTimeStamp)
+            insert(scaled, exactImage: foreground ? full : nil, for: key, anchor: anchor)
             return scaled
         } catch {
             self.session = nil
             throw error
         }
+    }
+
+    private func loadGroup(_ key: Key, sync: SyncPoint?) async throws {
+        if currentMovie == key.movie, (firstIndex..<(firstIndex + samples.count)).contains(key.index),
+            let first = samples.first, Anchor(index: firstIndex, pts: first.presentationTimeStamp).accepts(sync)
+        {
+            return
+        }
+        let group = try await Self.group(file: key.movie.url, target: key.index, sync: sync)
+        currentMovie = key.movie
+        firstIndex = group.start
+        samples = group.samples
+        session = nil
     }
 
     /// Streams an entire GOP through hardware VideoToolbox in one pass, invoking `inspect` on
@@ -108,13 +169,7 @@ public actor HEVCDecoder {
         await gate.enter()
         defer { gate.leave() }
         try Task.checkCancellation()
-        if currentFile != file || !(firstIndex..<(firstIndex + samples.count)).contains(maxTarget) {
-            let group = try await Self.group(file: file, target: maxTarget, sync: precedingSync)
-            currentFile = file
-            firstIndex = group.start
-            samples = group.samples
-            session = nil
-        }
+        try await loadGroup(Key(movie: Movie(file), index: maxTarget), sync: precedingSync)
         guard let format = samples.first?.formatDescription else { throw ArchiveError.damaged }
         let localTargets = Set(
             targetIndices.compactMap { idx -> Int? in
@@ -146,34 +201,57 @@ public actor HEVCDecoder {
     /// seeks, and abandon prefetch when another GOP becomes current.
     public func prefetchGOP(file: URL, frameIndex: Int, precedingSync: SyncPoint? = nil) async throws {
         guard byteLimit > 0 else { return }
-        let image = try await image(file: file, frameIndex: frameIndex, precedingSync: precedingSync)
+        let image = try await image(
+            file: file, frameIndex: frameIndex, resolution: .quarter, precedingSync: precedingSync, foreground: false)
         let start = firstIndex
         let count = samples.count
-        guard (start..<(start + count)).contains(frameIndex) else { return }
-        let budget = min(60, byteLimit / max(1, image.bytesPerRow * image.height))
+        guard let movie = currentMovie, movie.url == file, (start..<(start + count)).contains(frameIndex) else {
+            return
+        }
+        let remaining = byteLimit - (exact?.frame.bytes ?? 0)
+        let budget = min(60, remaining / max(1, image.bytesPerRow * image.height))
         let first = max(start, frameIndex - budget / 2)
         for index in first..<min(start + count, first + budget) where index != frameIndex {
             try Task.checkCancellation()
-            guard currentFile == file, firstIndex == start else { return }
-            _ = try await self.image(file: file, frameIndex: index)
+            guard currentMovie == movie, firstIndex == start else { return }
+            _ = try await self.image(
+                file: file, frameIndex: index, resolution: .quarter, precedingSync: nil, foreground: false)
             await Task.yield()
         }
     }
 
-    private func lookup(_ key: Key) -> CGImage? {
-        guard let preview = previews[key] else { return nil }
+    private func lookup(_ key: Key, _ resolution: Resolution, _ sync: SyncPoint?) -> CGImage? {
+        if resolution == .full {
+            guard let exact, exact.key == key, exact.frame.anchor.accepts(sync) else { return nil }
+            cacheHits += 1
+            return exact.frame.image
+        }
+        guard let preview = previews[key], preview.anchor.accepts(sync) else { return nil }
         timestamp &+= 1
         previews[key]?.stamp = timestamp
         cacheHits += 1
         return preview.image
     }
 
-    private func insert(_ image: CGImage, for key: Key) {
+    private func insert(_ image: CGImage, exactImage: CGImage?, for key: Key, anchor: Anchor) {
         timestamp &+= 1
-        let entry = Preview(image: image, stamp: timestamp)
+        let entry = CachedFrame(image: image, anchor: anchor, stamp: timestamp)
         guard entry.bytes <= byteLimit else { return }
-        while cachedBytes + entry.bytes > byteLimit || previews.count >= 60 {
-            guard let oldest = previews.min(by: { $0.value.stamp < $1.value.stamp }) else { break }
+        if let exactImage {
+            // A single foreground settle shares the preview budget. A small
+            // budget still gets the preview and the original full decode path.
+            cachedBytes -= exact?.frame.bytes ?? 0
+            exact = nil
+            let full = CachedFrame(image: exactImage, anchor: anchor, stamp: timestamp)
+            if full.bytes <= byteLimit - entry.bytes {
+                exact = (key, full)
+                cachedBytes += full.bytes
+            }
+        }
+        guard entry.bytes <= byteLimit - (exact?.frame.bytes ?? 0) else { return }
+        cachedBytes -= previews.removeValue(forKey: key)?.bytes ?? 0
+        while cachedBytes > byteLimit - entry.bytes || previews.count >= 60 {
+            guard let oldest = previews.min(by: { $0.value.stamp < $1.value.stamp }) else { return }
             cachedBytes -= oldest.value.bytes
             previews[oldest.key] = nil
         }

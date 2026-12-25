@@ -165,6 +165,7 @@ extension PerformanceTests {
             print("BENCH hevc-settle-\(count) n=21 before \(baseline.settle.summary) after \(candidate.settle.summary)")
             print(
                 "BENCH hevc-total-\(count) n=21 before \(baseline.overall.summary) after \(candidate.overall.summary)")
+            try #require(baseline.submitted == count * 21 && candidate.submitted == 0)
             print("SETTLE gop=\(count) submitted before=\(baseline.submitted) after=\(candidate.submitted)")
         }
     }
