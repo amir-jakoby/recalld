@@ -70,6 +70,25 @@ struct VisualTests {
         #expect(correct)
     }
 
+    @Test func exactComparisonIncludesChromaAndSinglePixelChanges() throws {
+        let reference = try capturePixels(yuv: true)
+        #expect(reference.sameImage(as: try capturePixels(yuv: true)))
+        #expect(!reference.sameImage(as: try capturePixels()))
+        for changed in [0, 1] {
+            var attributes = CVPixelBufferCreationAttributes(
+                pixelFormatType: reference.pixelFormatType, size: reference.size, bytesPerRowAlignment: 256)
+            attributes.backing = .memory
+            var candidate = try CVMutablePixelBuffer(attributes)
+            candidate.accessUnsafeMutableRawPlaneBytes { planes in
+                for (index, plane) in planes.enumerated() {
+                    plane.bytes.initializeMemory(as: UInt8.self, repeating: UInt8(110 + index))
+                    if index == changed { plane.bytes[17] = 0 }
+                }
+            }
+            #expect(!reference.sameImage(as: CVReadOnlyPixelBuffer(candidate)))
+        }
+    }
+
     @Test func liveRingEvictionAndLatest() throws {
         let pixels = try capturePixels()
         let ring = LiveFrameRing()

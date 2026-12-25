@@ -105,4 +105,36 @@ extension CVReadOnlyPixelBuffer {
         }
         return CVReadOnlyPixelBuffer(target)
     }
+
+    /// A matching luma sample grid alone can miss small glyphs and color-only changes.
+    /// Compare the owned planes in place, including chroma, before skipping RGB conversion.
+    func sameImage(as other: CVReadOnlyPixelBuffer) -> Bool {
+        if self === other { return true }
+        guard size == other.size, pixelFormatType == other.pixelFormatType else { return false }
+        let sameMetadata = withUnsafeBuffer { lhs in
+            other.withUnsafeBuffer { rhs in
+                for mode in [CVAttachmentMode.shouldPropagate, .shouldNotPropagate] {
+                    switch (CVBufferCopyAttachments(lhs, mode), CVBufferCopyAttachments(rhs, mode)) {
+                    case (nil, nil): continue
+                    case let (a?, b?) where CFEqual(a, b): continue
+                    default: return false
+                    }
+                }
+                return true
+            }
+        }
+        guard sameMetadata else { return false }
+        return accessUnsafeRawPlaneBytes { lhs in
+            other.accessUnsafeRawPlaneBytes { rhs in
+                guard !lhs.isEmpty, lhs.count == rhs.count else { return false }
+                for (a, b) in zip(lhs, rhs) {
+                    guard a.properties.bytesPerRow == b.properties.bytesPerRow, a.bytes.count == b.bytes.count,
+                        let left = a.bytes.baseAddress, let right = b.bytes.baseAddress,
+                        memcmp(left, right, a.bytes.count) == 0
+                    else { return false }
+                }
+                return true
+            }
+        }
+    }
 }

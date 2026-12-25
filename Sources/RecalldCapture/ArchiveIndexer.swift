@@ -27,6 +27,8 @@ actor ArchiveIndexer {
     private let audioStartDelay: Duration
     private let deduplicatePictures: Bool
     private var lastVisual: VisualFingerprint?
+    // Resolve through the three-frame ring. Never pin a fourth full-size snapshot.
+    private var lastVisualFrameID: Int64?
     private var segmentVisuals: [Int64: (timeMS: Int64, fp: VisualFingerprint)] = [:]
     private var appLumaLRU: [String: [(timeMS: Int64, grid: LumaGrid)]] = [:]
     private var windowHebrewState: [String: (lastProbeMS: Int64, confirmedHe: Bool)] = [:]
@@ -294,6 +296,7 @@ actor ArchiveIndexer {
     private func rememberVisual(_ job: ImageJob, fingerprint: VisualFingerprint?) {
         guard let fingerprint else { return }
         lastVisual = fingerprint
+        lastVisualFrameID = job.id
         if segmentVisuals.count >= 24 && segmentVisuals[job.segmentID] == nil {
             if let oldestKey = segmentVisuals.min(by: { $0.value.timeMS < $1.value.timeMS })?.key {
                 segmentVisuals.removeValue(forKey: oldestKey)
@@ -364,7 +367,16 @@ actor ArchiveIndexer {
                     guard picturesActive && !Task.isCancelled else { break }
                     let image: CGImage
                     if let live = frames.snapshot(id: job.id) {
-                        image = try live.pixels.cgImage()
+                        if deduplicatePictures, let lastVisual, lastVisual.segmentID == job.segmentID,
+                            lastVisual.hebrewHint == job.hints.needsHebrew, let lastVisualFrameID,
+                            lastVisualFrameID != job.id, let prior = frames.snapshot(id: lastVisualFrameID),
+                            live.pixels.sameImage(as: prior.pixels)
+                        {
+                            self.lastVisualFrameID = job.id
+                            skipped.append((job.id, job.hints.needsHebrew))
+                            continue
+                        }
+                        image = try autoreleasepool { try live.pixels.cgImage() }
                     } else {
                         // An open .mov is only readable from the live ring. Retry on seal.
                         if job.open { continue }
@@ -597,7 +609,7 @@ actor ArchiveIndexer {
                                 _ job: ImageJob, _ pb: CVReadOnlyPixelBuffer, roi: CGRect?, major: Bool
                             ) {
                                 guard !Task.isCancelled else { return }
-                                guard let fullCG = try? pb.cgImage() else {
+                                guard let fullCG = try? autoreleasepool(invoking: { try pb.cgImage() }) else {
                                     failedIDs.withLock { $0.append(job.id) }
                                     return
                                 }
