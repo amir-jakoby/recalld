@@ -526,14 +526,14 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         symbol: "arrow.up.left.and.arrow.down.right", tip: "Full screen (⌘⇧F)", look: .bare, pointSize: 12)
     private let modeChips = ChipGroup(
         titles: SearchMode.allCases.map(\.title), label: "Search mode", height: 26, padding: 9)
-    private let timeFilterBtn = TimeFilterButton()
+    let timeFilterBtn = TimeFilterButton()
     private let sourceChips = ChipGroup(
         titles: SourceFilter.allCases.map(\.title), label: "Source", height: 26, padding: 10)
     private let languageChips = ChipGroup(
         titles: LanguageFilter.allCases.map(\.title), label: "Language", height: 26, padding: 8)
 
     // Left rail
-    private let railRangeBanner = RailRangeBannerView()
+    let railRangeBanner = RailRangeBannerView()
     private let table = NSTableView()
     private let listScroll = NSScrollView()
     private let empty = hudLabel(12, color: HUDTheme.secondaryText)
@@ -571,7 +571,7 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
     private let actionList = ActionListView()
     private let palette = GlassCard(radius: 12, wash: HUDTheme.floating, solid: HUDTheme.elevated, interactive: true)
     private let timePanelBackdrop = DismissBackdropView()
-    private let timePanelView = TimeNavigationView()
+    let timePanelView = TimeNavigationView()
     private let timePanelCard = GlassCard(
         radius: 12, wash: HUDTheme.floating, solid: HUDTheme.elevated, interactive: true)
     private let skimCard = SkimCardView()

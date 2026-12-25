@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import Carbon.HIToolbox
 import Darwin
 import Foundation
 import GRDB
@@ -473,5 +474,229 @@ struct BlackBoxE2ETests {
             }
         }
         #expect(distinctSamples.count >= 5)
+    }
+
+    /// End-to-end test over a real multi-hour SQLite archive + real `HUDPanelController` + real
+    /// AppKit `TimeNavigationView` and `TimelineScrubView` keyboard & Shift+drag mouse events.
+    @Test @MainActor func industrialTimePickerFiltersLast30mStepsZoomsBrushesAndJumpsEndToEnd() async throws {
+        let home = FileManager.default.temporaryDirectory.appending(
+            path: "recalld-bb-time-\(UUID().uuidString).noindex")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let store = try DatabaseStore(RecalldPaths(home: home), readOnly: false)
+        let now = Timestamp.now
+        let display = Display(uuid: "d1", width: 1280, height: 800, scale: 2)
+
+        try await store.pool.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO displays(display_uuid,cg_display_id,pixel_width,pixel_height,scale_factor,last_seen_ms)
+                    VALUES('d1',1,1280,800,2,?)
+                    """, arguments: [now])
+            let dispID = db.lastInsertedRowID
+            var cursor = SegmentCursor()
+
+            // Window A: 150m..140m ago (Slack)
+            let segA = try cursor.record(
+                db,
+                frame: Frame(
+                    timeMS: now - 150 * 60_000, monotonicNS: 1_000_000_000, display: display,
+                    bundle: "com.tinyspeck.slackmacgap", app: "Slack", title: "#old-incident"))
+            try db.execute(
+                sql: """
+                    INSERT INTO media_chunks(display_id,kind,codec,timescale,quality,gop_length,pixel_width,pixel_height,
+                        file_rel_path,started_at_ms,ended_at_ms,frame_count,byte_size,status)
+                    VALUES(?,'heic_still','heic',1000000,0.78,1,1280,800,'m.heic',?,?,30,1024,'finalized')
+                    """, arguments: [dispID, now - 160 * 60_000, now])
+            let chunkID = db.lastInsertedRowID
+            try db.execute(
+                sql: "UPDATE segments SET ended_at_ms=? WHERE id=?", arguments: [now - 140 * 60_000, segA])
+            try db.execute(
+                sql: """
+                    INSERT INTO frames(captured_at_ms,monotonic_ns,segment_id,display_id,media_chunk_id,
+                        frame_index,pts_ns,is_keyframe,preceding_sync_idx,pixel_width,pixel_height,scale_factor,ocr_status)
+                    VALUES(?,?,?,?,?,0,0,1,0,1280,800,2,'done')
+                    """, arguments: [now - 145 * 60_000, 1_000_000_000, segA, dispID, chunkID])
+            try ArchiveIngest.publish(
+                db, frameID: db.lastInsertedRowID, observation: Observation(.axLite, "OLD_INCIDENT_TOKEN alert"))
+
+            // Window B: 50m..40m ago (Xcode + Architecture Sync meeting)
+            let segB = try cursor.record(
+                db,
+                frame: Frame(
+                    timeMS: now - 50 * 60_000, monotonicNS: 2_000_000_000, display: display,
+                    bundle: "com.apple.dt.Xcode", app: "Xcode", title: "CompilerBuild.swift"))
+            try db.execute(
+                sql: "UPDATE segments SET ended_at_ms=? WHERE id=?", arguments: [now - 40 * 60_000, segB])
+            try db.execute(
+                sql: """
+                    INSERT INTO frames(captured_at_ms,monotonic_ns,segment_id,display_id,media_chunk_id,
+                        frame_index,pts_ns,is_keyframe,preceding_sync_idx,pixel_width,pixel_height,scale_factor,ocr_status)
+                    VALUES(?,?,?,?,?,1,1000,1,1,1280,800,2,'done')
+                    """, arguments: [now - 45 * 60_000, 2_000_000_000, segB, dispID, chunkID])
+            try ArchiveIngest.publish(
+                db, frameID: db.lastInsertedRowID, observation: Observation(.axLite, "PREV_30M_TOKEN build log"))
+            try db.execute(
+                sql:
+                    "INSERT INTO meetings(started_at_ms,ended_at_ms,title,source_bundle_id) VALUES(?,?,'Architecture Sync','us.zoom.xos')",
+                arguments: [now - 48 * 60_000, now - 42 * 60_000])
+
+            // Window C: 18m..5m ago (Terminal, 12 distinct frames inside Last 30m)
+            let segC = try cursor.record(
+                db,
+                frame: Frame(
+                    timeMS: now - 18 * 60_000, monotonicNS: 3_000_000_000, display: display,
+                    bundle: "com.apple.Terminal", app: "Terminal", title: "deploy-verify"))
+            try db.execute(
+                sql: "UPDATE segments SET ended_at_ms=? WHERE id=?", arguments: [now - 5 * 60_000, segC])
+            for i in 0..<12 {
+                let ts = now - (18 - Int64(i)) * 60_000
+                try db.execute(
+                    sql: """
+                        INSERT INTO frames(captured_at_ms,monotonic_ns,segment_id,display_id,media_chunk_id,
+                            frame_index,pts_ns,is_keyframe,preceding_sync_idx,pixel_width,pixel_height,scale_factor,ocr_status)
+                        VALUES(?,?,?,?,?,?,?,1,?,1280,800,2,'done')
+                        """,
+                    arguments: [ts, Int64(3 + i) * 1_000_000_000, segC, dispID, chunkID, i + 2, i * 1000, i + 2])
+                if i == 11 {
+                    try ArchiveIngest.publish(
+                        db, frameID: db.lastInsertedRowID,
+                        observation: Observation(.axLite, "LAST_30M_TOKEN deployment green"))
+                }
+            }
+        }
+
+        let controller = HUDPanelController(data: HUDArchive(store: store), capture: DetachedCapture())
+        let model = controller.model
+        let view = controller.content
+        model.now = { now }
+        var dismissed = false
+        model.onDismiss = { _ in dismissed = true }
+        defer { model.deactivate() }
+
+        controller.panel.setFrame(CGRect(x: 0, y: 0, width: 1280, height: 800), display: false)
+        view.layoutSubtreeIfNeeded()
+        model.activate()
+        await model.searchTask?.value
+        #expect(model.results.count == 4)  // 3 screen segments + 1 meeting under All time
+
+        func keyEvent(_ keyCode: Int, flags: NSEvent.ModifierFlags, chars: String) throws -> NSEvent {
+            try #require(
+                NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                    windowNumber: controller.panel.windowNumber, context: nil, characters: chars,
+                    charactersIgnoringModifiers: chars, isARepeat: false, keyCode: UInt16(keyCode)))
+        }
+
+        // 1. Real ⌘T key event opens the industrial time picker in .range mode.
+        #expect(controller.handleKey(try keyEvent(kVK_ANSI_T, flags: .command, chars: "t")))
+        #expect(view.isTimePanelOpen && model.timePanelMode == .range)
+
+        // 2. Typing "last 30 minutes" into the command bar and pressing Return narrows strictly to Window C.
+        view.timePanelView.commandInput.stringValue = "last 30 minutes"
+        view.timePanelView.controlTextDidChange(
+            Notification(name: NSControl.textDidChangeNotification, object: view.timePanelView.commandInput))
+        #expect(controller.handleKey(try keyEvent(kVK_Return, flags: [], chars: "\r")))
+        await model.searchTask?.value
+        await model.rangeSummaryTask?.value
+        await model.timelineTask?.value
+        view.layoutSubtreeIfNeeded()
+
+        #expect(!view.isTimePanelOpen)
+        #expect(model.timeRange == .last30Minutes)
+        #expect(model.results.map(\.appName) == ["Terminal"])
+        #expect(model.timeRangeSummary?.frameCount == 12)
+        #expect(model.timeRangeSummary?.segmentCount == 1)
+        #expect(model.timeRangeSummary?.meetingCount == 0)
+        #expect(!view.railRangeBanner.isHidden)
+        #expect(view.timeline.highlightedRange == model.resolvedTimeRange)
+        // Timeline framing must keep the ENTIRE 30-minute span visible when playhead is at the end.
+        let bounds30m = try #require(model.resolvedTimeRange)
+        #expect(view.timeline.layout.visibleRange.lowerBound <= bounds30m.lowerBound)
+
+        // 3. Full-text search inside Last 30m excludes older tokens and finds in-window tokens.
+        model.setQuery("OLD_INCIDENT_TOKEN")
+        await model.searchTask?.value
+        #expect(model.results.isEmpty)
+        model.setQuery("LAST_30M_TOKEN")
+        await model.searchTask?.value
+        #expect(model.results.count == 1 && model.results[0].appName == "Terminal")
+        model.setQuery("")
+        await model.searchTask?.value
+
+        // 4. Grafana-style stepping backward (‹) shifts to [now-60m, now-30m] showing Window B + meeting!
+        model.stepTimeRange(-1)
+        await model.searchTask?.value
+        await model.rangeSummaryTask?.value
+        #expect(model.canStepTimeRangeForward)
+        #expect(Set(model.results.map(\.appName)).isSuperset(of: ["Xcode"]))
+        #expect(model.results.contains { if case .meeting = $0.kind { true } else { false } })
+        #expect(model.timeRangeSummary?.meetingCount == 1)
+
+        // Stepping forward (›) returns to [now-30m, now], and 2× zoom-out widens to [now-60m, now].
+        model.stepTimeRange(1)
+        await model.searchTask?.value
+        #expect(model.results.map(\.appName) == ["Terminal"])
+        model.zoomOutTimeRange()
+        await model.searchTask?.value
+        #expect(model.results.contains { $0.appName == "Terminal" })
+        #expect(model.results.contains { $0.appName == "Xcode" })
+        #expect(!model.results.contains { $0.appName == "Slack" })
+
+        // 5. Real Shift+Drag brushing on TimelineScrubView narrows directly to Window A (Slack).
+        view.timeline.setCenter(now - 90 * 60_000, animated: false)
+        view.timeline.setVisibleSeconds(4 * 3600)
+        view.layoutSubtreeIfNeeded()
+        let xStart = CGFloat(view.timeline.layout.x(forTimeMS: now - 155 * 60_000))
+        let xEnd = CGFloat(view.timeline.layout.x(forTimeMS: now - 135 * 60_000))
+        let ptStart = view.timeline.convert(NSPoint(x: xStart, y: 45), to: nil)
+        let ptEnd = view.timeline.convert(NSPoint(x: xEnd, y: 45), to: nil)
+        let down = try #require(
+            NSEvent.mouseEvent(
+                with: .leftMouseDown, location: ptStart, modifierFlags: .shift, timestamp: 0,
+                windowNumber: controller.panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        let drag = try #require(
+            NSEvent.mouseEvent(
+                with: .leftMouseDragged, location: ptEnd, modifierFlags: .shift, timestamp: 0.1,
+                windowNumber: controller.panel.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 1))
+        let up = try #require(
+            NSEvent.mouseEvent(
+                with: .leftMouseUp, location: ptEnd, modifierFlags: .shift, timestamp: 0.2,
+                windowNumber: controller.panel.windowNumber, context: nil, eventNumber: 3, clickCount: 1, pressure: 1))
+        view.timeline.mouseDown(with: down)
+        view.timeline.mouseDragged(with: drag)
+        view.timeline.mouseUp(with: up)
+        await model.searchTask?.value
+        #expect(model.results.map(\.appName) == ["Slack"])
+
+        // 6. Real ⌘G opens Go to Time; Esc closes ONLY the overlay; typing "-45m" + Return jumps cleanly.
+        #expect(controller.handleKey(try keyEvent(kVK_ANSI_G, flags: .command, chars: "g")))
+        #expect(model.timePanelMode == .jump)
+        #expect(controller.handleKey(try keyEvent(kVK_Escape, flags: [], chars: "\u{1B}")))
+        #expect(!view.isTimePanelOpen && !dismissed)
+
+        #expect(controller.handleKey(try keyEvent(kVK_ANSI_G, flags: .command, chars: "g")))
+        view.timePanelView.commandInput.stringValue = "-45m"
+        view.timePanelView.controlTextDidChange(
+            Notification(name: NSControl.textDidChangeNotification, object: view.timePanelView.commandInput))
+        #expect(controller.handleKey(try keyEvent(kVK_Return, flags: [], chars: "\r")))
+        await model.searchTask?.value
+        #expect(abs(model.playheadMS - (now - 45 * 60_000)) <= 1000)
+        #expect(model.timeRange == .any)
+        #expect(model.toast?.hasPrefix("Jumped to ") == true)
+
+        // 7. Offscreen render with the industrial picker open succeeds cleanly in both Dark & Light mode.
+        model.setTimeRange(.last30Minutes)
+        await model.searchTask?.value
+        model.openTimePanel(.range)
+        for dark in [true, false] {
+            controller.panel.appearance = HUDTheme.appearance(dark: dark, highContrast: false)
+            view.applyTheme()
+            view.needsLayout = true
+            view.layoutSubtreeIfNeeded()
+            view.displayIfNeeded()
+            let bmp = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bmp)
+            #expect(bmp.pixelsWide >= 1200 && bmp.pixelsHigh >= 750)
+        }
     }
 }
