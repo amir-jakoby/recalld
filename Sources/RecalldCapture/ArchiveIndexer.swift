@@ -76,6 +76,12 @@ actor ArchiveIndexer {
         self.deduplicatePictures = deduplicatePictures
     }
 
+    private var hebrewAppBundles: Set<String> = ArchiveIndexer.defaultHebrewBundles
+
+    func setHebrewAppBundles(_ bundles: Set<String>) {
+        hebrewAppBundles = bundles
+    }
+
     func setPace(picture: Duration, audio: Duration) {
         guard adaptivePacing else { return }
         dynamicPicturePace = picture
@@ -232,9 +238,9 @@ actor ArchiveIndexer {
         "com.apple.QuickTimePlayerX", "org.videolan.vlc", "io.iina.iina",
     ]
 
-    /// Apps whose primary content is routinely Hebrew; always run exhaustive Rivok without early-exit probing.
-    private static let alwaysFullHebrewBundles: Set<String> = [
-        "net.whatsapp.WhatsApp", "ru.keepcoder.Telegram", "com.apple.MobileSMS",
+    /// Default apps whose primary content is routinely Hebrew; callers override via `setHebrewAppBundles`.
+    private static let defaultHebrewBundles: Set<String> = [
+        "net.whatsapp.WhatsApp", "ru.keepcoder.Telegram", "com.tinyspeck.slackmacgap", "com.apple.MobileSMS",
     ]
 
     static func imageRows(
@@ -268,6 +274,7 @@ actor ArchiveIndexer {
         -> [ImageJob]
     {
         let oldest = frames.newestFirst.last?.id ?? Int64.max
+        let configuredHebrewApps = hebrewAppBundles
         return try await store.pool.read { db in
             let rows = try Self.imageRows(
                 db, hebrewReady: hebrewReady, oldest: oldest, limit: limit, chronologicalGOPs: chronologicalGOPs)
@@ -287,7 +294,7 @@ actor ArchiveIndexer {
                     sync: sync, open: row["status"] as String == "open",
                     hints: OCRHints(
                         title: title, axText: row["body"] ?? "",
-                        hebrewApp: Self.alwaysFullHebrewBundles.contains(bundle),
+                        hebrewApp: configuredHebrewApps.contains(bundle),
                         alwaysBilingual: hebrewFlag))
             }
         }
@@ -844,13 +851,17 @@ actor ArchiveIndexer {
                     group.addTask(priority: .utility) {
                         let heObs = await decoupled.recognizeHebrew(rw.visionPass, forceFull: rw.forceFull)
                         if Task.isCancelled { return }
-                        if !rw.forceFull, let heObs {
+                        if rw.roiRect == nil, let heObs {
                             let heKey = rw.job.bundleID + "|" + rw.job.windowTitle
                             let confirmed = BilingualOCRPipeline.hasConfirmedHebrew(heObs)
                             heState.withLock { $0[heKey] = (rw.job.capturedAtMS, confirmed) }
                         }
                         let obs: [Observation] =
-                            heObs.map { [rw.visionPass.observation, $0] } ?? [rw.visionPass.observation]
+                            if let heObs, (!heObs.text.isEmpty || rw.roiRect != nil) {
+                                [rw.visionPass.observation, heObs]
+                            } else {
+                                [rw.visionPass.observation]
+                            }
                         completed.withLock {
                             $0.append(
                                 CompletedFrame(
@@ -891,33 +902,41 @@ actor ArchiveIndexer {
                     }
                     if Task.isCancelled { return }
                     let shouldRunHe: Bool
+                    let effectiveForceFull: Bool
                     if forceFull {
                         shouldRunHe = true
+                        effectiveForceFull = true
                     } else if !item.job.hints.alwaysBilingual {
                         shouldRunHe = false
+                        effectiveForceFull = false
                     } else {
                         let heKey = item.job.bundleID + "|" + item.job.windowTitle
                         if item.roiRect != nil {
-                            shouldRunHe = heState.withLock { $0[heKey]?.confirmedHe == true }
+                            let confirmed = heState.withLock { $0[heKey]?.confirmedHe == true }
+                            shouldRunHe = confirmed
+                            effectiveForceFull = confirmed
                         } else {
-                            shouldRunHe = heState.withLock { st in
+                            let decision: (run: Bool, full: Bool) = heState.withLock { st in
                                 guard let prev = st[heKey] else {
                                     st[heKey] = (item.job.capturedAtMS, false)
-                                    return true
+                                    return (true, false)
                                 }
-                                if prev.confirmedHe { return true }
+                                if prev.confirmedHe { return (true, true) }
                                 if item.majorChange && abs(item.job.capturedAtMS - prev.lastProbeMS) >= 30_000 {
                                     st[heKey] = (item.job.capturedAtMS, false)
-                                    return true
+                                    return (true, false)
                                 }
-                                return false
+                                return (false, false)
                             }
+                            shouldRunHe = decision.run
+                            effectiveForceFull = decision.full
                         }
                     }
                     if shouldRunHe {
                         rivokCont.yield(
                             RivokWork(
-                                job: item.job, roiRect: item.roiRect, visionPass: visionPass, forceFull: forceFull))
+                                job: item.job, roiRect: item.roiRect, visionPass: visionPass,
+                                forceFull: effectiveForceFull))
                     } else {
                         completed.withLock {
                             $0.append(
@@ -961,7 +980,9 @@ actor ArchiveIndexer {
         finalizedOutcomes.reserveCapacity(sortedCompleted.count)
         for item in sortedCompleted {
             var mergedList: [Observation] = []
+            var seenSources: Set<TextSource> = []
             for obs in item.observations {
+                seenSources.insert(obs.source)
                 let finalObs: Observation
                 if let roi = item.roiRect {
                     let parent = parentObservations[item.job.bundleID]?[obs.source]
@@ -969,8 +990,15 @@ actor ArchiveIndexer {
                 } else {
                     finalObs = obs
                 }
-                parentObservations[item.job.bundleID, default: [:]][obs.source] = finalObs
-                mergedList.append(finalObs)
+                if finalObs.source == .paddleOCRHe && finalObs.text.isEmpty {
+                    parentObservations[item.job.bundleID]?.removeValue(forKey: .paddleOCRHe)
+                } else {
+                    parentObservations[item.job.bundleID, default: [:]][obs.source] = finalObs
+                    mergedList.append(finalObs)
+                }
+            }
+            if item.roiRect == nil && !seenSources.contains(.paddleOCRHe) {
+                parentObservations[item.job.bundleID]?.removeValue(forKey: .paddleOCRHe)
             }
             finalizedOutcomes.append((item.job, mergedList, item.failed))
         }

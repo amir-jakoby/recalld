@@ -331,4 +331,39 @@ struct OCRTests {
         #expect(BilingualOCRPipeline.hasConfirmedHebrew(Observation(.paddleOCRHe, "שלום נועה")))
         #expect(BilingualOCRPipeline.hasConfirmedHebrew(Observation(.paddleOCRHe, "בדיקה")))
     }
+
+    @Test func probeSelectionPrioritizesVisionUncoveredBoxesOverEnglishChrome() {
+        // 40 English boxes covered by Vision's Latin mask + 4 uncovered Hebrew chat boxes.
+        let english = (0..<40).map { i in (x1: 20, y1: 20 + i * 24, x2: 180, y2: 38 + i * 24) }
+        let hebrew = (0..<4).map { i in (x1: 420, y1: 600 + i * 30, x2: 640, y2: 622 + i * 30) }
+        let all = english + hebrew
+        let latinRegions = [CGRect(x: 10, y: 10, width: 200, height: 1000)]
+        let selected = RivokOCR.selectProbeIndices(all, probeCount: 8, latinRegions: latinRegions, latinWords: [])
+        #expect(selected.count == 8)
+        for heIdx in 40..<44 {
+            #expect(selected.contains(heIdx), "Expected uncovered Hebrew box \(heIdx) to be probed")
+        }
+    }
+
+    @Test func probeDetectsHebrewExpandsOnRealTwoAndThreeLetterWords() {
+        var shortReal = OCRCropTrace(box: (0, 0, 40, 20))
+        shortReal.prediction = "זה"
+        shortReal.confidence = 0.85
+        #expect(RivokOCR.probeDetectsHebrew([shortReal]))
+
+        var lowConfNoise = OCRCropTrace(box: (0, 0, 40, 20))
+        lowConfNoise.prediction = "זה"
+        lowConfNoise.confidence = 0.50
+        #expect(!RivokOCR.probeDetectsHebrew([lowConfNoise]))
+
+        var threeLetter = OCRCropTrace(box: (0, 0, 80, 20))
+        threeLetter.prediction = "מגניב"
+        threeLetter.confidence = 0.62
+        #expect(RivokOCR.probeDetectsHebrew([threeLetter]))
+
+        var english = OCRCropTrace(box: (0, 0, 80, 20))
+        english.prediction = "Slack"
+        english.confidence = 0.99
+        #expect(!RivokOCR.probeDetectsHebrew([english]))
+    }
 }

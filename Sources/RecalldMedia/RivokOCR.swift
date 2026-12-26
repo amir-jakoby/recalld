@@ -822,6 +822,58 @@ final class RivokOCR {
         try read(detect(image), latinRegions: [])
     }
 
+    /// Selects up to `probeCount` spatially stratified box indices for non-Hebrew-app probing,
+    /// prioritizing boxes not already covered by Vision's confident Latin mask (where Hebrew lives)
+    /// and skipping tiny icon artifacts so probe budget is not wasted on English UI chrome.
+    static func selectProbeIndices(
+        _ boxes: [(x1: Int, y1: Int, x2: Int, y2: Int)],
+        probeCount: Int,
+        latinRegions: [CGRect],
+        latinWords: [CGRect]
+    ) -> Set<Int> {
+        guard probeCount > 0, boxes.count > probeCount else { return Set(boxes.indices) }
+        func stratified(_ indices: [Int], limit: Int) -> [Int] {
+            guard limit > 0, !indices.isEmpty else { return [] }
+            if indices.count <= limit { return indices }
+            let ordered = indices.sorted { a, b in
+                let ay = boxes[a].y1 / 64, by = boxes[b].y1 / 64
+                if ay != by { return ay < by }
+                return boxes[a].x1 < boxes[b].x1
+            }
+            let step = Double(ordered.count) / Double(limit)
+            return (0..<limit).map { ordered[min(ordered.count - 1, Int(Double($0) * step))] }
+        }
+        let uncovered = boxes.indices.filter { idx in
+            let b = boxes[idx]
+            let w = b.x2 - b.x1, h = b.y2 - b.y1
+            guard w >= 14 && h >= 8 else { return false }
+            return !covered(b, by: latinRegions) && !covered(b, by: latinWords)
+        }
+        if uncovered.count >= probeCount {
+            return Set(stratified(uncovered, limit: probeCount))
+        }
+        var chosen = Set(uncovered)
+        let remaining = boxes.indices.filter { !chosen.contains($0) }
+        for idx in stratified(remaining, limit: probeCount - chosen.count) {
+            chosen.insert(idx)
+        }
+        return chosen
+    }
+
+    /// Confirms real Hebrew presence from probe CTC traces so a single genuine 2-letter
+    /// high-confidence word (e.g. "זה", "לא", "די") or 3+ letter word expands to full recognition.
+    static func probeDetectsHebrew(_ traces: [OCRCropTrace]) -> Bool {
+        var twoLetterHits = 0
+        for trace in traces {
+            let text = HebrewPostProcessor.postProcess(trace.prediction)
+            let heCount = text.unicodeScalars.count(where: HebrewPostProcessor.isHebrewBlock)
+            if heCount >= 3 && trace.confidence >= 0.55 { return true }
+            if heCount >= 2 && trace.confidence >= 0.70 { return true }
+            if heCount >= 2 && trace.confidence >= 0.60 { twoLetterHits += 1 }
+        }
+        return twoLetterHits >= 2
+    }
+
     func read(
         _ detection: Detection, latinRegions: [CGRect], latinWords: [CGRect] = [],
         strictASCII: [CGRect] = [], forceFull: Bool = true
@@ -830,7 +882,7 @@ final class RivokOCR {
         var result = detection.result
         let baseBoxes: [(x1: Int, y1: Int, x2: Int, y2: Int)] =
             if forceFull && !strictASCII.isEmpty {
-                // On Hebrew-dominant apps (WhatsApp/Telegram), skip pure high-confidence ASCII
+                // On Hebrew-dominant apps (WhatsApp/Telegram/Slack), skip pure high-confidence ASCII
                 // timestamps/labels that Vision already read while keeping every Hebrew & mixed box.
                 detection.boxes.filter { !Self.covered($0, by: strictASCII) }
             } else {
@@ -839,16 +891,8 @@ final class RivokOCR {
         let allBoxes = Self.recognitionBoxes(baseBoxes, latinRegions: latinRegions, latinWords: latinWords)
 
         if let probeCount = configuration.hebrewProbeCount, !forceFull, allBoxes.count > probeCount {
-            // Spatially stratified probe across the screen so a Hebrew chat pane or paragraph
-            // anywhere on screen is sampled before spending CPU CTC on pure-English screens.
-            let ordered = allBoxes.enumerated().sorted { a, b in
-                let ay = a.element.y1 / 64, by = b.element.y1 / 64
-                if ay != by { return ay < by }
-                return a.element.x1 < b.element.x1
-            }
-            let step = Double(ordered.count) / Double(probeCount)
-            let probeIndices = Set(
-                (0..<probeCount).map { ordered[min(ordered.count - 1, Int(Double($0) * step))].offset })
+            let probeIndices = Self.selectProbeIndices(
+                allBoxes, probeCount: probeCount, latinRegions: latinRegions, latinWords: latinWords)
             var probeCrops: [BGRImage] = []
             for (idx, box) in allBoxes.enumerated() where probeIndices.contains(idx) {
                 guard let crop = image.crop(box) else { continue }
@@ -856,19 +900,7 @@ final class RivokOCR {
                 result.crops.append(OCRCropTrace(box: box))
             }
             result.fallbackCount = try recognize(probeCrops, traces: &result.crops, timings: &result.timings)
-            let confirmedHebrewCrops = result.crops.count { trace in
-                let text = HebrewPostProcessor.postProcess(trace.prediction)
-                let heCount = text.unicodeScalars.count(where: HebrewPostProcessor.isHebrewBlock)
-                return (heCount >= 3 && trace.confidence >= 0.60) || (heCount >= 2 && trace.confidence >= 0.72)
-            }
-            let hasRealHebrew =
-                confirmedHebrewCrops >= 2
-                || result.crops.contains { trace in
-                    let text = HebrewPostProcessor.postProcess(trace.prediction)
-                    return text.unicodeScalars.count(where: HebrewPostProcessor.isHebrewBlock) >= 3
-                        && trace.confidence >= 0.65
-                }
-            if hasRealHebrew {
+            if Self.probeDetectsHebrew(result.crops) {
                 var restCrops: [BGRImage] = []
                 var restTraces: [OCRCropTrace] = []
                 for (idx, box) in allBoxes.enumerated() where !probeIndices.contains(idx) {
@@ -882,6 +914,9 @@ final class RivokOCR {
                     result.crops.append(contentsOf: restTraces)
                     for (k, v) in restTimings { result.timings[k, default: 0] += v }
                 }
+            } else {
+                // Never emit a truncated probe-only stub as if it were a full-frame Hebrew observation.
+                result.crops.removeAll()
             }
         } else {
             var crops: [BGRImage] = []
