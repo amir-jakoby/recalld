@@ -189,4 +189,89 @@ struct TimelineTests {
         #expect(abs(merged[0].x1 - layout.x(forTimeMS: 600_000)) < 0.01)
         #expect(abs(merged[1].x0 - layout.x(forTimeMS: 660_000)) < 0.01)
     }
+
+    @Test func quietTailsNeverExtendPastCeilingOverlapGapsOrCoverActiveSegments() {
+        // Reproduces the live-edge bug: playhead centered at 100s (bounds.upperBound = now = 100s),
+        // with segments ending right at 100s. Nothing may draw into the future (> 100s).
+        let layout = TimelineLayout(centerMS: 100_000, secondsPerPoint: 1, width: 400)
+        let segments = [
+            TimelineSegment(id: 1, startMS: 20_000, endMS: 40_000, bundleID: "a", appName: "A"),
+            // Overlapping inner segment inside A (25s..30s) must not emit a quiet tail over A (30s..40s).
+            TimelineSegment(id: 2, startMS: 25_000, endMS: 30_000, bundleID: "b", appName: "B"),
+            // Segment whose end is overlapped by an already-started capture gap (55s..80s).
+            TimelineSegment(id: 3, startMS: 50_000, endMS: 60_000, bundleID: "c", appName: "C"),
+            // Live-edge segment ending at ceilingMS = 100_000.
+            TimelineSegment(id: 4, startMS: 90_000, endMS: 100_000, bundleID: "d", appName: "D"),
+        ]
+        let gaps = [TimelineGap(startMS: 55_000, endMS: 80_000, reason: "locked")]
+        let spans = layout.spans(segments, gaps: gaps, ceilingMS: 100_000)
+        let ceilingX = layout.x(forTimeMS: 100_000)
+        #expect(spans.allSatisfy { $0.x1 <= ceilingX + 0.001 })
+        // Overlapping gap suppresses quiet tail for segment 3 (no quiet span starting near 60s).
+        let gapStartX = layout.x(forTimeMS: 55_000)
+        let gapEndX = layout.x(forTimeMS: 80_000)
+        #expect(spans.filter(\.quiet).allSatisfy { $0.x1 <= gapStartX + 0.001 || $0.x0 >= gapEndX - 0.001 })
+        // Inner overlapping segment 2 emits no quiet tail over segment 1 (20s..40s).
+        let seg1StartX = layout.x(forTimeMS: 20_000)
+        let seg1EndX = layout.x(forTimeMS: 40_000)
+        #expect(spans.filter(\.quiet).allSatisfy { $0.x1 <= seg1StartX + 0.001 || $0.x0 >= seg1EndX - 0.001 })
+    }
+
+    @Test func anchoredZoomClampsCenterInsideArchiveBounds() {
+        let view = TimelineScrubView(frame: NSRect(x: 0, y: 0, width: 800, height: 86))
+        view.data = TimelineData(range: 0...2_000_000, bounds: 1_000_000...1_200_000)
+        view.setCenter(1_200_000, animated: false)
+        view.setVisibleSeconds(600, animated: false)
+        // Zooming out anchored near the far right edge must never pull centerMS past bounds.upperBound.
+        view.setVisibleSeconds(3600, animated: false, anchorX: 760)
+        #expect(view.layout.centerMS >= 1_000_000 && view.layout.centerMS <= 1_200_000)
+        view.setCenter(1_000_000, animated: false)
+        view.setVisibleSeconds(3600, animated: false, anchorX: 40)
+        #expect(view.layout.centerMS >= 1_000_000 && view.layout.centerMS <= 1_200_000)
+    }
+
+    @Test func randomizedTimelineSpansRespectCeilingAndGapInvariants() {
+        var seed: UInt64 = 0x5EED_CAFE
+        func nextInt(_ bound: UInt64) -> Int64 {
+            seed = seed &* 6364136223846793005 &+ 1
+            return Int64((seed >> 16) % bound)
+        }
+        for trial in 0..<500 {
+            let ceilingMS: Int64 = 200_000 + nextInt(400_000)
+            var segments: [TimelineSegment] = []
+            for id in 0..<Int(nextInt(25) + 1) {
+                let start = nextInt(UInt64(ceilingMS + 40_000))
+                let dur = nextInt(60_000)
+                segments.append(
+                    TimelineSegment(id: Int64(id), startMS: start, endMS: start + dur, bundleID: "app", appName: "App"))
+            }
+            segments.sort { ($0.startMS, $0.id) < ($1.startMS, $1.id) }
+            var gaps: [TimelineGap] = []
+            for _ in 0..<Int(nextInt(12)) {
+                let start = nextInt(UInt64(ceilingMS + 20_000))
+                let end: Int64? = nextInt(6) == 0 ? nil : start + nextInt(90_000)
+                gaps.append(TimelineGap(startMS: start, endMS: end, reason: "paused"))
+            }
+            let spp = [0.1, 0.5, 1.0, 2.0, 10.0][trial % 5]
+            let layout = TimelineLayout(centerMS: Double(ceilingMS), secondsPerPoint: spp, width: 900)
+            let spans = layout.spans(segments, gaps: gaps, ceilingMS: ceilingMS)
+            let ceilingX = min(layout.width, layout.x(forTimeMS: ceilingMS))
+            for span in spans {
+                #expect(span.x0 >= 0 && span.x1 <= layout.width && span.x1 >= span.x0)
+                if span.quiet {
+                    // Quiet tails must never extend past ceilingMS.
+                    #expect(span.x1 <= ceilingX + 0.001)
+                    // Quiet tails must never overlap any gap interval.
+                    for gap in gaps {
+                        let gx0 = layout.x(forTimeMS: gap.startMS)
+                        let gx1 = layout.x(forTimeMS: gap.endMS ?? (ceilingMS + 1_000_000))
+                        #expect(span.x1 <= gx0 + 0.001 || span.x0 >= gx1 - 0.001)
+                    }
+                } else {
+                    // Active segments may receive at most the 1.5pt hairline minimum when 0ms long.
+                    #expect(span.x1 <= ceilingX + 1.501)
+                }
+            }
+        }
+    }
 }

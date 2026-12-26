@@ -57,8 +57,13 @@ final class ReplayAX: AXInspecting {
     // A frame can remain queued after send returns. Consume one scripted
     // snapshot per inspection, even if the producer has already moved on.
     let snapshots = Mutex<[AXSnapshot]>([])
+    /// Optional scripted replies that can explicitly return `nil` (e.g. AX timeout simulation).
+    let scriptedReplies = Mutex<[AXSnapshot?]>([])
     func read(pid: pid_t) async -> AXSnapshot? {
         reads.withLock { $0 += 1 }
+        if let reply = scriptedReplies.withLock({ $0.isEmpty ? nil : Optional($0.removeFirst()) }) {
+            return reply
+        }
         return snapshots.withLock {
             $0.isEmpty ? AXSnapshot(text: "Focused fixture text") : $0.removeFirst()
         }

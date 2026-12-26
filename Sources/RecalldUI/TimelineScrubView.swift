@@ -94,7 +94,11 @@ public struct TimelineLayout: Equatable, Sendable {
 
     /// App-colored spans clipped to the strip. Several segments inside one point collapse into
     /// the first, so the result never grows past a few entries per point however far zoomed out.
-    public func spans(_ segments: [TimelineSegment], gaps: [TimelineGap]) -> [Span] {
+    /// When `ceilingMS` is provided (e.g. `min(now, bounds.upperBound)`), neither active segments
+    /// nor quiet tails ever project past `ceilingMS` into uncaptured future time.
+    public func spans(
+        _ segments: [TimelineSegment], gaps: [TimelineGap], ceilingMS: Int64? = nil
+    ) -> [Span] {
         var result: [Span] = []
         var column = -Double.infinity
         func append(_ span: Span) {
@@ -105,21 +109,40 @@ public struct TimelineLayout: Equatable, Sendable {
             }
             result.append(span)
         }
+        let orderedGaps =
+            gaps.count <= 1 || zip(gaps, gaps.dropFirst()).allSatisfy { $0.startMS <= $1.startMS }
+            ? gaps : gaps.sorted { $0.startMS < $1.startMS }
+        // Track running gap/segment envelopes in O(N + G) so overlapping gaps and outer
+        // active segments never get painted over by a quiet tail.
+        var gapCursor = 0
+        var maxOverlappingGapEnd = Int64.min
+        var coveredEndMS = Int64.min
         for (index, segment) in segments.enumerated() {
+            if let ceilingMS, segment.startMS > ceilingMS { break }
             let start = x(forTimeMS: segment.startMS)
             guard start <= width else { break }
-            let end = max(x(forTimeMS: segment.endMS), start + 1.5)
-            // The tint ends at the next visit, at a known gap, or after the quiet limit.
-            var limit = segment.endMS + Self.quietTailMS
-            if index + 1 < segments.count { limit = min(limit, segments[index + 1].startMS) }
-            // Gaps arrive ordered by start. Find the first one that begins after this visit.
-            var low = 0
-            var high = gaps.count
-            while low < high {
-                let middle = (low + high) / 2
-                if gaps[middle].startMS < segment.endMS { low = middle + 1 } else { high = middle }
+            let segEndMS = ceilingMS.map { min(segment.endMS, $0) } ?? segment.endMS
+            let clampedEndMS = max(segment.startMS, segEndMS)
+            let end = max(x(forTimeMS: clampedEndMS), start + 1.5)
+            // Advance gap cursor through every gap that starts on or before this segment's end.
+            while gapCursor < orderedGaps.count && orderedGaps[gapCursor].startMS <= clampedEndMS {
+                let gapEnd = orderedGaps[gapCursor].endMS ?? Int64.max
+                if gapEnd > maxOverlappingGapEnd { maxOverlappingGapEnd = gapEnd }
+                gapCursor += 1
             }
-            if low < gaps.count { limit = min(limit, gaps[low].startMS) }
+            let alreadyCoveredByOuter = coveredEndMS > clampedEndMS
+            if clampedEndMS > coveredEndMS { coveredEndMS = clampedEndMS }
+            // The tint ends at the next visit, at a known gap (including an overlapping one),
+            // at `ceilingMS`, or after the quiet limit.
+            var limit: Int64
+            if alreadyCoveredByOuter || maxOverlappingGapEnd > clampedEndMS {
+                limit = clampedEndMS
+            } else {
+                limit = clampedEndMS + Self.quietTailMS
+                if index + 1 < segments.count { limit = min(limit, segments[index + 1].startMS) }
+                if gapCursor < orderedGaps.count { limit = min(limit, orderedGaps[gapCursor].startMS) }
+                if let ceilingMS { limit = min(limit, ceilingMS) }
+            }
             let tail = x(forTimeMS: limit)
             if end >= 0 {
                 append(
@@ -127,7 +150,7 @@ public struct TimelineLayout: Equatable, Sendable {
                         x0: max(0, start), x1: min(width, end), bundleID: segment.bundleID,
                         appName: segment.appName, quiet: false))
             }
-            if tail - end >= 1, tail >= 0, end <= width {
+            if limit > clampedEndMS, tail - end >= 1, tail >= 0, end <= width {
                 append(
                     Span(
                         x0: max(0, end), x1: min(width, tail), bundleID: segment.bundleID,
@@ -447,6 +470,7 @@ public final class TimelineScrubView: NSView {
         } else {
             layout.setZoom(secondsPerPoint: targetSPP)
         }
+        layout.clampCenter(to: data?.bounds)
         needsDisplay = true
         refreshSkim()
         onVisibleRange?(layout.visibleRange)
@@ -910,7 +934,7 @@ public final class TimelineScrubView: NSView {
         if let data {
             drawRuler(context, lane: lane, avoiding: caption.bubble)
             drawGaps(context, lane: lane, data: data, now: now)
-            drawSegments(context, lane: lane, data: data)
+            drawSegments(context, lane: lane, data: data, now: now)
             drawMeetings(context, lane: lane, data: data, now: now)
         }
         if let activeRange = brushPreviewRange ?? highlightedRange {
@@ -1095,12 +1119,19 @@ public final class TimelineScrubView: NSView {
 
     /// Calm monochrome graphite blocks with 1px borders; the segment under the playhead
     /// lifts subtly with a crisp blue bottom hairline.
-    func drawSegments(_ context: CGContext, lane: CGRect, data: TimelineData) {
+    func drawSegments(_ context: CGContext, lane: CGRect, data: TimelineData, now: Int64? = nil) {
         let playX = bounds.width / 2
+        let ceilingMS: Int64? =
+            switch (now, data.bounds) {
+            case (let n?, let b?): min(n, b.upperBound)
+            case (let n?, nil): n
+            case (nil, let b?): b.upperBound
+            case (nil, nil): nil
+            }
         // Retain the current paint only within this draw. Dynamic colors
         // resolve again for each appearance, contrast or backing-scale change.
         var narrowFill: NSColor?
-        for span in layout.spans(data.segments, gaps: data.gaps) {
+        for span in layout.spans(data.segments, gaps: data.gaps, ceilingMS: ceilingMS) {
             let width = span.x1 - span.x0
             let rect = CGRect(x: span.x0, y: lane.minY, width: width > 3 ? width - 1 : width, height: lane.height)
             let isUnderPlayhead = !span.quiet && rect.minX <= playX && playX <= rect.maxX
@@ -1145,10 +1176,12 @@ public final class TimelineScrubView: NSView {
         let centerMS = Int64(layout.centerMS)
         let boundaries = layout.nextMeetingStarts(data.meetings)
         for (index, meeting) in data.meetings.enumerated() {
+            guard meeting.startMS <= now else { continue }
+            let meetingEndMS = min(now, max(meeting.startMS, meeting.endMS ?? now))
             let x0 = max(0, layout.x(forTimeMS: meeting.startMS))
-            let x1 = min(bounds.width, layout.x(forTimeMS: meeting.endMS ?? now))
+            let x1 = min(bounds.width, layout.x(forTimeMS: meetingEndMS))
             guard x1 > x0 else { continue }
-            let active = meeting.startMS <= centerMS && centerMS <= (meeting.endMS ?? now)
+            let active = meeting.startMS <= centerMS && centerMS <= meetingEndMS
             let bar = CGRect(x: x0, y: lane.maxY + 4, width: max(3, x1 - x0 - 1), height: active ? 2 : 1.5)
             context.setFillColor((active ? HUDTheme.accent : HUDTheme.tertiaryText).cgColor)
             context.addPath(CGPath(roundedRect: bar, cornerWidth: 1, cornerHeight: 1, transform: nil))

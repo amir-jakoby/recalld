@@ -947,7 +947,7 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
         merged.minute = baseClock.minute
         merged.second = baseClock.second
         guard let date = Calendar.current.date(from: merged) else { return }
-        let ms = Int64((date.timeIntervalSince1970 * 1000).rounded())
+        let ms = min(nowMS, Int64((date.timeIntervalSince1970 * 1000).rounded()))
         if calendarTargetIsStart {
             draftStartMS = ms
             if draftStartMS > draftEndMS { draftEndMS = min(nowMS, draftStartMS + 30 * 60_000) }
@@ -971,7 +971,7 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
         merged.minute = baseClock.minute
         merged.second = baseClock.second
         guard let date = Calendar.current.date(from: merged) else { return }
-        draftJumpMS = Int64((date.timeIntervalSince1970 * 1000).rounded())
+        draftJumpMS = min(nowMS, Int64((date.timeIntervalSince1970 * 1000).rounded()))
         exactTimeField.stringValue = HUDTheme.time(draftJumpMS)
     }
 
@@ -983,12 +983,14 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
 
     private func commitAbsoluteRange() {
         if let parsedFrom = TimeInputParser.parse(fromField.stringValue, nowMS: nowMS) {
-            draftStartMS = parsedFrom
+            draftStartMS = min(nowMS, parsedFrom)
         }
         if let parsedTo = TimeInputParser.parse(toField.stringValue, nowMS: nowMS) {
-            draftEndMS = parsedTo
+            draftEndMS = min(nowMS, parsedTo)
         }
-        onSelectRange?(.custom(startMS: min(draftStartMS, draftEndMS), endMS: max(draftStartMS, draftEndMS)))
+        let lo = min(nowMS, min(draftStartMS, draftEndMS))
+        let hi = min(nowMS, max(draftStartMS, draftEndMS))
+        onSelectRange?(.custom(startMS: lo, endMS: hi))
     }
 
     private func commitJump() {

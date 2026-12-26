@@ -282,4 +282,28 @@ struct VisualTests {
         let r6 = watchdog.recordRestart(nowNS: 70_000_000_000)
         #expect(!throttledAt70 && r6)
     }
+
+    @Test func visualFilterPlannerExcludesDiaIncognitoByAXWindowBoundsEvenWithoutTitleMarker() {
+        #expect(
+            PrivateBrowsingDetector.isPrivateChromeElement(
+                role: "AXWindow", identifier: "bigIncognitoBrowserWindow_ABC123", title: "New Tab"))
+        #expect(
+            !PrivateBrowsingDetector.isPrivateChromeElement(
+                role: "AXWindow", identifier: "bigBrowserWindow_ABC123", title: "New Tab"))
+
+        let exclusions = CaptureExclusions(excludePrivateBrowsing: true)
+        let normalRect = CGRect(x: 100, y: 80, width: 1200, height: 800)
+        let incognitoRect = CGRect(x: 200, y: 120, width: 1100, height: 750)
+        let windows = [
+            VisualWindowDescriptor(
+                windowID: 10, ownerPID: 200, bundleID: "company.thebrowser.dia", title: "New Tab", bounds: normalRect),
+            VisualWindowDescriptor(
+                windowID: 11, ownerPID: 200, bundleID: "company.thebrowser.dia", title: "New Tab",
+                bounds: incognitoRect),
+        ]
+        // Even though the title is just "New Tab", matching AX private window bounds excludes window 11 only.
+        let excluded = VisualFilterPlanner.excludedWindowIDs(
+            windows: windows, exclusions: exclusions, privateWindowBounds: [200: [incognitoRect]])
+        #expect(excluded == [11])
+    }
 }
