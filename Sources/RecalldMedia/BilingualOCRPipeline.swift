@@ -52,6 +52,17 @@ public struct VisionPassResult: Sendable {
     public let latinRegions: [CGRect]
     public let latinWords: [CGRect]
     public let strictASCII: [CGRect]
+
+    public init(
+        observation: Observation, preparedImage: CGImage,
+        latinRegions: [CGRect], latinWords: [CGRect], strictASCII: [CGRect]
+    ) {
+        self.observation = observation
+        self.preparedImage = preparedImage
+        self.latinRegions = latinRegions
+        self.latinWords = latinWords
+        self.strictASCII = strictASCII
+    }
 }
 
 /// Optional fast-path interface allowing `ArchiveIndexer` to decouple Vision ANE workers
@@ -203,10 +214,11 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
                 // Round-2 Autoresearch-proven config:
                 // - maxNRTRFallbacks = 0 keeps 99.6% HE recall while freeing 95 MB RAM/lane + ~200ms/frame.
                 // - batchSize = 1 is 2.1× faster than batchSize = 4 on Apple Silicon CPU INT8 SVTRv2.
-                // - hebrewProbeCount = 8 spatially stratified across screen zones with strict confidence gate.
+                // - hebrewProbeCount = 16 prioritizes Vision-uncovered crops so mixed EN/HE panes never miss.
+                // - maxSide = 1280 preserves small 2-letter Hebrew words on 3456px Retina dark-mode chat UIs.
                 config.maxNRTRFallbacks = 0
-                config.hebrewProbeCount = 8
-                config.maxSide = 960
+                config.hebrewProbeCount = 16
+                config.maxSide = 1280
                 config.maxWidth = 256
                 config.batchSize = 1
                 config.recognitionCacheBytes = 8 << 20

@@ -121,6 +121,55 @@ struct VisualTests {
         await indexer.setEnabled(false)
     }
 
+    @Test func configuredHebrewAppsAndConfirmedWindowsRunFullHebrewOCR() async throws {
+        actor RecordingDecoupledOCR: DecoupledScreenTextExtracting {
+            nonisolated var hebrewLaneCount: Int { 1 }
+            var forceFullCalls: [Bool] = []
+            private let responseText: String
+            init(responseText: String) { self.responseText = responseText }
+            func warmUp() async {}
+            func recognize(_ image: CGImage, hints: OCRHints) async -> OCRExtraction {
+                OCRExtraction([Observation(.visionOCR, "english")])
+            }
+            func recognizeVisionOnly(_ image: CGImage, maxWidth: Int) async -> VisionPassResult? {
+                VisionPassResult(
+                    observation: Observation(.visionOCR, "english"),
+                    preparedImage: image, latinRegions: [], latinWords: [], strictASCII: [])
+            }
+            func recognizeHebrew(_ visionPass: VisionPassResult, forceFull: Bool) async -> Observation? {
+                forceFullCalls.append(forceFull)
+                return Observation(.paddleOCRHe, responseText)
+            }
+        }
+
+        let store = try captureStore()
+        let frames = LiveFrameRing()
+        let ocr = RecordingDecoupledOCR(responseText: "לא יהרוג לי את המעבד והסוללה")
+        let indexer = ArchiveIndexer(
+            store: store, frames: frames, ocr: ocr, speech: ReplaySpeech(),
+            deduplicatePictures: true, adaptivePacing: true)
+        await indexer.setHebrewAppBundles(["com.tinyspeck.slackmacgap", "com.custom.hebrew"])
+        let writer = HEVCChunkWriter(store: store)
+        for (idx, bundle) in ["com.tinyspeck.slackmacgap", "com.custom.hebrew", "com.other.app"].enumerated() {
+            let pixels = try capturePixels(yuv: true)
+            let input = captureFrame(Int64(idx), pixels: pixels, bundle: bundle)
+            let result = try await writer.append(frame: input.frame, pixels: pixels, hebrewHint: true)
+            frames.insert(input, id: result.id)
+        }
+        try await writer.seal()
+        await indexer.setEnabled(true)
+        await indexer.schedulePictures()
+        await indexer.waitUntilIdle()
+        await indexer.setEnabled(false)
+
+        let calls = await ocr.forceFullCalls
+        // Configured Hebrew apps (Slack + custom) always run exhaustive Rivok (forceFull = true),
+        // while an unconfigured app probes first (forceFull = false).
+        #expect(calls.count == 3)
+        #expect(calls.count(where: { $0 }) == 2)
+        #expect(calls.count(where: { !$0 }) == 1)
+    }
+
     @Test func liveRingEvictionAndLatest() throws {
         let pixels = try capturePixels()
         let ring = LiveFrameRing()

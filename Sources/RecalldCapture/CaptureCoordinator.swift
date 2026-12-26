@@ -132,9 +132,10 @@ public actor CaptureCoordinator {
         try await evaluate()
     }
 
-    public func setBilingual(always: Bool, appBundles: Set<String> = []) {
+    public func setBilingual(always: Bool, appBundles: Set<String> = []) async {
         alwaysBilingual = always
         hebrewApps = appBundles
+        await indexer.setHebrewAppBundles(appBundles)
     }
 
     public func setMeetingLanguage(_ mode: MeetingLanguageMode) async throws {
