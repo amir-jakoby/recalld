@@ -195,9 +195,12 @@ public enum SpeakerAttribution {
         var updates: [VoiceprintUpdate] = []
 
         // 1. Zoom AX temporal overlap: even a short window where Zoom was readable names the whole cluster.
+        let index = TurnIndex(turns)
         var votesBySpeaker: [Int: [String: Int]] = [:]
         for hint in zoomHints {
-            if let speakerID = activeSpeakerID(at: hint.observedAtMS, turns: turns) {
+            let nearby = index.candidates(
+                from: hint.observedAtMS, through: hint.observedAtMS, before: 2500, after: 1500)
+            if let speakerID = activeSpeakerID(at: hint.observedAtMS, turns: nearby) {
                 votesBySpeaker[speakerID, default: [:]][hint.speakerName, default: 0] += 1
             }
         }
@@ -272,7 +275,8 @@ public enum SpeakerAttribution {
         // 5. Align each remote transcript chunk to its dominant speaker turn.
         var chunkLabels: [Int64: String] = [:]
         for chunk in chunks {
-            if let speakerID = dominantSpeakerID(for: chunk, turns: turns), let name = assignedNames[speakerID] {
+            let nearby = index.candidates(from: chunk.startMS, through: chunk.endMS, before: 3000, after: 3000)
+            if let speakerID = dominantSpeakerID(for: chunk, turns: nearby), let name = assignedNames[speakerID] {
                 chunkLabels[chunk.id] = name
             }
         }
@@ -287,7 +291,48 @@ public enum SpeakerAttribution {
             chunkLabels: chunkLabels, voiceprintUpdates: updates, meetingCentroids: meetingCentroids)
     }
 
-    private static func activeSpeakerID(at timeMS: Int64, turns: [SpeakerTurn]) -> Int? {
+    /// Sorted starts and prefix-maximum ends bound a slice of the original array.
+    /// Prefix maxima retain long overlapping turns. Never reorder simultaneous
+    /// speakers or shuffled input, since containment and distance ties use first.
+    private struct TurnIndex {
+        let turns: [SpeakerTurn]
+        let ends: [Int64]
+
+        init(_ turns: [SpeakerTurn]) {
+            self.turns = turns
+            var ends = [Int64]()
+            ends.reserveCapacity(turns.count)
+            var previous = Int64.min
+            var latest = Int64.min
+            for turn in turns {
+                guard turn.startMS >= previous && turn.endMS >= turn.startMS else {
+                    self.ends = []
+                    return
+                }
+                previous = turn.startMS
+                latest = max(latest, turn.endMS)
+                ends.append(latest)
+            }
+            self.ends = ends
+        }
+
+        func candidates(from: Int64, through: Int64, before: Int64, after: Int64) -> ArraySlice<SpeakerTurn> {
+            guard !ends.isEmpty, from <= through else { return turns[...] }
+            let lower = max(from, Int64.min + before) - before
+            let upper = min(through, Int64.max - after) + after
+            var low = 0
+            var high = turns.count
+            while low < high {
+                let mid = low + (high - low) / 2
+                if ends[mid] < lower { low = mid + 1 } else { high = mid }
+            }
+            var end = low
+            while end < turns.count && turns[end].startMS <= upper { end += 1 }
+            return turns[low..<end]
+        }
+    }
+
+    private static func activeSpeakerID(at timeMS: Int64, turns: ArraySlice<SpeakerTurn>) -> Int? {
         // Prefer exact containment first, then within [-2500, +1500] ms to absorb AX polling latency.
         if let exact = turns.first(where: { $0.startMS <= timeMS && timeMS <= $0.endMS }) {
             return exact.speakerID
@@ -311,7 +356,7 @@ public enum SpeakerAttribution {
         return bestID
     }
 
-    private static func dominantSpeakerID(for chunk: TranscriptSpan, turns: [SpeakerTurn]) -> Int? {
+    private static func dominantSpeakerID(for chunk: TranscriptSpan, turns: ArraySlice<SpeakerTurn>) -> Int? {
         var overlapBySpeaker: [Int: Int64] = [:]
         for turn in turns {
             let start = max(chunk.startMS, turn.startMS)

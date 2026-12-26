@@ -113,9 +113,9 @@ Media is persisted first; text extraction runs asynchronously so capture never s
    - **Seal on idle:** Seal the open chunk after **30 s** with no new frames, and immediately on system sleep or screen lock.
    - **Startup reconciliation:** On launch, inspect any `media_chunks` row with `status = 'open'`, probe decodable samples (never trusting unfinalized container header frame counts), mark complete prefixes `recovered`, remove/quarantine invalid trailing frame references, and record a `capture_gaps` row for the crash interval.
 4. **Thumbnails & Scrubbing:**
-   - The HEVC writer reuses a VideoToolbox transfer session to scale large NV12 frames before making the preview image. Odd output heights use a thumbnail-sized BGRA destination. An unsupported transfer falls back to the original image resize.
+   - The HEVC writer reuses a VideoToolbox transfer session to scale large NV12 frames before making the preview image. Odd output heights and memory-backed NV12 sources use a thumbnail-sized BGRA destination. For full-size stills, memory-backed NV12 is also converted to RGB before ImageIO encoding. An unsupported thumbnail transfer falls back to the original image resize.
    - Persist one **480-px JPEG thumbnail** (~25 KB, 0.8 ms decode) per sync frame inside `media/thumbs.db` (counted against the 40 GB media budget and evicted alongside its parent chunk).
-   - Interactive scrubbing uses our own **`VTDecompressionSession`** (async prefix decode with `_DoNotOutputFrame`, bounded decoded-GOP quarter-resolution texture cache, plus an in-memory ring of recent live frames). `AVAssetImageGenerator` (with both tolerances set to `.zero`) is used only for `get_screenshot` and temporary Weekend 1 settle fallback.
+   - Interactive scrubbing uses our own **`VTDecompressionSession`** (async prefix decode with `_DoNotOutputFrame`, a shared 96 MiB budget for up to 60 quarter-resolution previews and one exact image, plus an in-memory ring of recent live frames). `AVAssetImageGenerator` (with both tolerances set to `.zero`) is used only for `get_screenshot` and temporary Weekend 1 settle fallback.
 
 ### 3.2 Bilingual Extraction Pipeline (AX-Lite + Vision `.accurate` + `Rivok/paddleocr-hebrew` ONNX)
 Apple Vision on macOS 27.0 lacks Hebrew support. The three tiers run on different schedules. The app saves the capture-time Hebrew hint so deferred work can resume after restart.
@@ -132,6 +132,7 @@ Apple Vision on macOS 27.0 lacks Hebrew support. The three tiers run on differen
    - Both executables set `ORT_DISABLE_TELEMETRY=1` before using ORT. The wrapper repeats this before creating the environment, then calls `DisableTelemetryEvents`. Execution uses the CPU provider exclusively.
    - The detector uses RGB. The recognizer uses BGR and a 120-character charset. Batches contain at most four crops and only one at widths of 640 or more.
    - Live word mode uses `server-svtrv2/ctc.int8.onnx`. NRTR runs when confidence is below 0.5 or a crop mixes Hebrew with Latin or digits. Tests also exercise upstream FP32 mode, which sends all Latin and digit crops to NRTR. INT8 activation scales depend on batch composition.
+   - Each live worker can retain up to 512 CTC batches and 8 MiB of crop and prediction payload. Hits require the same tensor width and identical ordered crop dimensions and bytes. The cache belongs to one immutable model configuration and disappears on unload. Detection, probe choice, fallback selection, reading order and RCL1 geometry still run per frame.
    - Trigger a full-frame pass on a Hebrew keyboard, Hebrew scalars in the title or AX text, a configured app hint or always-bilingual mode. Store logical Unicode text and top-left line boxes under source code 2.
    - Phase 0 measured about 7.4 seconds per 3456×2234 synthetic frame in FP32 word mode and 9.5 seconds in line mode with the upstream gate. The OCR queue and the capture path operate independently.
    - Phase 2 adds bounded, cancellable AX tree walks (and `AXManualAccessibility` strictly for Phase 0–validated Electron/Chromium apps).
@@ -146,6 +147,10 @@ Apple Vision on macOS 27.0 lacks Hebrew support. The three tiers run on differen
 - **Immutable capture-order observation identity (`Δ4` micro-fix + `Δ10`):** `text_observations.id = 4 × frame_id + source_code` (`0 = vision_ocr`, `1 = ax_lite`, `2 = paddleocr_he`). Because `frame_id` is assigned monotonically at capture time, FTS rowids remain strictly capture-ordered even when async OCR finishes out of order, without mutating published IDs.
 - **Derived media availability:** No mutable `has_screenshot` boolean — screenshot availability is derived from `frames.media_chunk_id` + `media_chunks.status IN ('open', 'finalized', 'recovered')`.
 - **Batching:** Retention/purge deletes are batched at ≤ 2,000 rows per transaction so they never starve live capture writes past `busy_timeout`.
+
+The app migrates a populated v7 archive to v8 in one writer transaction. Two pending-frame indexes serve the two GOP traversal orders. Other indexes cover open gaps, observation content references and display-range summaries. The migration seeds four rows in `backlog_counts`. Six triggers maintain the counts as work changes state, enters the queue or leaves it. Only finalized or recovered audio contributes. The read-only helper still computes counts by scanning until the app migrates a v7 archive. Integrity verification compares the derived values with the source tables.
+
+See [performance experiments](PERFORMANCE.md) for the paired Release workloads and constraints.
 
 ### 4.2 Dual FTS5 Index & Smart-Case Substring Search (`Δ2`, `Δ3`)
 1. **`text_literal_fts` (Default Search Mode — Substring AND + Smart-Case):**

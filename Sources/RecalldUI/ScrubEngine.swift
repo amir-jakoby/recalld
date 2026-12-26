@@ -86,9 +86,10 @@ public final class ScrubEngine {
             onDisplay?(FrameDisplay(frameID: moment.id, image: nil, fidelity: .exact, note: .unavailable), generation)
             return
         }
-        if media.isMovie { schedulePrefetch(media, direction: direction.signum()) } else { cancelPrefetch() }
+        let key = PrefetchKey(chunk: media.chunkID, sync: media.sync?.index ?? 0, direction: direction.signum())
+        if !media.isMovie || prefetch?.key != key { cancelPrefetch() }
         let sources = sources
-        let settle = settle
+        let deadline = ContinuousClock.now.advanced(by: settle)
         current = Task { [weak self] in
             let deliver = { (image: CGImage?, fidelity: FrameFidelity, note: FrameDisplay.Note?) in
                 guard !Task.isCancelled, let self else { return }
@@ -110,6 +111,9 @@ public final class ScrubEngine {
                 }
                 group.addTask { (false, await sources.thumbnail(owner)) }
                 for await stage in group {
+                    // Start speculation after the foreground request has had the
+                    // chance to retain its exact frame, even when a thumbnail won.
+                    if stage.preview && !Task.isCancelled { self?.schedulePrefetch(media, key: key) }
                     guard let image = stage.image, !sharp else { continue }
                     if stage.preview {
                         sharp = true
@@ -123,7 +127,7 @@ public final class ScrubEngine {
                 }
             }
             do {
-                try await Task.sleep(for: settle)
+                try await Task.sleep(until: deadline, clock: .continuous)
                 let full =
                     media.isMovie
                     ? try await sources.decoder.image(
@@ -160,8 +164,8 @@ public final class ScrubEngine {
     }
 
     /// One prefetch per (chunk, GOP, direction). A change of any of them cancels the stale one.
-    private func schedulePrefetch(_ media: MediaRef, direction: Int) {
-        let key = PrefetchKey(chunk: media.chunkID, sync: media.sync?.index ?? 0, direction: direction)
+    private func schedulePrefetch(_ media: MediaRef, key: PrefetchKey) {
+        let direction = key.direction
         guard prefetch?.key != key else { return }
         prefetch?.task.cancel()
         let sources = sources

@@ -4,6 +4,7 @@ import RecalldCore
 import RecalldReplay
 import RecalldTestKit
 import Testing
+import UniformTypeIdentifiers
 
 @testable import RecalldUI
 
@@ -663,6 +664,27 @@ struct ViewModelTests {
             #expect(model.handle(.right))
             #expect(model.currentMoment?.id == 6)
         }
+    }
+
+    @Test func dynamicScriptTypeStillRevealsAnUnfamiliarExtension() throws {
+        let file = RecalldPaths.testScratch().appending(path: "tool.recalld-unregistered-script")
+        let type = try #require(UTType(filenameExtension: file.pathExtension, conformingTo: .shellScript))
+        #expect(type.conforms(to: .shellScript))
+        #expect(HUDViewModel.runs(file, contentType: type))
+    }
+
+    @Test func missingContentTypeStillRevealsScriptsAndExecutables() throws {
+        let folder = RecalldPaths.testScratch()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let binary = folder.appending(path: "tool")
+        try Data().write(to: binary)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+        #expect(HUDViewModel.runs(binary, contentType: nil))
+        #expect(!HUDViewModel.runs(folder, contentType: nil))
+        for name in ["run.COMMAND", "App.app", "run.sh"] {
+            #expect(HUDViewModel.runs(folder.appending(path: name), contentType: nil))
+        }
+        #expect(!HUDViewModel.runs(folder.appending(path: "notes.txt"), contentType: nil))
     }
 
     @Test func openReopensWebAndDocumentsButNeverRunsAnything() async throws {

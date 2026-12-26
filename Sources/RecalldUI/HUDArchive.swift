@@ -440,13 +440,34 @@ public struct HUDArchive: HUDDataSource {
 
     public func rangeSummary(_ range: ClosedRange<Int64>) async throws -> TimeRangeSummary {
         try await store.pool.read { db in
-            let frameRow = try Row.fetchOne(
-                db,
-                sql: """
-                    SELECT count(*) AS c, min(captured_at_ms) AS lo, max(captured_at_ms) AS hi
-                    FROM frames WHERE capture_kind='display' AND captured_at_ms BETWEEN ? AND ?
-                    """, arguments: [range.lowerBound, range.upperBound])
-            let segCount =
+            try Self.rangeSummary(db, range)
+        }
+    }
+
+    static func rangeSummary(_ db: Database, _ range: ClosedRange<Int64>) throws -> TimeRangeSummary {
+        let frameRow = try Row.fetchOne(
+            db,
+            sql: """
+                SELECT count(*) AS c, min(captured_at_ms) AS lo, max(captured_at_ms) AS hi
+                FROM frames WHERE capture_kind='display' AND captured_at_ms BETWEEN ? AND ?
+                """, arguments: [range.lowerBound, range.upperBound])
+        let frameCount: Int = frameRow?["c"] ?? 0
+        // Avoid walking historical segments for a small edit. Bound the temporary
+        // distinct set for large ranges by retaining the original existence probe.
+        let segCount: Int
+        if frameCount <= 4096 {
+            segCount =
+                try Int.fetchOne(
+                    db,
+                    sql: """
+                        SELECT count(*) FROM (
+                            SELECT DISTINCT segment_id FROM frames
+                            WHERE capture_kind='display' AND captured_at_ms BETWEEN ? AND ?
+                        ) AS visits CROSS JOIN segments s ON s.id=visits.segment_id
+                        WHERE s.started_at_ms <= ? AND s.ended_at_ms >= ?
+                        """, arguments: [range.lowerBound, range.upperBound, range.upperBound, range.lowerBound]) ?? 0
+        } else {
+            segCount =
                 try Int.fetchOne(
                     db,
                     sql: """
@@ -458,20 +479,20 @@ public struct HUDArchive: HUDDataSource {
                           )
                         """,
                     arguments: [range.upperBound, range.lowerBound, range.lowerBound, range.upperBound]) ?? 0
-            let meetingCount =
-                try Int.fetchOne(
-                    db,
-                    sql: """
-                        SELECT count(*) FROM meetings m
-                        WHERE m.started_at_ms <= ?
-                          AND COALESCE(m.ended_at_ms,
-                              (SELECT max(ended_at_ms) FROM audio_segments a WHERE a.meeting_id=m.id),
-                              m.started_at_ms) >= ?
-                        """, arguments: [range.upperBound, range.lowerBound]) ?? 0
-            return TimeRangeSummary(
-                frameCount: frameRow?["c"] ?? 0, segmentCount: segCount, meetingCount: meetingCount,
-                firstMS: frameRow?["lo"], lastMS: frameRow?["hi"])
         }
+        let meetingCount =
+            try Int.fetchOne(
+                db,
+                sql: """
+                    SELECT count(*) FROM meetings m
+                    WHERE m.started_at_ms <= ?
+                      AND COALESCE(m.ended_at_ms,
+                          (SELECT max(ended_at_ms) FROM audio_segments a WHERE a.meeting_id=m.id),
+                          m.started_at_ms) >= ?
+                    """, arguments: [range.upperBound, range.lowerBound]) ?? 0
+        return TimeRangeSummary(
+            frameCount: frameCount, segmentCount: segCount, meetingCount: meetingCount,
+            firstMS: frameRow?["lo"], lastMS: frameRow?["hi"])
     }
 
     // MARK: Frames
@@ -696,17 +717,23 @@ public struct HUDArchive: HUDDataSource {
 
     // MARK: Timeline and meetings
 
+    static func archiveBounds(_ db: Database) throws -> ClosedRange<Int64>? {
+        let limits = try Row.fetchOne(
+            db,
+            sql: """
+                SELECT min(lo) AS lo,max(hi) AS hi FROM (
+                  SELECT (SELECT min(captured_at_ms) FROM frames) AS lo,
+                         (SELECT max(captured_at_ms) FROM frames) AS hi
+                  UNION ALL SELECT min(started_at_ms),max(coalesce(ended_at_ms,started_at_ms)) FROM meetings)
+                """)
+        var bounds: ClosedRange<Int64>?
+        if let lo = limits?["lo"] as Int64?, let hi = limits?["hi"] as Int64?, lo <= hi { bounds = lo...hi }
+        return bounds
+    }
+
     public func timeline(_ range: ClosedRange<Int64>) async throws -> TimelineData {
         try await store.pool.read { db in
-            let limits = try Row.fetchOne(
-                db,
-                sql: """
-                    SELECT min(lo) AS lo,max(hi) AS hi FROM (
-                      SELECT min(captured_at_ms) AS lo,max(captured_at_ms) AS hi FROM frames
-                      UNION ALL SELECT min(started_at_ms),max(coalesce(ended_at_ms,started_at_ms)) FROM meetings)
-                    """)
-            var bounds: ClosedRange<Int64>?
-            if let lo = limits?["lo"] as Int64?, let hi = limits?["hi"] as Int64?, lo <= hi { bounds = lo...hi }
+            let bounds = try Self.archiveBounds(db)
             let arguments: StatementArguments = [range.upperBound, range.lowerBound]
             let segments = try Row.fetchAll(
                 db,

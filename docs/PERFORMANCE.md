@@ -1,0 +1,52 @@
+# Reproducing the Release comparisons
+
+Run from the repository root with the macOS 27 SDK, Swift 6.4 and the vendored ONNX runtime. Use the normal test command for the small deterministic parity cases. The slower measurements require an explicit opt-in.
+
+```sh
+RECALLD_HOME="$(mktemp -d)" swift test
+RECALLD_HOME="$(mktemp -d)" RECALLD_PERF_BENCH=1 swift test -c release --filter PerformanceTests
+```
+
+For the real Hebrew recognizer, first provision the pinned offline models in a separate scratch directory. Keep the variable exported for the Release command above. Without it the Rivok timing case is skipped. Other standard measurements still run. Cache correctness tests use synthetic predictions and always run.
+
+```sh
+model_home="$(mktemp -d)"
+RECALLD_HOME="$model_home" ./scripts/fetch-models.sh --only rivok
+export RECALLD_PERF_MODELS="$model_home/models"
+```
+
+## Larger sweeps
+
+Set `RECALLD_PERF_STRESS=1` alongside `RECALLD_PERF_BENCH=1` to add the archive-scale sweeps. Expect a longer run and several GiB of free memory. The same SwiftPM filter selects both sizes.
+
+- OCR varies pending counts from zero to 500,000, with limits of 1, 12 and 180 in both GOP orders. Health compares 720 polls at each of 1×, 5× and 10× scale, with capture, completion, eligibility changes, pruning and rollback between pairs.
+- Search adds 300,000 text observations and one million mixed vectors at five scope sizes, before and after SQLite statistics. Timeline motion compares 7,200 zoom and pan positions per density. Picker edits cover 500 preset, rolling, reversed and calendar ranges across three time zones including a DST change.
+- HEVC compares 1,000 seeks, first every target in the fixture and then a seeded sequence. Each pair starts with fresh decoders so the measured hit is the just-decoded foreground frame. The separate warm scrubber comparison uses persistent decoders and includes the 100 ms debounce through the main actor's exact callback.
+
+## Reading the output
+
+Each `BENCH` row records paired wall-clock median, nearest-rank p95 and median process CPU time in nanoseconds. Rows with at least 100 observations also report nearest-rank p99. Run on an idle machine. The serialized suite alternates which variant runs first, discards three warm-ups per variant, and measures 21 pairs unless the row specifies a larger sample. Compare the same row across runs. Timings are observations, never test thresholds.
+
+`SQLITE` rows give full-scan steps, sorts and VM steps on dedicated connections. `STORAGE` reports database bytes after checkpoint and WAL bytes after 24 committed synthetic insert-and-complete transactions. `RESOURCE` samples peak resident bytes, live allocator blocks and bytes, thermal state and low-power mode outside the timed regions. These resource snapshots cover both variants in one process. They do not isolate allocations per operation.
+
+- Schema comparisons start with identically seeded v7 databases and migrate the candidate through the production migrator. SQL rewrites compare a frozen query with the production query on the same data. Mutation workloads roll back or reset their inputs between repetitions.
+- The main archive has 135,000 synthetic frames at two-second intervals across 20 apps. Visits contain 90 frames or six for the dense timeline. The extended sweep also measures 450 frames per visit. For broad unrestricted pages, the time scan includes every tied visit at the page boundary. Scoped pages, deep offsets and ties exceeding the candidate limit use per-visit seeks. The queue starts with 90,000 pending frames. The 4,500-frame drain times selection and status changes, excluding model inference. Health checks add 36,000 audio segments.
+- Text fixtures include 30,000 observations. Mention, recent context, scoped semantic and timeline comparisons check ordered rows including cutoffs and authorization. Separate tests cover pagination, ties, changes in clock direction, normalization, wildcard patterns, stale visit boundaries and mixed frame sources.
+- Person search counts at most 513 trigram hits. Up to 60 hits fit the screen result limit. With 61 to 512 hits it checks the exact predicate, app scope and snapshot before choosing the newest 60. Tied timestamps that can change result order and denser matches use the original scan. Tests include hits that contain all trigrams in separate words and a tie spanning the last slot. The empty-results cases compare a missing Hebrew name and an archive with all error signatures removed. An empty screen shortlist skips the observation join. Meeting and speech events remain in the paginated timeline.
+- Recent context measures 10 minutes, one hour and one day. Unrestricted reads use the time index to stop at 120 rows. With app restrictions SQLite can start from the permitted owners. The 300,000-row sweep includes active, inactive, infrequent and missing apps. Compare VM steps as well as elapsed time because a long index walk can report zero full-scan steps.
+- The 40-visit MCP reply measurement includes encoding the disclosure, preparing the text fallback and converting structured content to SDK values. Disk I/O for the audit and the JSON-RPC transport are outside this measurement. Normal tests compare the audit length, serialized wire fields, image separation and the error envelope when the audit fails.
+- The picker compares complete range summaries. The HUD layout test compares gap bands and label boundaries for up to 6,000 visits, 2,000 gaps and 500 meetings. The `paint-6000` and `meeting-labels-24` cases compare bitmap bytes for the narrow visit lane and cached English and Hebrew meeting titles. Title drawing uses the original AppKit layout and truncation. The view resolves fallback fonts once for plain Hebrew letters mixed with printable ASCII. Other scripts and combining marks retain automatic per-draw fallback. Display refresh and input-to-present latency require a real interactive session.
+- Speaker attribution compares the full plan for a two-hour meeting with 1,440 turns, 4,800 hints and 720 transcript spans. Separate timings measure publication of unchanged and changed labels.
+- Rivok reads 100 moving mixed Hebrew and English boxes with 0%, 50%, 90% or 98% byte-identical crops. Each scenario starts with an empty cache. Compare prediction bytes, confidence bits, fallback decisions, boxes, logical text and encoded RCL1. Detection and Vision are outside this interval.
+- HEVC compares preview followed by an immediate exact request. The smaller budget fits the quarter-size image only. The production 96 MiB budget fits both. Compare pixel bytes and the number of decoder submissions on settle. The immediate settle measurements exclude the HUD debounce. The warm HUD measurements include it. When VideoToolbox returns `-12911`, the test uses a local Homebrew FFmpeg binary to decode the same movie. Its wall time includes subprocess startup and its CPU time excludes the child. The application always uses its production decoder.
+
+## Synthetic HEVC fixture
+
+`Tests/RecalldBenchTests/hevc-seek.fixture` is a 102-frame MOV with a moving rectangle and closed GOPs of 12, 30 and 60 frames. The checked-in bytes keep tests independent of encoder availability and version. To recreate the scene in scratch space with FFmpeg and libx265, run
+
+```sh
+ffmpeg -hide_banner -loglevel error -f lavfi \
+  -i "color=0x223344:s=1280x720:r=1/2:d=204[bg];color=0x88ff99:s=64x64:r=1/2:d=204[fg];[bg][fg]overlay=x='mod(10*n,1180)':y='mod(6*n,640)':shortest=1" \
+  -pix_fmt yuv420p -c:v libx265 -x265-params 'log-level=error:info=0:pools=2:frame-threads=1:keyint=60:min-keyint=1:open-gop=0:bframes=0:scenecut=0' \
+  -force_key_frames 0,24,84 -crf 18 -tag:v hvc1 -video_track_timescale 1000 -f mov "$(mktemp -d)/seek.mov"
+```

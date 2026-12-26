@@ -102,24 +102,22 @@ public enum ExtractiveMeetingBriefer {
 }
 
 extension SearchService {
-    func recentContext(_ db: Database, _ request: Request, _ page: inout Page) throws {
-        let minutes = request.args["minutes"]?.int ?? 10
-        let cutoff = max(request.scope.since ?? .min, request.frozen.now - minutes * 60_000)
-        var events: [(time: Int64, item: Object)] = []
-
-        // 1. Recent screen observations (including background call / watched windows), preferring AX verbatim.
+    static func recentScreenRows(_ db: Database, _ request: Request, cutoff: Int64) throws -> [Row] {
         var sf = Filter()
         sf.allow("a.bundle_id", request.scope.apps)
         sf.clauses.append("o.captured_at_ms >= \(sf.bind(cutoff))")
         sf.clauses.append("o.frame_id <= \(sf.bind(request.frozen.max_capture_id))")
         sf.clauses.append("o.published_seq <= \(sf.bind(request.frozen.max_published_seq))")
-        let screenRows = try Row.fetchAll(
+        // An unrestricted scan can stop at 120 recent observations. A sparse
+        // app scope may never reach 120, so let SQLite start from the owners.
+        let access = request.scope.apps == nil ? "INDEXED BY idx_text_obs_time_id" : ""
+        return try Row.fetchAll(
             db,
             sql: """
                 SELECT o.frame_id, o.captured_at_ms, o.source_code, o.body,
                        a.name AS app_name, a.bundle_id, s.window_title, s.url,
                        r.capture_kind, bc.kind AS bg_kind
-                FROM text_observations o
+                FROM text_observations o \(access)
                 JOIN frames r ON r.id = o.frame_id
                 JOIN segments s ON s.id = r.segment_id
                 JOIN apps a ON a.id = o.app_id
@@ -128,6 +126,15 @@ extension SearchService {
                 ORDER BY o.captured_at_ms DESC, o.source_code ASC, o.id DESC
                 LIMIT 120
                 """, arguments: sf.arguments)
+    }
+
+    func recentContext(_ db: Database, _ request: Request, _ page: inout Page) throws {
+        let minutes = request.args["minutes"]?.int ?? 10
+        let cutoff = max(request.scope.since ?? .min, request.frozen.now - minutes * 60_000)
+        var events: [(time: Int64, item: Object)] = []
+
+        // 1. Recent screen observations (including background call / watched windows), preferring AX verbatim.
+        let screenRows = try Self.recentScreenRows(db, request, cutoff: cutoff)
         var seenFrame: Set<Int64> = []
         var seenSegmentText: Set<String> = []
         for row in screenRows {
@@ -289,35 +296,60 @@ extension SearchService {
         _ = try page.append(item, fields: ["summary", "title"])
     }
 
-    func errorsSeen(_ db: Database, _ request: Request, _ page: inout Page) throws {
+    static let errorPatterns: [(label: String, needle: String)] = [
+        ("compiler_error", "error["), ("fatal_error", "fatal error:"), ("swift_error", ": error:"),
+        ("panic", "panic:"), ("exception", "Exception"), ("traceback", "Traceback (most recent call last)"),
+        ("http_5xx", "HTTP/1.1 5"), ("status_5xx", "status 50"), ("k8s_crash", "CrashLoopBackOff"),
+        ("k8s_oom", "OOMKilled"), ("sqlite_error", "SQLITE_"), ("segfault", "Segmentation fault"),
+        ("test_failed", "Expectation failed"), ("build_failed", "Build failed"),
+    ]
+
+    static func mentionRows(_ db: Database, _ request: Request, person: String?) throws -> RowCursor? {
         var f = request.filter(time: "o.captured_at_ms", app: "a.bundle_id")
         f.clauses.append("o.frame_id <= \(f.bind(request.frozen.max_capture_id))")
         f.clauses.append("o.published_seq <= \(f.bind(request.frozen.max_published_seq))")
-        let patterns: [(label: String, needle: String)] = [
-            ("compiler_error", "error["), ("fatal_error", "fatal error:"), ("swift_error", ": error:"),
-            ("panic", "panic:"), ("exception", "Exception"), ("traceback", "Traceback (most recent call last)"),
-            ("http_5xx", "HTTP/1.1 5"), ("status_5xx", "status 50"), ("k8s_crash", "CrashLoopBackOff"),
-            ("k8s_oom", "OOMKilled"), ("sqlite_error", "SQLITE_"), ("segfault", "Segmentation fault"),
-            ("test_failed", "Expectation failed"), ("build_failed", "Build failed"),
-        ]
-        let likeClause = patterns.map { "o.body LIKE \(f.bind("%" + $0.needle + "%"))" }.joined(separator: " OR ")
-        f.clauses.append("(\(likeClause))")
-
-        let rows = try Row.fetchCursor(
+        let needles = person.map { [$0] } ?? errorPatterns.map(\.needle)
+        let like = needles.map { "o.body LIKE \(f.bind("%" + $0 + "%"))" }.joined(separator: " OR ")
+        f.clauses.append("(\(like))")
+        let candidates: [Int64]?
+        if let person {
+            let scoped = request.scope.apps != nil || request.args["bundle_id"] != nil
+            candidates = try sparsePersonIDs(db, person: person, filter: f, scoped: scoped)
+        } else {
+            candidates = try sparseScreenIDs(db, needles: needles)
+        }
+        var access = ""
+        if let ids = candidates, ids.count <= db.maximumStatementArgumentCount - f.count {
+            // No screen hits. Keep the caller's meeting and speech events and
+            // skip preparing a join that cannot return any observations.
+            if ids.isEmpty { return nil }
+            // These anonymous parameters follow the numbered scope and LIKE bindings.
+            let placeholders = String(repeating: "?,", count: ids.count).dropLast()
+            f.clauses.append("o.id IN (\(placeholders))")
+            f.arguments += StatementArguments(ids)
+            access = "NOT INDEXED"
+        }
+        let order =
+            person == nil ? "o.captured_at_ms DESC, o.id DESC" : "o.captured_at_ms DESC LIMIT \(personScreenLimit)"
+        return try Row.fetchCursor(
             db,
             sql: """
                 SELECT o.id AS observation_id, o.frame_id, o.captured_at_ms, o.source_code, o.body,
                        a.name AS app_name, a.bundle_id, s.window_title, s.url
-                FROM text_observations o
+                FROM text_observations o \(access)
                 JOIN frames r ON r.id = o.frame_id
                 JOIN segments s ON s.id = r.segment_id
                 JOIN apps a ON a.id = o.app_id
-                WHERE \(f.sql)
-                ORDER BY o.captured_at_ms DESC, o.id DESC
+                WHERE \(f.sql) ORDER BY \(order)
                 """, arguments: f.arguments)
+    }
+
+    func errorsSeen(_ db: Database, _ request: Request, _ page: inout Page) throws {
+        let patterns = Self.errorPatterns
+        let rows = try Self.mentionRows(db, request, person: nil)
         var seenSignature: Set<String> = []
         var index = 0
-        while let row = try rows.next() {
+        while let row = try rows?.next() {
             let body: String = row["body"] ?? ""
             let lines = body.components(separatedBy: .newlines)
             guard
@@ -420,23 +452,9 @@ extension SearchService {
         }
 
         // 3. On-screen mentions (Slack, WhatsApp, Email, Zoom, etc.).
-        var of = request.filter(time: "o.captured_at_ms", app: "a.bundle_id")
-        of.clauses.append("o.frame_id <= \(of.bind(request.frozen.max_capture_id))")
-        of.clauses.append("o.published_seq <= \(of.bind(request.frozen.max_published_seq))")
-        of.clauses.append("o.body LIKE \(of.bind(like))")
-        let screenRows = try Row.fetchAll(
-            db,
-            sql: """
-                SELECT o.id AS observation_id, o.frame_id, o.captured_at_ms, o.body,
-                       a.name AS app_name, a.bundle_id, s.window_title, s.url
-                FROM text_observations o
-                JOIN frames r ON r.id = o.frame_id
-                JOIN segments s ON s.id = r.segment_id
-                JOIN apps a ON a.id = o.app_id
-                WHERE \(of.sql) ORDER BY o.captured_at_ms DESC LIMIT 60
-                """, arguments: of.arguments)
+        let screenRows = try Self.mentionRows(db, request, person: person)
         var seenScreenSegment: Set<String> = []
-        for row in screenRows {
+        while let row = try screenRows?.next() {
             let t: Int64 = row["captured_at_ms"]
             let body: String = row["body"] ?? ""
             let appName: String = row["app_name"] ?? ""
@@ -470,6 +488,103 @@ extension SearchService {
         }
     }
 
+    static func vectorRows(_ db: Database, _ request: Request) throws -> [Row] {
+        var vf = Filter()
+        if request.start != .min { vf.clauses.append("sv.captured_at_ms >= \(vf.bind(request.start))") }
+        if request.end != .max { vf.clauses.append("sv.captured_at_ms < \(vf.bind(request.end))") }
+        vf.clauses.append("sv.model = \(vf.bind(CrossLingualEmbedder.modelID))")
+        let columns = "sv.item_kind, sv.item_id, sv.captured_at_ms, sv.dim, sv.vector_blob, sv.snippet"
+        func fetch(_ filter: Filter, timeIndex: Bool = false) throws -> [Row] {
+            let access = timeIndex ? "INDEXED BY idx_semantic_vectors_time" : ""
+            return try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT \(columns) FROM semantic_vectors sv \(access) WHERE \(filter.sql)
+                    ORDER BY sv.captured_at_ms DESC LIMIT \(timeIndex ? 2501 : 2500)
+                    """, arguments: filter.arguments)
+        }
+        guard let apps = request.scope.apps else { return try fetch(vf) }
+        guard !apps.isEmpty else { return [] }
+
+        var owned = vf
+        let bundles = apps.map { owned.bind($0) }.joined(separator: ",")
+        let frameList = apps.map { vf.bind($0) }.joined(separator: ",")
+        let transcriptList = apps.map { vf.bind($0) }.joined(separator: ",")
+        let briefList = apps.map { vf.bind($0) }.joined(separator: ",")
+        vf.clauses.append(
+            """
+            (
+                (sv.item_kind = 'frame' AND EXISTS (
+                    SELECT 1 FROM frames f JOIN segments s ON s.id = f.segment_id
+                    JOIN apps a ON a.id = s.app_id
+                    WHERE f.id = sv.item_id AND a.bundle_id IN (\(frameList))
+                ))
+                OR (sv.item_kind = 'transcript' AND EXISTS (
+                    SELECT 1 FROM transcript_chunks t LEFT JOIN meetings m ON m.id = t.meeting_id
+                    WHERE t.id = sv.item_id AND m.source_bundle_id IN (\(transcriptList))
+                ))
+                OR (sv.item_kind = 'brief' AND EXISTS (
+                    SELECT 1 FROM meetings m
+                    WHERE m.id = sv.item_id AND m.source_bundle_id IN (\(briefList))
+                ))
+            )
+            """)
+
+        // One app can own the entire history. Cap the number of frame probes
+        // before choosing an owner-driven plan, independent of planner statistics.
+        let manyFrames =
+            try apps.count > 4
+            || Int.fetchOne(
+                db,
+                sql: """
+                    SELECT 1 FROM apps a CROSS JOIN segments s ON s.app_id=a.id
+                    CROSS JOIN frames f ON f.segment_id=s.id
+                    WHERE a.bundle_id IN (\(apps.map { _ in "?" }.joined(separator: ","))) LIMIT 1 OFFSET 8192
+                    """, arguments: StatementArguments(apps)) != nil
+        var rows: [Row]
+        if !manyFrames {
+            // Drive small scopes from their owners. Sort only IDs and times across
+            // all three kinds, then load embeddings for the global shortlist.
+            rows = try Row.fetchAll(
+                db,
+                sql: """
+                    WITH authorized AS MATERIALIZED (
+                        SELECT sv.id,sv.captured_at_ms FROM apps a
+                        CROSS JOIN segments s ON s.app_id=a.id CROSS JOIN frames f ON f.segment_id=s.id
+                        CROSS JOIN semantic_vectors sv ON sv.item_kind='frame' AND sv.item_id=f.id
+                        WHERE a.bundle_id IN (\(bundles)) AND \(owned.sql)
+                        UNION ALL
+                        SELECT sv.id,sv.captured_at_ms FROM meetings m
+                        CROSS JOIN transcript_chunks t ON t.meeting_id=m.id
+                        CROSS JOIN semantic_vectors sv ON sv.item_kind='transcript' AND sv.item_id=t.id
+                        WHERE m.source_bundle_id IN (\(bundles)) AND \(owned.sql)
+                        UNION ALL
+                        SELECT sv.id,sv.captured_at_ms FROM meetings m
+                        CROSS JOIN semantic_vectors sv ON sv.item_kind='brief' AND sv.item_id=m.id
+                        WHERE m.source_bundle_id IN (\(bundles)) AND \(owned.sql)
+                        ORDER BY captured_at_ms DESC LIMIT 2501
+                    )
+                    SELECT \(columns) FROM authorized v CROSS JOIN semantic_vectors sv ON sv.id=v.id
+                    ORDER BY v.captured_at_ms DESC
+                    """, arguments: owned.arguments)
+        } else {
+            // For dense scopes SQLite already uses chronological access after
+            // ANALYZE. Before statistics, avoid a full multi-index OR and sort.
+            if try db.tableExists("sqlite_stat1") { return try fetch(vf) }
+            rows = try fetch(vf, timeIndex: true)
+        }
+        // The original order has no secondary key. Defer to it for ties, including
+        // a tie across the cutoff, to preserve ranking and pagination exactly.
+        var previous: Int64?
+        for row in rows {
+            let time: Int64 = row[2]
+            if previous == time { return try fetch(vf) }
+            previous = time
+        }
+        if rows.count == 2501 { rows.removeLast() }
+        return rows
+    }
+
     func semanticSearch(_ db: Database, _ request: Request, _ page: inout Page) throws {
         let query = (request.args["query"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { throw ArchiveError.invalid }
@@ -486,44 +601,7 @@ extension SearchService {
         var coveredKeys: Set<String> = []
 
         // 1. Score precomputed vectors in semantic_vectors (fast scan), enforcing --apps scope.
-        var vf = Filter()
-        if request.start != .min { vf.clauses.append("sv.captured_at_ms >= \(vf.bind(request.start))") }
-        if request.end != .max { vf.clauses.append("sv.captured_at_ms < \(vf.bind(request.end))") }
-        vf.clauses.append("sv.model = \(vf.bind(CrossLingualEmbedder.modelID))")
-        if let apps = request.scope.apps {
-            if apps.isEmpty {
-                vf.clauses.append("0")
-            } else {
-                let frameList = apps.map { vf.bind($0) }.joined(separator: ",")
-                let transcriptList = apps.map { vf.bind($0) }.joined(separator: ",")
-                let briefList = apps.map { vf.bind($0) }.joined(separator: ",")
-                vf.clauses.append(
-                    """
-                    (
-                        (sv.item_kind = 'frame' AND EXISTS (
-                            SELECT 1 FROM frames f JOIN segments s ON s.id = f.segment_id
-                            JOIN apps a ON a.id = s.app_id
-                            WHERE f.id = sv.item_id AND a.bundle_id IN (\(frameList))
-                        ))
-                        OR (sv.item_kind = 'transcript' AND EXISTS (
-                            SELECT 1 FROM transcript_chunks t LEFT JOIN meetings m ON m.id = t.meeting_id
-                            WHERE t.id = sv.item_id AND m.source_bundle_id IN (\(transcriptList))
-                        ))
-                        OR (sv.item_kind = 'brief' AND EXISTS (
-                            SELECT 1 FROM meetings m
-                            WHERE m.id = sv.item_id AND m.source_bundle_id IN (\(briefList))
-                        ))
-                    )
-                    """)
-            }
-        }
-        let vecRows = try Row.fetchAll(
-            db,
-            sql: """
-                SELECT sv.item_kind, sv.item_id, sv.captured_at_ms, sv.dim, sv.vector_blob, sv.snippet
-                FROM semantic_vectors sv WHERE \(vf.sql)
-                ORDER BY sv.captured_at_ms DESC LIMIT 2500
-                """, arguments: vf.arguments)
+        let vecRows = try Self.vectorRows(db, request)
         for row in vecRows {
             let dim: Int = row["dim"]
             guard let blob = row["vector_blob"] as Data?, let vec = SemanticVectorCodec.decode(blob, dim: dim) else {

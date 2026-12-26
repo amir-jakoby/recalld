@@ -548,4 +548,67 @@ enum Schema {
         CREATE INDEX idx_semantic_vectors_kind
             ON semantic_vectors (item_kind, item_id);
         """#
+
+    static let v8 = #"""
+
+        -- recalld Reference SQLite Schema (v8, archive access paths and queue totals)
+        -- Both queues start at the newest chunk and decode forwards within each GOP.
+        CREATE INDEX idx_frames_pending_forward
+            ON frames(media_chunk_id DESC, coalesce(preceding_sync_idx, 0) ASC, frame_index ASC)
+            WHERE ocr_status='pending';
+        CREATE INDEX idx_frames_pending_reverse
+            ON frames(media_chunk_id DESC, coalesce(preceding_sync_idx, 0) DESC, frame_index ASC)
+            WHERE ocr_status='pending';
+
+        -- Count every OCR state, but only count ASR work on sealed or recovered audio.
+        -- A status change and its counts commit or roll back in the same transaction.
+        CREATE TABLE backlog_counts (
+            state TEXT PRIMARY KEY CHECK (state IN ('pending','done','skipped','failed')),
+            pictures INTEGER NOT NULL CHECK (pictures >= 0),
+            audio INTEGER NOT NULL CHECK (audio >= 0)
+        ) WITHOUT ROWID;
+        WITH states(state) AS (VALUES('pending'),('done'),('skipped'),('failed')),
+             pictures AS (SELECT ocr_status AS state,count(*) AS n FROM frames GROUP BY ocr_status),
+             audio AS (SELECT asr_status AS state,count(*) AS n FROM audio_segments
+                       WHERE status IN ('finalized','recovered') GROUP BY asr_status)
+        INSERT INTO backlog_counts
+        SELECT state,coalesce(pictures.n,0),coalesce(audio.n,0)
+        FROM states LEFT JOIN pictures USING(state) LEFT JOIN audio USING(state);
+
+        CREATE TRIGGER backlog_frames_insert AFTER INSERT ON frames BEGIN
+            UPDATE backlog_counts SET pictures=pictures+1 WHERE state=new.ocr_status;
+        END;
+        CREATE TRIGGER backlog_frames_delete AFTER DELETE ON frames BEGIN
+            UPDATE backlog_counts SET pictures=pictures-1 WHERE state=old.ocr_status;
+        END;
+        CREATE TRIGGER backlog_frames_update AFTER UPDATE OF ocr_status ON frames
+        WHEN old.ocr_status<>new.ocr_status BEGIN
+            UPDATE backlog_counts SET pictures=pictures-1 WHERE state=old.ocr_status;
+            UPDATE backlog_counts SET pictures=pictures+1 WHERE state=new.ocr_status;
+        END;
+        CREATE TRIGGER backlog_audio_insert AFTER INSERT ON audio_segments
+        WHEN new.status IN ('finalized','recovered') BEGIN
+            UPDATE backlog_counts SET audio=audio+1 WHERE state=new.asr_status;
+        END;
+        CREATE TRIGGER backlog_audio_delete AFTER DELETE ON audio_segments
+        WHEN old.status IN ('finalized','recovered') BEGIN
+            UPDATE backlog_counts SET audio=audio-1 WHERE state=old.asr_status;
+        END;
+        CREATE TRIGGER backlog_audio_update AFTER UPDATE OF status,asr_status ON audio_segments
+        WHEN old.status<>new.status OR old.asr_status<>new.asr_status BEGIN
+            UPDATE backlog_counts SET audio=audio-1
+                WHERE state=old.asr_status AND old.status IN ('finalized','recovered');
+            UPDATE backlog_counts SET audio=audio+1
+                WHERE state=new.asr_status AND new.status IN ('finalized','recovered');
+        END;
+
+        CREATE INDEX idx_capture_gaps_open ON capture_gaps(pipeline, reason) WHERE ended_at_ms IS NULL;
+
+        -- Avoid rescanning every observation to enforce the FK for each deleted orphan.
+        CREATE INDEX idx_text_obs_content ON text_observations(text_content_id);
+
+        -- Cover the picker summary and discovery of visits in a narrow display interval.
+        CREATE INDEX idx_display_time_segment ON frames(captured_at_ms DESC, id DESC, segment_id)
+            WHERE capture_kind='display';
+        """#
 }

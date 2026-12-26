@@ -1409,8 +1409,24 @@ public final class HUDViewModel {
 
     /// Opening an app, a binary or a shell script would run it.
     static func runs(_ file: URL) -> Bool {
-        guard let type = try? file.resourceValues(forKeys: [.contentTypeKey]).contentType else { return false }
-        return type.conforms(to: .executable) || type.conforms(to: .shellScript)
+        let type = try? file.resourceValues(forKeys: [.contentTypeKey]).contentType
+        return runs(file, contentType: type)
+    }
+
+    static func runs(_ file: URL, contentType: UTType?) -> Bool {
+        if let type = contentType {
+            if type.conforms(to: .executable) || type.conforms(to: .shellScript) { return true }
+            if !type.isDynamic { return false }
+        }
+        // Launch Services may be unavailable. Preserve the reveal-only behavior
+        // for app bundles, shell scripts and executable files even without a UTI.
+        switch file.pathExtension.lowercased() {
+        case "app", "command", "tool", "sh", "bash", "zsh", "csh", "tcsh", "ksh", "fish": return true
+        default:
+            var directory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: file.path, isDirectory: &directory)
+                && !directory.boolValue && FileManager.default.isExecutableFile(atPath: file.path)
+        }
     }
 
     /// ⌘Return. Reopens the page or document of the moment and leaves the HUD.

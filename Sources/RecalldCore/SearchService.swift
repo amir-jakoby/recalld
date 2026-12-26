@@ -125,10 +125,15 @@ struct Request {
         if let app = args["bundle_id"]?.string, scope.apps?.contains(app) == false { throw ArchiveError.denied }
     }
 
-    func filter(time: String, app: String) -> Filter {
+    func appFilter(_ app: String) -> Filter {
         var f = Filter()
         f.allow(app, scope.apps)
         if let bundle = args["bundle_id"]?.string { f.allow(app, [bundle]) }
+        return f
+    }
+
+    func filter(time: String, app: String) -> Filter {
+        var f = appFilter(app)
         if start != .min { f.clauses.append("\(time) >= \(f.bind(start))") }
         if end != .max { f.clauses.append("\(time) < \(f.bind(end))") }
         return f

@@ -33,28 +33,38 @@ struct CaptureCoordinatorTests {
         try await capture.start()
         let pixels = try capturePixels()
 
-        // 1. Title-based private browsing exclusion (Chrome + Safari)
+        // Chrome and Safari are excluded by title before any AX reads.
+        // Only Dia reaches AX. Its private and public frames share a PID.
+        test.ax.snapshots.withLock {
+            $0 = [
+                AXSnapshot(title: "Gmail", text: "secret", isPrivateWindow: true),
+                AXSnapshot(title: "GitHub — recalld", text: "public code"),
+                AXSnapshot(title: "Gmail", text: "allowed", isPrivateWindow: true),
+            ]
+        }
         await test.screens.send(
             captureFrame(1, pixels: pixels, bundle: "com.google.Chrome", title: "Bank - Google Chrome - Incognito"))
         await test.screens.send(
             captureFrame(2, pixels: pixels, bundle: "com.apple.Safari", title: "Private Browsing — Start Page"))
-        // 2. AX chrome-based private browsing exclusion (Dia incognito tab whose window title omits "Incognito"!)
-        test.ax.snapshot.withLock { $0 = AXSnapshot(title: "Gmail", text: "secret", isPrivateWindow: true) }
         await test.screens.send(captureFrame(3, pixels: pixels, bundle: "company.thebrowser.dia", title: "Gmail"))
-        // 3. Normal Dia window must still be recorded cleanly.
-        test.ax.snapshot.withLock { $0 = AXSnapshot(title: "GitHub — recalld", text: "public code") }
-        await test.screens.send(
-            captureFrame(4, pixels: pixels, bundle: "company.thebrowser.dia", title: "GitHub — recalld"))
+        let ordinary = captureFrame(4, pixels: pixels, bundle: "company.thebrowser.dia", title: "GitHub — recalld")
+        await test.screens.send(ordinary)
         try await eventually { capture.liveFrames.latest?.id == 1 }
+        #expect(test.ax.reads.withLock { $0 } == 2)
         #expect(try test.count("SELECT count(*) FROM frames") == 1)
 
-        // 4. Disabling excludePrivateBrowsing allows private windows if the user explicitly opts out.
+        // Explicit opt-out allows the next private frame.
         try await capture.setExcludePrivateBrowsing(false)
-        test.ax.snapshot.withLock { $0 = AXSnapshot(title: "Gmail", text: "allowed", isPrivateWindow: true) }
-        await test.screens.send(captureFrame(5, pixels: pixels, bundle: "company.thebrowser.dia", title: "Gmail"))
+        let allowed = captureFrame(5, pixels: pixels, bundle: "company.thebrowser.dia", title: "Gmail")
+        await test.screens.send(allowed)
         try await eventually { capture.liveFrames.latest?.id == 2 }
+        #expect(test.ax.reads.withLock { $0 } == 3)
         #expect(try test.count("SELECT count(*) FROM frames") == 2)
         try await capture.stop()
+        let recorded = try await test.store.pool.read { db in
+            try Int64.fetchAll(db, sql: "SELECT captured_at_ms FROM frames ORDER BY id")
+        }
+        #expect(recorded == [ordinary.frame.timeMS, allowed.frame.timeMS])
     }
 
     @Test func replayVisualDeferredBilingualAndSearch() async throws {

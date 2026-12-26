@@ -322,6 +322,7 @@ struct RivokOCRConfiguration {
     var maxDecodeLength = 100
     var batchSize = 4
     var concurrentBatches = 1
+    var recognitionCacheBytes = 0
     var useCoreML = false
     // Off retains the upstream FP32 cascade. Vision already covers Latin in the live pipeline.
     var nrtrHebrewOnlyGate = false
@@ -394,6 +395,7 @@ final class RivokOCR {
     private let decoderPath: String
     private let detector: OrtSession
     private let ctc: OrtSession
+    let recognitionCache: CTCRecognitionCache
     // NRTR models total ~95 MB on disk and are only needed when CTC falls back to NRTR.
     // Load them lazily so screens that CTC resolves directly never pay their RAM cost.
     private var encoderSession: OrtSession?
@@ -414,6 +416,7 @@ final class RivokOCR {
     init(runtime: OrtRuntime, modelsDirectory: String, configuration: RivokOCRConfiguration = .word) throws {
         self.runtime = runtime
         self.configuration = configuration
+        recognitionCache = CTCRecognitionCache(byteLimit: configuration.recognitionCacheBytes)
         func path(_ relative: String) -> String { modelsDirectory + "/" + relative }
         encoderPath = path(configuration.nrtrEncoder)
         decoderPath = path(configuration.nrtrDecoderStep)
@@ -683,21 +686,28 @@ final class RivokOCR {
         for offset in stride(from: 0, to: batches.count, by: limit) {
             try Task.checkCancellation()
             let group = batches[offset..<min(offset + limit, batches.count)]
-            let prepStart = ContinuousClock.now
-            let inputs = group.map { width, indices -> OrtInput in
-                var pixels: [Float] = []
-                pixels.reserveCapacity(indices.count * 3 * 48 * width)
-                for index in indices { pixels.append(contentsOf: tensor(for: crops[index], width: width)) }
-                return .float32(pixels, shape: [Int64(indices.count), 3, 48, Int64(width)])
+            let decodedBatches = try recognitionCache.resolve(group, crops: crops) { missing in
+                let prepStart = ContinuousClock.now
+                let inputs = missing.map { width, indices -> OrtInput in
+                    var pixels: [Float] = []
+                    pixels.reserveCapacity(indices.count * 3 * 48 * width)
+                    for index in indices { pixels.append(contentsOf: tensor(for: crops[index], width: width)) }
+                    return .float32(pixels, shape: [Int64(indices.count), 3, 48, Int64(width)])
+                }
+                prepMS += elapsedMs(since: prepStart)
+                let outputs = try runner.run(inputs, workers: workers)
+                return try zip(missing, outputs).map { batch, output in
+                    try output.validate([batch.indices.count, batch.width / 8, ctcVocabulary.count])
+                    let steps = output.shape[1], classes = output.shape[2]
+                    return (0..<batch.indices.count).map { position in
+                        let first = position * steps * classes
+                        return decodeCTC(
+                            output.values[first..<(first + steps * classes)], steps: steps, classes: classes)
+                    }
+                }
             }
-            prepMS += elapsedMs(since: prepStart)
-            let outputs = try runner.run(inputs, workers: workers)
-            for ((width, batch), output) in zip(group, outputs) {
-                try output.validate([batch.count, width / 8, ctcVocabulary.count])
-                let steps = output.shape[1], classes = output.shape[2]
-                for (position, index) in batch.enumerated() {
-                    let slice = output.values[(position * steps * classes)..<((position + 1) * steps * classes)]
-                    let decoded = decodeCTC(slice, steps: steps, classes: classes)
+            for (batch, predictions) in zip(group, decodedBatches) {
+                for (index, decoded) in zip(batch.indices, predictions) {
                     traces[index].ctcText = decoded.text
                     traces[index].confidence = decoded.confidence
                     if configuration.needsNRTR(text: decoded.text, confidence: decoded.confidence) {

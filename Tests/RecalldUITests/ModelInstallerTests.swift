@@ -298,7 +298,12 @@ struct ModelInstallerTests {
                 script: URL(filePath: "/Applications/My Recalld.app/Contents/Resources/fetch-models.sh"))
                 == #"RECALLD_HOME='/tmp/it'\''s here' '/Applications/My Recalld.app/Contents/Resources/fetch-models.sh'"#
         )
-        let installer = ModelInstaller(paths: RecalldPaths(home: production), runner: FakeRunner())
+        // Initializing an installer inspects model files. Only the command formatter above
+        // should ever receive the default archive paths.
+        let fixture = try paths()
+        let installer = ModelInstaller(paths: fixture, runner: FakeRunner())
+        #expect(installer.home == fixture.home)
+        #expect(installer.command == ModelInstaller.command(home: fixture.home, script: nil))
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
         installer.pasteboard = pasteboard
