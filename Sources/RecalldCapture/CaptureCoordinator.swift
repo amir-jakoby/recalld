@@ -52,7 +52,12 @@ public actor CaptureCoordinator {
     private var hebrewApps: Set<String> = []
     private var indexWhilePaused = false
     private var autoTranscribeDuringCalls = true
+    private struct PrivateWindowKey: Hashable {
+        let pid: pid_t
+        let windowID: Int
+    }
     private var excludePrivateBrowsing = true
+    private var privateWindows: Set<PrivateWindowKey> = []
     private var indexingActive = false
 
     public init(store: DatabaseStore) {
@@ -129,6 +134,7 @@ public actor CaptureCoordinator {
         await gate.enter()
         defer { gate.leave() }
         requested = false
+        privateWindows.removeAll()
         try await evaluate()
     }
 
@@ -670,10 +676,30 @@ public actor CaptureCoordinator {
         guard generation == token && active && !Task.isCancelled else { return }
         var input = captured
         guard !exclusions.excludes(bundle: input.frame.bundle, title: input.frame.title) else { return }
+        let isKnownBrowser = PrivateBrowsingDetector.isKnownBrowser(bundleID: input.frame.bundle)
+        let windowKey = input.frame.window > 0 ? PrivateWindowKey(pid: input.pid, windowID: input.frame.window) : nil
         let context = await ax.read(pid: input.pid)
         if let title = context?.title { input.frame.title = title }
         if let url = context?.url { input.frame.url = url }
-        if exclusions.excludePrivateBrowsing, context?.isPrivateWindow == true { return }
+        if exclusions.excludePrivateBrowsing {
+            if context?.isPrivateWindow == true {
+                if let windowKey { privateWindows.insert(windowKey) }
+                return
+            }
+            if isKnownBrowser {
+                if let windowKey, privateWindows.contains(windowKey), context?.privateCheckComplete != true {
+                    return
+                }
+                // Fail closed when Accessibility is trusted but a known browser's AX check timed out
+                // or could not inspect the window (e.g. page-load stall or new Incognito tab transition).
+                if ax.isTrusted, context == nil || context?.privateCheckComplete == false {
+                    return
+                }
+                if let windowKey, context?.privateCheckComplete == true {
+                    privateWindows.remove(windowKey)
+                }
+            }
+        }
         guard !exclusions.excludes(bundle: input.frame.bundle, title: input.frame.title) else { return }
         let hints = OCRHints(
             title: input.frame.title, axText: context?.text ?? "",

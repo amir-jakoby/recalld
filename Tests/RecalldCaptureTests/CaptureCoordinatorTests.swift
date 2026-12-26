@@ -67,6 +67,41 @@ struct CaptureCoordinatorTests {
         #expect(recorded == [ordinary.frame.timeMS, allowed.frame.timeMS])
     }
 
+    @Test func privateBrowsingFailsClosedWhenBrowserAXTimesOutOrIncomplete() async throws {
+        let test = try ReplaySession()
+        let capture = test.coordinator
+        try await capture.start()
+        let pixels = try capturePixels()
+
+        // 1. Dia AX timeout (nil) -> fail closed (dropped).
+        // 2. Dia incomplete private check (privateCheckComplete: false) -> fail closed (dropped).
+        // 3. Dia confirmed normal window -> captured.
+        // 4. Non-browser AX timeout (nil) -> still captured normally.
+        test.ax.scriptedReplies.withLock {
+            $0 = [
+                nil,
+                AXSnapshot(title: "New Tab", isPrivateWindow: false, privateCheckComplete: false),
+                AXSnapshot(
+                    title: "GitHub — recalld", text: "public", isPrivateWindow: false, privateCheckComplete: true),
+                nil,
+            ]
+        }
+        await test.screens.send(captureFrame(1, pixels: pixels, bundle: "company.thebrowser.dia", title: "New Tab"))
+        await test.screens.send(captureFrame(2, pixels: pixels, bundle: "company.thebrowser.dia", title: "New Tab"))
+        let normalDia = captureFrame(3, pixels: pixels, bundle: "company.thebrowser.dia", title: "GitHub — recalld")
+        await test.screens.send(normalDia)
+        let terminal = captureFrame(4, pixels: pixels, bundle: "com.apple.Terminal", title: "zsh")
+        await test.screens.send(terminal)
+        try await eventually { capture.liveFrames.latest?.id == 2 }
+        #expect(test.ax.reads.withLock { $0 } == 4)
+        #expect(try test.count("SELECT count(*) FROM frames") == 2)
+        try await capture.stop()
+        let recorded = try await test.store.pool.read { db in
+            try Int64.fetchAll(db, sql: "SELECT captured_at_ms FROM frames ORDER BY id")
+        }
+        #expect(recorded == [normalDia.frame.timeMS, terminal.frame.timeMS])
+    }
+
     @Test func replayVisualDeferredBilingualAndSearch() async throws {
         let test = try ReplaySession()
         let capture = test.coordinator

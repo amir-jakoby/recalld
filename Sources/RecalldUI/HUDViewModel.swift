@@ -454,7 +454,12 @@ public final class HUDViewModel {
     }
 
     /// Jumps the playhead and viewer directly to a specific historical date/time.
-    public func jumpToSpecificTime(_ timeMS: Int64) {
+    public func jumpToSpecificTime(_ rawTimeMS: Int64) {
+        let currentNow = now()
+        var timeMS = min(currentNow, rawTimeMS)
+        if let archiveBounds = timeline?.bounds {
+            timeMS = min(archiveBounds.upperBound, max(archiveBounds.lowerBound, timeMS))
+        }
         let wasPanelOpen = timePanelMode != nil
         timePanelMode = nil
         stopScreenPlayback()
@@ -476,10 +481,10 @@ public final class HUDViewModel {
             closeMeeting()
         }
         jump(toTime: timeMS)
-        if meeting == nil, source != .screen, let hit = timeline?.meeting(at: timeMS, nowMS: now()) {
+        if meeting == nil, source != .screen, let hit = timeline?.meeting(at: timeMS, nowMS: currentNow) {
             openMeeting(hit.id, chunkID: nil, timeMS: timeMS)
         }
-        let nowDate = Date(timeIntervalSince1970: Double(now()) / 1000)
+        let nowDate = Date(timeIntervalSince1970: Double(currentNow) / 1000)
         showToast("Jumped to \(HUDTheme.stamp(timeMS, now: nowDate))", succeeded: true)
         notify(changes)
     }

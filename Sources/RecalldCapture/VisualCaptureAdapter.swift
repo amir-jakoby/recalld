@@ -42,13 +42,18 @@ public struct VisualWindowDescriptor: Sendable, Equatable {
     public let bundleID: String
     public let title: String
     public let layer: Int
+    public let bounds: CGRect
 
-    public init(windowID: CGWindowID, ownerPID: pid_t, bundleID: String, title: String, layer: Int = 0) {
+    public init(
+        windowID: CGWindowID, ownerPID: pid_t, bundleID: String, title: String,
+        layer: Int = 0, bounds: CGRect = .zero
+    ) {
         self.windowID = windowID
         self.ownerPID = ownerPID
         self.bundleID = bundleID
         self.title = title
         self.layer = layer
+        self.bounds = bounds
     }
 }
 
@@ -89,14 +94,30 @@ public enum VisualFilterPlanner: Sendable {
         return blocked
     }
 
+    private static func matchesFrame(_ a: CGRect, _ b: CGRect) -> Bool {
+        guard a.width > 0, a.height > 0, b.width > 0, b.height > 0 else { return false }
+        let tol: CGFloat = 6
+        return abs(a.minX - b.minX) <= tol && abs(a.minY - b.minY) <= tol
+            && abs(a.width - b.width) <= tol && abs(a.height - b.height) <= tol
+    }
+
     public static func excludedWindowIDs(
-        windows: [VisualWindowDescriptor], exclusions: CaptureExclusions
+        windows: [VisualWindowDescriptor],
+        exclusions: CaptureExclusions,
+        privateWindowBounds: [pid_t: [CGRect]] = [:]
     ) -> Set<CGWindowID> {
         guard exclusions.hasWindowFilters else { return [] }
         var excluded: Set<CGWindowID> = []
         for window in windows {
-            guard window.layer == 0, !window.title.isEmpty else { continue }
-            if exclusions.excludes(bundle: window.bundleID, title: window.title) {
+            guard window.layer == 0 else { continue }
+            if !window.title.isEmpty, exclusions.excludes(bundle: window.bundleID, title: window.title) {
+                excluded.insert(window.windowID)
+                continue
+            }
+            if exclusions.excludePrivateBrowsing,
+                let rects = privateWindowBounds[window.ownerPID],
+                rects.contains(where: { matchesFrame(window.bounds, $0) })
+            {
                 excluded.insert(window.windowID)
             }
         }
@@ -111,11 +132,13 @@ public enum VisualFilterPlanner: Sendable {
         runningApps: [pid_t: String],
         windows: [VisualWindowDescriptor],
         selfPID: pid_t,
-        exclusions: CaptureExclusions
+        exclusions: CaptureExclusions,
+        privateWindowBounds: [pid_t: [CGRect]] = [:]
     ) -> Bool {
         guard let currentSelection, currentSelection.display == activeDisplay else { return true }
         let nextBlocked = blockedPIDs(runningApps: runningApps, selfPID: selfPID, exclusions: exclusions)
-        let nextExcluded = excludedWindowIDs(windows: windows, exclusions: exclusions)
+        let nextExcluded = excludedWindowIDs(
+            windows: windows, exclusions: exclusions, privateWindowBounds: privateWindowBounds)
         return nextBlocked != currentSelection.blockedPIDs || nextExcluded != currentSelection.excludedWindows
     }
 
@@ -129,10 +152,12 @@ public enum VisualFilterPlanner: Sendable {
         runningApps: [pid_t: String],
         windows: [VisualWindowDescriptor],
         selfPID: pid_t,
-        exclusions: CaptureExclusions
+        exclusions: CaptureExclusions,
+        privateWindowBounds: [pid_t: [CGRect]] = [:]
     ) -> (selection: VisualFilterSelection, mode: VisualFilterMode) {
         let blocked = blockedPIDs(runningApps: runningApps, selfPID: selfPID, exclusions: exclusions)
-        let excluded = excludedWindowIDs(windows: windows, exclusions: exclusions)
+        let excluded = excludedWindowIDs(
+            windows: windows, exclusions: exclusions, privateWindowBounds: privateWindowBounds)
         let selection = VisualFilterSelection(
             display: display, pixels: pixels, scale: scale, blockedPIDs: blocked, excludedWindows: excluded)
         if excluded.isEmpty {
@@ -265,14 +290,17 @@ public final class VisualCaptureAdapter: VisualCapturing {
             CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
         return windows.compactMap { window in
-            guard let id = window[kCGWindowNumber as String] as? Int,
-                let name = window[kCGWindowName as String] as? String
-            else { return nil }
+            guard let id = window[kCGWindowNumber as String] as? Int else { return nil }
+            let name = (window[kCGWindowName as String] as? String) ?? ""
             let layer = window[kCGWindowLayer as String] as? Int ?? 0
             let ownerPID = window[kCGWindowOwnerPID as String] as? pid_t ?? 0
+            var rect = CGRect.zero
+            if let dict = window[kCGWindowBounds as String] as? NSDictionary {
+                _ = CGRectMakeWithDictionaryRepresentation(dict as CFDictionary, &rect)
+            }
             return VisualWindowDescriptor(
                 windowID: CGWindowID(clamping: id), ownerPID: ownerPID,
-                bundleID: bundlesByPID[ownerPID] ?? "", title: name, layer: layer)
+                bundleID: bundlesByPID[ownerPID] ?? "", title: name, layer: layer, bounds: rect)
         }
     }
 
@@ -284,12 +312,26 @@ public final class VisualCaptureAdapter: VisualCapturing {
         bundleByPID = bundles
         let selfPID = getpid()
         let localWindows = localWindowDescriptors(from: bundles)
+        let visibleBrowserPIDs: [pid_t: String] =
+            if exclusions.excludePrivateBrowsing {
+                Dictionary(
+                    uniqueKeysWithValues: Set(localWindows.filter { $0.layer == 0 }.map(\.ownerPID)).compactMap { pid in
+                        guard let b = bundles[pid], PrivateBrowsingDetector.isKnownBrowser(bundleID: b) else {
+                            return nil
+                        }
+                        return (pid, b)
+                    })
+            } else {
+                [:]
+            }
+        let privateBounds = AXLiteAdapter.privateBrowserWindowBounds(forPIDs: visibleBrowserPIDs)
         // Fast local pre-check: avoid hammering WindowServer / replayd with SCShareableContent
         // on every 5s tick or app switch when display, blocked apps, and excluded windows are unchanged.
         if current != nil,
             !VisualFilterPlanner.shouldQueryShareableContent(
                 currentSelection: selected, activeDisplay: active, runningApps: bundles,
-                windows: localWindows, selfPID: selfPID, exclusions: exclusions)
+                windows: localWindows, selfPID: selfPID, exclusions: exclusions,
+                privateWindowBounds: privateBounds)
         {
             return
         }
@@ -308,12 +350,13 @@ public final class VisualCaptureAdapter: VisualCapturing {
             VisualWindowDescriptor(
                 windowID: window.windowID, ownerPID: window.owningApplication?.processID ?? 0,
                 bundleID: window.owningApplication?.bundleIdentifier ?? "",
-                title: window.title ?? "", layer: window.windowLayer)
+                title: window.title ?? "", layer: window.windowLayer, bounds: window.frame)
         }
         let blocked = content.applications.filter {
             $0.processID == selfPID || exclusions.bundles.contains($0.bundleIdentifier)
         }
-        let excludedIDs = VisualFilterPlanner.excludedWindowIDs(windows: scWindows, exclusions: exclusions)
+        let excludedIDs = VisualFilterPlanner.excludedWindowIDs(
+            windows: scWindows, exclusions: exclusions, privateWindowBounds: privateBounds)
         let titled = content.windows.filter { excludedIDs.contains($0.windowID) }
         let filter: SCContentFilter
         if titled.isEmpty {
@@ -331,7 +374,8 @@ public final class VisualCaptureAdapter: VisualCapturing {
             height: (filter.contentRect.height * scale).rounded())
         let (next, _) = VisualFilterPlanner.planFilter(
             display: display.displayID, pixels: size, scale: scale,
-            runningApps: appMap, windows: scWindows, selfPID: selfPID, exclusions: exclusions)
+            runningApps: appMap, windows: scWindows, selfPID: selfPID, exclusions: exclusions,
+            privateWindowBounds: privateBounds)
         guard selected != next else { return }
         if current != nil, !watchdog.recordRestart(nowNS: Int64(DispatchTime.now().uptimeNanoseconds)) {
             return

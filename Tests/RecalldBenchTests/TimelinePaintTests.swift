@@ -40,6 +40,44 @@ struct TimelinePaintTests {
         #expect(quiet == rgb(38))
         #expect(visit == rgb(41) && visit == rgb(43))
     }
+
+    @Test func liveEdgeDrawsZeroGhostBoxesToTheRightOfPlayhead() throws {
+        let view = TimelineScrubView(frame: NSRect(x: 0, y: 0, width: 800, height: 86))
+        let now: Int64 = 500_000
+        let bounds: ClosedRange<Int64> = 460_000...now
+        view.nowMS = { now }
+        view.data = TimelineData(
+            range: 300_000...700_000, bounds: bounds,
+            segments: [
+                TimelineSegment(id: 1, startMS: 460_000, endMS: 470_000, bundleID: "a", appName: "Screen Sharing"),
+                TimelineSegment(id: 2, startMS: 475_000, endMS: 485_000, bundleID: "a", appName: "Screen Sharing"),
+                TimelineSegment(id: 3, startMS: 490_000, endMS: now, bundleID: "b", appName: "Herdr"),
+            ])
+        view.setCenter(now, animated: false)
+        view.setVisibleSeconds(300)
+        let canvas = try StillStore.canvas(width: 800, height: 86)
+        canvas.translateBy(x: 0, y: 86)
+        canvas.scaleBy(x: 1, y: -1)
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: canvas, flipped: true)
+        view.draw(view.bounds)
+        canvas.flush()
+        let base = try #require(canvas.data).assumingMemoryBound(to: UInt8.self)
+        func rgb(_ x: Int, _ y: Int) -> [UInt8] {
+            let row = base + y * canvas.bytesPerRow
+            return (0..<3).map { row[4 * x + $0] }
+        }
+        // Sample well-right empty lane (x=780) and compare across the region right of playhead (x=408...760),
+        // skipping vertical 1px major ruler hairlines by checking that NO rounded box border or quiet-tail fill appears.
+        let emptyLane = rgb(780, 48)
+        var nonLanePixels = 0
+        for x in 410..<750 {
+            if rgb(x, 48) != emptyLane { nonLanePixels += 1 }
+        }
+        // At 300s across 800px, tickSeconds=60s -> at most 3 major 1px ruler hairlines fall inside x=410..<750.
+        #expect(nonLanePixels <= 6, "Unexpected ghost box or quiet-tail pixels past now: \(nonLanePixels)")
+    }
 }
 
 extension PerformanceTests {
