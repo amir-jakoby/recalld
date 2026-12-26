@@ -6,7 +6,7 @@ import Testing
 
 private func mentions(_ db: Database, _ request: Request, baseline: Bool) throws -> [Row] {
     let person = request.args["person"]?.string
-    let cursor: RowCursor
+    let cursor: RowCursor?
     if baseline {
         var f = request.filter(time: "o.captured_at_ms", app: "a.bundle_id")
         f.clauses.append("o.frame_id <= \(f.bind(request.frozen.max_capture_id))")
@@ -30,7 +30,7 @@ private func mentions(_ db: Database, _ request: Request, baseline: Bool) throws
         cursor = try SearchService.mentionRows(db, request, person: person)
     }
     var rows: [Row] = []
-    while let row = try cursor.next() { rows.append(row.copy()) }
+    while let row = try cursor?.next() { rows.append(row.copy()) }
     return rows
 }
 
@@ -50,11 +50,54 @@ extension PerformanceTests {
                         after: { try mentions(db, request, baseline: false) })
                 }
             }
+            try archive.write { db in
+                try db.execute(sql: "DELETE FROM text_observations WHERE frame_id%997=0")
+                let request = try PerfArchive.request(db, .errorsSeen)
+                try #require(try mentions(db, request, baseline: true).isEmpty)
+                try Bench.compare(
+                    "memory-no-errors\(suffix)",
+                    before: { try mentions(db, request, baseline: true) },
+                    after: { try mentions(db, request, baseline: false) })
+            }
         }
     }
 }
 
 struct MentionParityTests {
+    @Test func emptyScreenCandidatesKeepSpokenNamesAndParticipantEvents() throws {
+        let store = try DatabaseStore(RecalldPaths(home: RecalldPaths.testScratch()), readOnly: false)
+        let name: Object = ["person": .string("יונתן"), "limit": .int(1)]
+        let scope = Scope(apps: ["app.1"])
+        try store.pool.write { db in
+            try PerfArchive.text(db, count: 12)
+            try db.execute(
+                sql: """
+                    INSERT INTO meetings(id,started_at_ms,ended_at_ms,title,source_bundle_id)
+                    VALUES(1,123,180,'Meeting','app.1');
+                    INSERT INTO meeting_participants VALUES(1,'יונתן');
+                    INSERT INTO transcript_chunks(meeting_id,started_at_ms,ended_at_ms,published_seq,channel,
+                        speaker_label,language,engine,text) VALUES(1,124,125,1,'system','יונתן','he','fixture','תקציר');
+                    """)
+            for (tool, input) in [(ToolName.personTimeline, name), (.errorsSeen, [:])] {
+                let request = try PerfArchive.request(db, tool, args: input, scope: scope)
+                let before = try mentions(db, request, baseline: true)
+                #expect(before.isEmpty)
+                #expect(try SearchService.mentionRows(db, request, person: input["person"]?.string) == nil)
+                #expect(try mentions(db, request, baseline: false) == before)
+            }
+        }
+        let service = SearchService(store: store, scope: scope)
+        let first = try service.call(.personTimeline, name)
+        #expect(first["items"]?.array?.first?.object?["kind"] == .string("speech"))
+        let cursor = try #require(first["next_cursor"]?.string)
+        var next = name
+        next["cursor"] = .string(cursor)
+        let second = try service.call(.personTimeline, next)
+        #expect(second["items"]?.array?.first?.object?["kind"] == .string("meeting"))
+        #expect(second["next_cursor"] == .null)
+        #expect(try service.call(.errorsSeen)["items"] == .array([]))
+    }
+
     @Test func personLimitUsesEligibleBodiesAndKeepsTiesAtTheBoundary() throws {
         let archive = try PerfArchive.database { db in
             try PerfArchive.text(db, count: 480)

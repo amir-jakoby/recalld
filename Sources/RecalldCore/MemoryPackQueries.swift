@@ -304,7 +304,7 @@ extension SearchService {
         ("test_failed", "Expectation failed"), ("build_failed", "Build failed"),
     ]
 
-    static func mentionRows(_ db: Database, _ request: Request, person: String?) throws -> RowCursor {
+    static func mentionRows(_ db: Database, _ request: Request, person: String?) throws -> RowCursor? {
         var f = request.filter(time: "o.captured_at_ms", app: "a.bundle_id")
         f.clauses.append("o.frame_id <= \(f.bind(request.frozen.max_capture_id))")
         f.clauses.append("o.published_seq <= \(f.bind(request.frozen.max_published_seq))")
@@ -320,6 +320,9 @@ extension SearchService {
         }
         var access = ""
         if let ids = candidates, ids.count <= db.maximumStatementArgumentCount - f.count {
+            // No screen hits. Keep the caller's meeting and speech events and
+            // skip preparing a join that cannot return any observations.
+            if ids.isEmpty { return nil }
             // These anonymous parameters follow the numbered scope and LIKE bindings.
             let placeholders = String(repeating: "?,", count: ids.count).dropLast()
             f.clauses.append("o.id IN (\(placeholders))")
@@ -346,7 +349,7 @@ extension SearchService {
         let rows = try Self.mentionRows(db, request, person: nil)
         var seenSignature: Set<String> = []
         var index = 0
-        while let row = try rows.next() {
+        while let row = try rows?.next() {
             let body: String = row["body"] ?? ""
             let lines = body.components(separatedBy: .newlines)
             guard
@@ -451,7 +454,7 @@ extension SearchService {
         // 3. On-screen mentions (Slack, WhatsApp, Email, Zoom, etc.).
         let screenRows = try Self.mentionRows(db, request, person: person)
         var seenScreenSegment: Set<String> = []
-        while let row = try screenRows.next() {
+        while let row = try screenRows?.next() {
             let t: Int64 = row["captured_at_ms"]
             let body: String = row["body"] ?? ""
             let appName: String = row["app_name"] ?? ""
