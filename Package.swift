@@ -21,6 +21,7 @@ let package = Package(
     platforms: [.macOS(.v27)],
     products: [
         .library(name: "RecalldCore", targets: ["RecalldCore"]),
+        .library(name: "RecalldEmbed", targets: ["RecalldEmbed"]),
         .library(name: "RecalldReplay", targets: ["RecalldReplay"]),
         .library(name: "RecalldTestKit", targets: ["RecalldTestKit"]),
         .library(name: "RecalldMedia", targets: ["RecalldMedia"]),
@@ -37,6 +38,9 @@ let package = Package(
     ],
     targets: [
         .target(name: "RecalldCore", dependencies: [database], swiftSettings: safe),
+        .target(
+            name: "RecalldEmbed",
+            swiftSettings: safe + [.unsafeFlags(["-Xcc", "-DACCELERATE_NEW_LAPACK"])]),
         .target(name: "RecalldReplay", dependencies: ["RecalldCore", database], swiftSettings: safe),
         .target(
             name: "RecalldTestKit", dependencies: ["RecalldCore", "RecalldReplay"], resources: [.copy("Fixtures")],
@@ -68,6 +72,7 @@ let package = Package(
         .executableTarget(name: "RecalldE2E", swiftSettings: warnings),
         // The rules that decide pass, skip and fail. They run without a screen or a permission.
         .testTarget(name: "RecalldE2ETests", dependencies: ["RecalldE2E"], swiftSettings: warnings),
+        .testTarget(name: "RecalldEmbedTests", dependencies: ["RecalldEmbed"], swiftSettings: warnings),
         .testTarget(name: "RecalldCoreTests", dependencies: tests, swiftSettings: warnings),
         .testTarget(name: "RecalldSearchTests", dependencies: tests, swiftSettings: warnings),
         .testTarget(name: "RecalldReplayTests", dependencies: tests, swiftSettings: warnings),
