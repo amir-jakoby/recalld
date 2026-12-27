@@ -173,6 +173,10 @@ extension SearchService {
         case .activity:
             f = Filter()
             f.allow("a.bundle_id", request.scope.apps)
+            if request.scope.apps == nil {
+                let excluded = KnownApps.systemAuthOverlayBundles.map { f.bind($0) }.joined(separator: ",")
+                f.clauses.append("a.bundle_id NOT IN (\(excluded))")
+            }
             let lower = f.bind(request.start)
             let upper = f.bind(request.end)
             let cutoff = f.bind(snap.max_capture_id)
@@ -212,8 +216,13 @@ extension SearchService {
             if let id = request.args["meeting_id"]?.int {
                 guard let m = try Row.fetchOne(db, sql: "SELECT * FROM meetings WHERE id=?", arguments: [id])
                 else { throw ArchiveError.missing }
-                try request.authorize(time: m["started_at_ms"], app: m["source_bundle_id"])
+                let mStart: Int64 = m["started_at_ms"]
+                let mEnd: Int64 = (m["ended_at_ms"] as Int64?) ?? request.frozen.now
+                try request.authorize(time: mStart, app: m["source_bundle_id"])
                 f.clauses.append("t.meeting_id=\(f.bind(id))")
+                let covStart = max(request.start, mStart)
+                let covEnd = min(request.end, max(covStart < .max ? covStart + 1 : .max, mEnd))
+                if covStart < covEnd { page.coverageRange = (covStart, covEnd) }
             }
             if let channel = request.args["channel"]?.string, channel != "all" { f.allow("t.channel", [channel]) }
             f.clauses.append("t.published_seq<=\(f.bind(snap.max_published_seq)) AND t.is_final=1")
@@ -276,6 +285,10 @@ extension SearchService {
         let anchor = try frame(db, request, id)
         let time: Int64 = anchor["captured_at_ms"]
         let radius = (request.args["window_seconds"]?.int ?? 0) * 1000
+        let covStart = max(request.start, time &- radius)
+        let covEndUpper = time < .max - radius ? time + radius + 1 : .max
+        let covEnd = min(request.end, max(covStart < .max ? covStart + 1 : .max, covEndUpper))
+        if covStart < covEnd { page.coverageRange = (covStart, covEnd) }
         var f = request.filter(time: "o.captured_at_ms", app: "a.bundle_id")
         f.clauses.append(
             "o.frame_id<=\(f.bind(request.frozen.max_capture_id)) AND o.published_seq<=\(f.bind(request.frozen.max_published_seq))"
@@ -336,8 +349,10 @@ extension SearchService {
         default: throw ArchiveError.damaged
         }
         guard ["heic_still", "hevc_mov"].contains(row["kind"] as String) else { throw ArchiveError.damaged }
+        let capturedAtMS: Int64 = row["captured_at_ms"]
+        page.coverageRange = (capturedAtMS, capturedAtMS < .max ? capturedAtMS + 1 : .max)
         page.items = [
-            .object(["frame_id": .int(id), "captured_at_iso": .string(Timestamp.iso(row["captured_at_ms"]))])
+            .object(["frame_id": .int(id), "captured_at_iso": .string(Timestamp.iso(capturedAtMS))])
         ]
         return try ScreenshotRequest(
             file: store.paths.mediaFile(row["file_rel_path"]), frameIndex: row["frame_index"] ?? 0,

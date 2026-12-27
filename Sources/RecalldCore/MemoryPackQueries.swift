@@ -131,6 +131,7 @@ extension SearchService {
     func recentContext(_ db: Database, _ request: Request, _ page: inout Page) throws {
         let minutes = request.args["minutes"]?.int ?? 10
         let cutoff = max(request.scope.since ?? .min, request.frozen.now - minutes * 60_000)
+        if cutoff < request.frozen.now { page.coverageRange = (cutoff, request.frozen.now) }
         var events: [(time: Int64, item: Object)] = []
 
         // 1. Recent screen observations (including background call / watched windows), preferring AX verbatim.
@@ -225,6 +226,8 @@ extension SearchService {
         let startMS: Int64 = meeting["started_at_ms"]
         let endMS: Int64 = meeting["ended_at_ms"] ?? request.frozen.now
         let title: String? = meeting["title"]
+        let covEnd = max(startMS < .max ? startMS + 1 : .max, endMS)
+        page.coverageRange = (startMS, covEnd)
 
         let participants = try String.fetchAll(
             db,
@@ -585,44 +588,181 @@ extension SearchService {
         return rows
     }
 
+    private static func ftsTrigramMatch(for term: String) -> String? {
+        let scalars = Array(term.unicodeScalars.prefix(34))
+        guard scalars.count >= 3 else { return nil }
+        let grams = (0..<(scalars.count - 2)).map { idx -> String in
+            let s = String(String.UnicodeScalarView(scalars[idx...(idx + 2)]))
+            return "\"" + s.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
+        }
+        return "(" + grams.joined(separator: " AND ") + ")"
+    }
+
     func semanticSearch(_ db: Database, _ request: Request, _ page: inout Page) throws {
         let query = (request.args["query"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { throw ArchiveError.invalid }
         let queryVec = CrossLingualEmbedder.embed(query)
+        let queryAnalysis = CrossLingualEmbedder.analyze(query)
 
         struct Candidate {
             let kind: String
             let id: Int64
+            let segmentID: Int64?
             let time: Int64
             let score: Float
-            let item: Object
+            let rawTextForExcerpt: String?
+            var item: Object
         }
         var ranked: [Candidate] = []
         var coveredKeys: Set<String> = []
 
+        // 0. Full-archive FTS5 concept-expanded candidate retrieval (EN <-> HE) so matches older
+        //    than the newest 2,500 semantic_vectors rows are still discovered in milliseconds.
+        if !queryAnalysis.ftsTerms.isEmpty {
+            var matchedObsIDs = Set<Int64>()
+            for term in queryAnalysis.ftsTerms {
+                guard let match = Self.ftsTrigramMatch(for: term) else { continue }
+                let ids =
+                    (try? Int64.fetchAll(
+                        db,
+                        sql:
+                            "SELECT rowid FROM text_literal_fts WHERE text_literal_fts MATCH ? ORDER BY rowid DESC LIMIT 25",
+                        arguments: [match])) ?? []
+                matchedObsIDs.formUnion(ids)
+            }
+            if !matchedObsIDs.isEmpty {
+                var ff = request.filter(time: "o.captured_at_ms", app: "a.bundle_id")
+                ff.clauses.append("o.frame_id <= \(ff.bind(request.frozen.max_capture_id))")
+                ff.clauses.append("o.published_seq <= \(ff.bind(request.frozen.max_published_seq))")
+                let maxIDs = max(1, min(320, db.maximumStatementArgumentCount - ff.count - 8))
+                let boundedIDs = Array(matchedObsIDs.sorted(by: >).prefix(maxIDs))
+                let placeholders = boundedIDs.map { ff.bind($0) }.joined(separator: ",")
+                ff.clauses.append("o.id IN (\(placeholders))")
+                let ftsFrames = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT o.frame_id, o.segment_id, o.captured_at_ms, o.body,
+                               a.name AS app_name, s.window_title, s.url
+                        FROM text_observations o
+                        JOIN frames r ON r.id = o.frame_id
+                        JOIN segments s ON s.id = r.segment_id
+                        JOIN apps a ON a.id = o.app_id
+                        WHERE \(ff.sql)
+                        ORDER BY o.captured_at_ms DESC
+                        """, arguments: ff.arguments)
+                var bestByFrame: [Int64: (score: Float, candidate: Candidate)] = [:]
+                for row in ftsFrames {
+                    let fid: Int64 = row["frame_id"]
+                    let segID: Int64 = row["segment_id"]
+                    let body: String = row["body"] ?? ""
+                    let score = CrossLingualEmbedder.hybridScore(
+                        query: queryAnalysis, queryVec: queryVec, text: String(body.prefix(1200)))
+                    guard score >= 0.20 else { continue }
+                    if let prev = bestByFrame[fid], prev.score >= score { continue }
+                    let t: Int64 = row["captured_at_ms"]
+                    bestByFrame[fid] = (
+                        score,
+                        Candidate(
+                            kind: "frame", id: fid, segmentID: segID, time: t, score: score,
+                            rawTextForExcerpt: body,
+                            item: [
+                                "kind": .string("frame"),
+                                "frame_id": .int(fid),
+                                "captured_at_iso": .string(Timestamp.iso(t)),
+                                "score": .double(Double((score * 1000).rounded() / 1000)),
+                                "app_name": .string(row["app_name"] ?? ""),
+                                "window_title": .string(row["window_title"] ?? ""),
+                                "url": .string(row["url"] ?? ""),
+                                "excerpt": .string(String(body.prefix(320))),
+                            ])
+                    )
+                }
+                for (fid, entry) in bestByFrame {
+                    coveredKeys.insert("frame:\(fid)")
+                    ranked.append(entry.candidate)
+                }
+            }
+
+            // Concept-expanded FTS5 probe over spoken transcripts across the full archive.
+            var matchedChunkIDs = Set<Int64>()
+            for term in queryAnalysis.ftsTerms {
+                guard let match = Self.ftsTrigramMatch(for: term) else { continue }
+                let ids =
+                    (try? Int64.fetchAll(
+                        db,
+                        sql:
+                            "SELECT rowid FROM transcript_literal_fts WHERE transcript_literal_fts MATCH ? ORDER BY rowid DESC LIMIT 30",
+                        arguments: [match])) ?? []
+                matchedChunkIDs.formUnion(ids)
+            }
+            if !matchedChunkIDs.isEmpty {
+                var tf = request.filter(time: "t.started_at_ms", app: "m.source_bundle_id")
+                tf.clauses.append("t.is_final = 1 AND t.published_seq <= \(tf.bind(request.frozen.max_published_seq))")
+                let maxIDs = max(1, min(200, db.maximumStatementArgumentCount - tf.count - 8))
+                let boundedIDs = Array(matchedChunkIDs.sorted(by: >).prefix(maxIDs))
+                let placeholders = boundedIDs.map { tf.bind($0) }.joined(separator: ",")
+                tf.clauses.append("t.id IN (\(placeholders))")
+                let ftsSpeech = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT t.id, t.meeting_id, t.started_at_ms, t.speaker_label, t.text, m.title
+                        FROM transcript_chunks t LEFT JOIN meetings m ON m.id = t.meeting_id
+                        WHERE \(tf.sql) ORDER BY t.started_at_ms DESC
+                        """, arguments: tf.arguments)
+                for row in ftsSpeech {
+                    let id: Int64 = row["id"]
+                    let text: String = row["text"] ?? ""
+                    let score = CrossLingualEmbedder.hybridScore(query: queryAnalysis, queryVec: queryVec, text: text)
+                    guard score >= 0.20 else { continue }
+                    coveredKeys.insert("transcript:\(id)")
+                    let t: Int64 = row["started_at_ms"]
+                    ranked.append(
+                        Candidate(
+                            kind: "transcript", id: id, segmentID: nil, time: t, score: score,
+                            rawTextForExcerpt: nil,
+                            item: [
+                                "kind": .string("transcript"),
+                                "chunk_id": .int(id),
+                                "meeting_id": (row["meeting_id"] as Int64?).map(JSON.int) ?? .null,
+                                "captured_at_iso": .string(Timestamp.iso(t)),
+                                "score": .double(Double((score * 1000).rounded() / 1000)),
+                                "speaker_label": .string(row["speaker_label"] ?? ""),
+                                "title": .string(row["title"] ?? ""),
+                                "excerpt": .string(text),
+                            ]))
+                }
+            }
+        }
+
         // 1. Score precomputed vectors in semantic_vectors (fast scan), enforcing --apps scope.
         let vecRows = try Self.vectorRows(db, request)
         for row in vecRows {
+            let kind: String = row["item_kind"]
+            let id: Int64 = row["item_id"]
+            guard !coveredKeys.contains("\(kind):\(id)") else { continue }
             let dim: Int = row["dim"]
             guard let blob = row["vector_blob"] as Data?, let vec = SemanticVectorCodec.decode(blob, dim: dim) else {
                 continue
             }
-            let sim = SemanticVectorCodec.cosine(queryVec, vec)
-            guard sim >= 0.18 else { continue }
-            let kind: String = row["item_kind"]
-            let id: Int64 = row["item_id"]
+            let baseCos = SemanticVectorCodec.cosine(queryVec, vec)
+            guard baseCos >= 0.08 else { continue }
+            let snippet: String = row["snippet"] ?? ""
+            let score = CrossLingualEmbedder.hybridScore(
+                query: queryAnalysis, queryVec: queryVec, text: snippet, precomputedCosine: baseCos)
+            guard score >= 0.20 else { continue }
             let t: Int64 = row["captured_at_ms"]
             coveredKeys.insert("\(kind):\(id)")
             let idKey = kind == "frame" ? "frame_id" : (kind == "brief" ? "meeting_id" : "chunk_id")
             ranked.append(
                 Candidate(
-                    kind: kind, id: id, time: t, score: sim,
+                    kind: kind, id: id, segmentID: nil, time: t, score: score,
+                    rawTextForExcerpt: nil,
                     item: [
                         "kind": .string(kind),
                         idKey: .int(id),
                         "captured_at_iso": .string(Timestamp.iso(t)),
-                        "score": .double(Double((sim * 1000).rounded() / 1000)),
-                        "excerpt": .string(row["snippet"] ?? ""),
+                        "score": .double(Double((score * 1000).rounded() / 1000)),
+                        "excerpt": .string(snippet),
                     ]))
         }
 
@@ -641,18 +781,19 @@ extension SearchService {
             let id: Int64 = row["id"]
             guard !coveredKeys.contains("transcript:\(id)") else { continue }
             let text: String = row["text"] ?? ""
-            let sim = SemanticVectorCodec.cosine(queryVec, CrossLingualEmbedder.embed(text))
-            guard sim >= 0.18 else { continue }
+            let score = CrossLingualEmbedder.hybridScore(query: queryAnalysis, queryVec: queryVec, text: text)
+            guard score >= 0.20 else { continue }
             let t: Int64 = row["started_at_ms"]
             ranked.append(
                 Candidate(
-                    kind: "transcript", id: id, time: t, score: sim,
+                    kind: "transcript", id: id, segmentID: nil, time: t, score: score,
+                    rawTextForExcerpt: nil,
                     item: [
                         "kind": .string("transcript"),
                         "chunk_id": .int(id),
                         "meeting_id": (row["meeting_id"] as Int64?).map(JSON.int) ?? .null,
                         "captured_at_iso": .string(Timestamp.iso(t)),
-                        "score": .double(Double((sim * 1000).rounded() / 1000)),
+                        "score": .double(Double((score * 1000).rounded() / 1000)),
                         "speaker_label": .string(row["speaker_label"] ?? ""),
                         "title": .string(row["title"] ?? ""),
                         "excerpt": .string(text),
@@ -665,7 +806,7 @@ extension SearchService {
         let recentScreens = try Row.fetchAll(
             db,
             sql: """
-                SELECT o.frame_id, o.captured_at_ms, o.body, a.name AS app_name, s.window_title, s.url
+                SELECT o.frame_id, o.segment_id, o.captured_at_ms, o.body, a.name AS app_name, s.window_title, s.url
                 FROM text_observations o
                 JOIN frames r ON r.id = o.frame_id
                 JOIN segments s ON s.id = r.segment_id
@@ -676,18 +817,21 @@ extension SearchService {
         for row in recentScreens {
             let fid: Int64 = row["frame_id"]
             guard seenFrame.insert(fid).inserted, !coveredKeys.contains("frame:\(fid)") else { continue }
+            let segID: Int64 = row["segment_id"]
             let body: String = row["body"] ?? ""
-            let sim = SemanticVectorCodec.cosine(queryVec, CrossLingualEmbedder.embed(String(body.prefix(800))))
-            guard sim >= 0.18 else { continue }
+            let score = CrossLingualEmbedder.hybridScore(
+                query: queryAnalysis, queryVec: queryVec, text: String(body.prefix(1200)))
+            guard score >= 0.20 else { continue }
             let t: Int64 = row["captured_at_ms"]
             ranked.append(
                 Candidate(
-                    kind: "frame", id: fid, time: t, score: sim,
+                    kind: "frame", id: fid, segmentID: segID, time: t, score: score,
+                    rawTextForExcerpt: body,
                     item: [
                         "kind": .string("frame"),
                         "frame_id": .int(fid),
                         "captured_at_iso": .string(Timestamp.iso(t)),
-                        "score": .double(Double((sim * 1000).rounded() / 1000)),
+                        "score": .double(Double((score * 1000).rounded() / 1000)),
                         "app_name": .string(row["app_name"] ?? ""),
                         "window_title": .string(row["window_title"] ?? ""),
                         "url": .string(row["url"] ?? ""),
@@ -699,7 +843,27 @@ extension SearchService {
             if abs(a.score - b.score) > 0.005 { return a.score > b.score }
             return a.time > b.time
         }
-        for candidate in ranked.dropFirst(request.frozen.position) {
+
+        // Deduplicate repetitive consecutive frames from the same visit segment so one static
+        // screen does not fill every result slot.
+        var deduped: [Candidate] = []
+        var seenSegments = Set<Int64>()
+        var seenSnippets = Set<String>()
+        for candidate in ranked {
+            if candidate.kind == "frame" {
+                if let segID = candidate.segmentID, !seenSegments.insert(segID).inserted { continue }
+                let snipKey = String((candidate.item["excerpt"]?.string ?? "").prefix(96))
+                if !snipKey.isEmpty && !seenSnippets.insert(snipKey).inserted { continue }
+            }
+            deduped.append(candidate)
+        }
+
+        for var candidate in deduped.dropFirst(request.frozen.position) {
+            if let raw = candidate.rawTextForExcerpt {
+                candidate.item["excerpt"] = .string(
+                    CrossLingualEmbedder.centeredExcerpt(
+                        in: raw, primaryTerms: queryAnalysis.tokens, fallbackTerms: queryAnalysis.matchTerms))
+            }
             if try !page.append(candidate.item, fields: ["excerpt", "title", "window_title", "url"]) { break }
         }
     }

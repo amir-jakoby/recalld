@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-27
+
+Improves MCP agent ergonomics, token efficiency, and bilingual semantic recall across large archives.
+
+### Fixed
+- **Scoped `coverage.gaps` on point and bounded MCP queries ([#11](https://github.com/amir-jakoby/recalld/pull/11)):** `get_screenshot`, `get_frame_context`, `get_recent_context`, `get_meeting_brief`, and `get_meeting_transcript(meeting_id)` now report only capture gaps that overlap the queried item or window instead of dumping up to 50 archive-wide historical gaps (~4 KB per call).
+- **Accurate `activity_summary` totals ([#11](https://github.com/amir-jakoby/recalld/pull/11)):** Excludes transient macOS authentication and lock-overlay agents (`coreautha` / `com.apple.LocalAuthentication.UIAgent`, `SecurityAgent`, `loginwindow`, `ScreenSaver.Engine`, `UserNotificationCenter`) from default foreground activity totals while still honoring explicit `--apps` filters.
+- **Cross-lingual `semantic_search` recall & deduplication ([#11](https://github.com/amir-jakoby/recalld/pull/11)):** Adds bounded full-archive FTS5 concept-expanded candidate retrieval (English ↔ Hebrew, including double-prefix Hebrew morphology like `והסוללה`), hybrid concept/lexical re-ranking that suppresses menu-bar hash collisions, match-centered excerpts, O(1) concept lookups, and per-segment frame deduplication.
+
 ## [0.1.6] - 2026-12-27
 
 Makes scrubbing back through days, weeks, and months effortless with calendar-aligned ruler landmarks and an expanded multi-month zoom range.

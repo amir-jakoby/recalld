@@ -32,6 +32,17 @@ public enum KnownApps {
         "com.tinyspeck.slackmacgap",
     ]
 
+    /// Transient macOS authentication, lock-screen, and notification overlay agents
+    /// (e.g. Touch ID / Keychain prompts) excluded from default `activity_summary` totals
+    /// so lingering auth sheets do not dominate foreground app time.
+    public static let systemAuthOverlayBundles: [String] = [
+        "com.apple.LocalAuthentication.UIAgent",
+        "com.apple.SecurityAgent",
+        "com.apple.loginwindow",
+        "com.apple.ScreenSaver.Engine",
+        "com.apple.UserNotificationCenter",
+    ]
+
     /// Returns a canonical bundle key so Electron helper sub-processes and classic/new app variants
     /// normalize cleanly (e.g. `com.microsoft.teams2` -> `com.microsoft.teams`).
     public static func canonicalBundle(_ bundleID: String) -> String {
