@@ -1,8 +1,10 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 import RecalldCore
 import ScreenCaptureKit
+import Synchronization
 
 public struct AvailableWindowInfo: Sendable, Equatable, Identifiable, Hashable {
     public let windowID: Int64
@@ -98,10 +100,15 @@ public actor MacCallWindowCapturer: CallWindowCapturing {
         "cisco-systems.spark",
     ]
 
+    private final class ProcessCacheBox: Sendable {
+        let mutex = Mutex(ProcessBundleCache())
+    }
+
     private var lastFingerprint: VisualFingerprint?
     private var lastWindowID: Int64?
     private var lastCaptureTime: ContinuousClock.Instant?
     private var watchedFingerprints: [Int64: VisualFingerprint] = [:]
+    private let processCache = ProcessCacheBox()
 
     public init() {}
 
@@ -109,41 +116,185 @@ public actor MacCallWindowCapturer: CallWindowCapturing {
         lastFingerprint = nil
         lastWindowID = nil
         lastCaptureTime = nil
+        processCache.mutex.withLock { $0.invalidateAll() }
+    }
+
+    struct ProcessStartToken: Hashable, Sendable {
+        let pid: pid_t
+        let startSec: UInt64
+        let startUsec: UInt64
+
+        static func current(pid: pid_t) -> ProcessStartToken? {
+            guard pid > 0 else { return nil }
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+            let returned = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+            guard returned == size, info.pbi_pid == UInt32(pid),
+                info.pbi_start_tvsec != 0 || info.pbi_start_tvusec != 0
+            else { return nil }
+            return ProcessStartToken(pid: pid, startSec: info.pbi_start_tvsec, startUsec: info.pbi_start_tvusec)
+        }
+    }
+
+    struct ProcessBundleCache: Sendable {
+        struct Entry: Equatable, Sendable {
+            let token: ProcessStartToken
+            let rawBundle: String
+            let canonicalLower: String
+        }
+
+        private var byPID: [pid_t: Entry] = [:]
+
+        mutating func invalidateAll() {
+            guard !byPID.isEmpty else { return }
+            EnergyCounters.shared.increment(\.processCacheInvalidations, by: Int64(byPID.count))
+            byPID.removeAll()
+        }
+
+        /// Caches verified `(pid, startTime) -> bundle` mappings for meeting-app discovery only.
+        /// Never used for privacy decisions. Falls back to uncached reads when identity is unavailable
+        /// or bundle ID is nil/empty.
+        mutating func resolve(
+            pid: pid_t,
+            token: ProcessStartToken?,
+            enabled: Bool,
+            readBundle: () -> String?
+        ) -> (raw: String, canonicalLower: String)? {
+            guard pid > 0 else { return nil }
+            if enabled, let token, let cached = byPID[pid] {
+                if cached.token == token {
+                    EnergyCounters.shared.increment(\.processCacheHits)
+                    return (cached.rawBundle, cached.canonicalLower)
+                }
+                byPID.removeValue(forKey: pid)
+                EnergyCounters.shared.increment(\.processCacheInvalidations)
+            }
+            EnergyCounters.shared.increment(\.processCacheMisses)
+            guard let raw = readBundle(), !raw.isEmpty else {
+                byPID.removeValue(forKey: pid)
+                return nil
+            }
+            let canonicalLower = MacMeetingContextObserver.canonicalAppBundle(for: raw).lowercased()
+            if enabled, let token {
+                byPID[pid] = Entry(token: token, rawBundle: raw, canonicalLower: canonicalLower)
+            }
+            return (raw, canonicalLower)
+        }
+
+        mutating func prune(livePIDs: Set<pid_t>) {
+            let before = byPID.count
+            byPID = byPID.filter { livePIDs.contains($0.key) }
+            let removed = before - byPID.count
+            if removed > 0 {
+                EnergyCounters.shared.increment(\.processCacheInvalidations, by: Int64(removed))
+            }
+        }
+    }
+
+    struct RunningAppProbe {
+        let pid: pid_t
+        let token: ProcessStartToken?
+        let readBundle: () -> String?
+        let isTerminated: () -> Bool
+    }
+
+    struct CandidateInventory: Equatable, Sendable {
+        let frontCanonical: String
+        let frontPID: pid_t
+        let bundles: Set<String>
+        let pidMap: [pid_t: String]
+        let tokensByPID: [pid_t: ProcessStartToken]
+    }
+
+    /// Pure candidate-collection core shared by live workspace polls and deterministic unit tests.
+    /// Applies dedicated/supported bundle filtering before checking `isTerminated` on matching apps only.
+    nonisolated static func collectCandidates(
+        frontBundle: String,
+        frontPID: pid_t,
+        apps: [RunningAppProbe],
+        cache: inout ProcessBundleCache,
+        cacheEnabled: Bool
+    ) -> CandidateInventory {
+        let frontCanon = MacMeetingContextObserver.canonicalAppBundle(for: frontBundle).lowercased()
+        var bundles: Set<String> = []
+        var pidMap: [pid_t: String] = [:]
+        var tokensByPID: [pid_t: ProcessStartToken] = [:]
+        var livePIDs: Set<pid_t> = []
+        livePIDs.reserveCapacity(apps.count)
+
+        for app in apps {
+            guard app.pid > 0 else { continue }
+            livePIDs.insert(app.pid)
+            guard
+                let resolved = cache.resolve(
+                    pid: app.pid, token: app.token, enabled: cacheEnabled, readBundle: app.readBundle)
+            else { continue }
+            let canon = resolved.canonicalLower
+            let qualifies: Bool
+            if Self.dedicatedMeetingBundles.contains(canon) {
+                qualifies = canon != frontCanon
+            } else if MacMeetingContextObserver.isSupportedCallApp(canon) {
+                // Browsers and Slack can have a meeting/huddle window in the background even
+                // while another window of the same app is frontmost.
+                qualifies = true
+            } else {
+                qualifies = false
+            }
+            guard qualifies else { continue }
+            // Late termination check: only inspect `isTerminated` on apps that actually matched.
+            guard !app.isTerminated() else { continue }
+            bundles.insert(canon)
+            pidMap[app.pid] = canon
+            if let token = app.token {
+                tokensByPID[app.pid] = token
+            }
+        }
+        if cacheEnabled {
+            cache.prune(livePIDs: livePIDs)
+        } else {
+            cache.invalidateAll()
+        }
+        return CandidateInventory(
+            frontCanonical: frontCanon, frontPID: frontPID, bundles: bundles, pidMap: pidMap, tokensByPID: tokensByPID)
     }
 
     public func captureAnyBackgroundMeetingWindow(
         exclusions: CaptureExclusions
     ) async -> BackgroundWindowSnapshot? {
         guard !Task.isCancelled else { return nil }
+        let cacheEnabled = EnergySwitches.current.processLookupCache
+        let cacheBox = processCache
 
-        let (frontCanonical, candidateBundles, candidatePIDs): (String, Set<String>, [pid_t: String]) =
-            await MainActor.run {
-                let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-                let frontCanon = MacMeetingContextObserver.canonicalAppBundle(for: front).lowercased()
-                var bundles: Set<String> = []
-                var pidMap: [pid_t: String] = [:]
-                for app in NSWorkspace.shared.runningApplications where !app.isTerminated {
-                    guard let raw = app.bundleIdentifier, !raw.isEmpty else { continue }
-                    let canon = MacMeetingContextObserver.canonicalAppBundle(for: raw).lowercased()
-                    if Self.dedicatedMeetingBundles.contains(canon) {
-                        if canon != frontCanon {
-                            bundles.insert(canon)
-                            pidMap[app.processIdentifier] = canon
-                        }
-                    } else if MacMeetingContextObserver.isSupportedCallApp(canon) {
-                        // Browsers and Slack can have a meeting/huddle window in the background even
-                        // while another window of the same app is frontmost.
-                        bundles.insert(canon)
-                        pidMap[app.processIdentifier] = canon
-                    }
-                }
-                return (frontCanon, bundles, pidMap)
+        let inventory: CandidateInventory = await MainActor.run {
+            let frontApp = NSWorkspace.shared.frontmostApplication
+            let frontBundle = frontApp?.bundleIdentifier ?? ""
+            let frontPID = frontApp?.processIdentifier ?? 0
+            let running = NSWorkspace.shared.runningApplications
+            let probes = running.map { app in
+                let pid = app.processIdentifier
+                let token = cacheEnabled ? ProcessStartToken.current(pid: pid) : nil
+                return RunningAppProbe(
+                    pid: pid,
+                    token: token,
+                    readBundle: { app.bundleIdentifier },
+                    isTerminated: { app.isTerminated }
+                )
             }
+            return cacheBox.mutex.withLock { cache in
+                Self.collectCandidates(
+                    frontBundle: frontBundle, frontPID: frontPID, apps: probes, cache: &cache,
+                    cacheEnabled: cacheEnabled)
+            }
+        }
+        let frontCanonical = inventory.frontCanonical
+        let candidateBundles = inventory.bundles
+        let candidatePIDs = inventory.pidMap
         guard !candidateBundles.isEmpty else { return nil }
 
         let windows = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID)
         guard Self.needsWindowScan(windows as? [[String: Any]], candidates: candidatePIDs) else { return nil }
 
+        EnergyCounters.shared.increment(\.meetingPollSCKScans)
         guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         else { return nil }
 
@@ -273,6 +424,7 @@ public actor MacCallWindowCapturer: CallWindowCapturing {
             return nil
         }
 
+        EnergyCounters.shared.increment(\.inCallSCKScans)
         guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         else { return nil }
 
