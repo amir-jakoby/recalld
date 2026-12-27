@@ -78,6 +78,42 @@ struct TimelinePaintTests {
         // At 300s across 800px, tickSeconds=60s -> at most 3 major 1px ruler hairlines fall inside x=410..<750.
         #expect(nonLanePixels <= 6, "Unexpected ghost box or quiet-tail pixels past now: \(nonLanePixels)")
     }
+
+    @Test func multiDayAndMultiMonthRulerPaintsCalendarMarkersCleanlyWithoutCrashOrOverlap() throws {
+        let now: Int64 = 1_798_362_735_000  // 2026-12-27 ~09:12 UTC
+        for visibleSeconds in [4 * 86_400.0, 21 * 86_400.0, 80 * 86_400.0] {
+            let view = TimelineScrubView(frame: NSRect(x: 0, y: 0, width: 1_000, height: 86))
+            view.nowMS = { now }
+            let start = now - Int64(visibleSeconds * 1000)
+            view.data = TimelineData(
+                range: start...now, bounds: start...now,
+                segments: [
+                    TimelineSegment(
+                        id: 1, startMS: now - 7_200_000, endMS: now, bundleID: "a", appName: "Herdr")
+                ])
+            view.setCenter(now - Int64(visibleSeconds * 500), animated: false)
+            view.setVisibleSeconds(visibleSeconds)
+            let canvas = try StillStore.canvas(width: 1_000, height: 86)
+            canvas.translateBy(x: 0, y: 86)
+            canvas.scaleBy(x: 1, y: -1)
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: canvas, flipped: true)
+            view.draw(view.bounds)
+            canvas.flush()
+            // Ruler band (y=6..20) must contain rendered calendar marker pixels across the strip.
+            let base = try #require(canvas.data).assumingMemoryBound(to: UInt8.self)
+            let bg = (0..<3).map { base[2 * canvas.bytesPerRow + 4 * 2 + $0] }
+            var rulerInk = 0
+            for y in 6..<20 {
+                let row = base + y * canvas.bytesPerRow
+                for x in 10..<990 where (0..<3).contains(where: { row[4 * x + $0] != bg[$0] }) {
+                    rulerInk += 1
+                }
+            }
+            #expect(rulerInk > 100, "Expected visible calendar marker labels for span=\(visibleSeconds)s")
+        }
+    }
 }
 
 extension PerformanceTests {

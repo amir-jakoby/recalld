@@ -210,6 +210,83 @@ struct TimelineTests {
         #expect(layout3m.spanLabel.hasSuffix("mo"))
     }
 
+    @Test func calendarMarkersHandleDSTLeapYearLocaleWeekStartAndUltrawideDisplays() throws {
+        // 1. DST spring-forward in America/New_York (Mar 8, 2026 — 23-hour day) and fall-back (Nov 1, 2026 — 25-hour day):
+        // Every day marker must remain at exact local 00:00 (zero 01:00 drift).
+        var ny = Calendar(identifier: .gregorian)
+        ny.timeZone = try #require(TimeZone(identifier: "America/New_York"))
+        ny.firstWeekday = 2  // Monday starts week
+        let springCenter = try #require(ny.date(from: DateComponents(year: 2026, month: 3, day: 9, hour: 12)))
+        let springLayout = TimelineLayout(
+            centerMS: springCenter.timeIntervalSince1970 * 1000, secondsPerPoint: 360, width: 1000)
+        let springMarkers = springLayout.calendarMarkers(calendar: ny)
+        #expect(!springMarkers.isEmpty)
+        for marker in springMarkers {
+            let d = Date(timeIntervalSince1970: Double(marker.timeMS) / 1000)
+            let c = ny.dateComponents([.hour, .minute, .second, .weekday], from: d)
+            #expect(c.hour == 0 && c.minute == 0 && c.second == 0)
+            if marker.kind == .week { #expect(c.weekday == 2) }  // Monday week start respected
+        }
+
+        // 2. Leap year (2024-02-28 -> 2024-02-29 -> 2024-03-01): Feb 29 and Mar 1 both land cleanly.
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        utc.firstWeekday = 1
+        let leapCenter = try #require(utc.date(from: DateComponents(year: 2024, month: 2, day: 29, hour: 12)))
+        let leapLayout = TimelineLayout(
+            centerMS: leapCenter.timeIntervalSince1970 * 1000, secondsPerPoint: 360, width: 1000)
+        let leapMarkers = leapLayout.calendarMarkers(calendar: utc)
+        #expect(leapMarkers.contains { $0.label.contains("29") })
+        #expect(leapMarkers.contains { $0.kind == .month && $0.label == "Mar 1" })
+
+        // 3. Ultrawide 3,000pt display at daySpacing ~27pt (111 days): must NEVER truncate the right edge!
+        let ultraCenter = try #require(utc.date(from: DateComponents(year: 2026, month: 12, day: 15)))
+        let ultraLayout = TimelineLayout(
+            centerMS: ultraCenter.timeIntervalSince1970 * 1000, secondsPerPoint: 3_200, width: 3_000)
+        let ultraMarkers = ultraLayout.calendarMarkers(calendar: utc)
+        let rightMostX = try #require(ultraMarkers.last?.x)
+        #expect(rightMostX > 2_900, "Ultrawide right-edge markers truncated at x=\(rightMostX)")
+
+        // 4. Calendar-aligned minor ticks at multi-week zoom land on exact local midnights.
+        let minor3w = TimelineLayout(
+            centerMS: ultraCenter.timeIntervalSince1970 * 1000, secondsPerPoint: 1_800, width: 1000
+        ).calendarMinorTicks(calendar: ny)
+        #expect(minor3w.count >= 18)
+        for tick in minor3w {
+            let d = Date(timeIntervalSince1970: Double(tick.timeMS) / 1000)
+            let c = ny.dateComponents([.hour, .minute, .second], from: d)
+            #expect(c.hour == 0 && c.minute == 0 && c.second == 0)
+        }
+    }
+
+    @Test func randomizedCalendarMarkersSatisfyOrderingBoundsAndUniquenessInvariants() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        var seed: UInt64 = 0xCA1E_D47E
+        func next(_ bound: UInt64) -> UInt64 {
+            seed = seed &* 6364136223846793005 &+ 1
+            return (seed >> 16) % bound
+        }
+        let baseMS: Int64 = 1_767_225_600_000  // 2026-01-01 00:00:00 UTC
+        let sppGrid: [Double] = [0.02, 1.5, 60, 400, 1_200, 3_300, 8_640]
+        for trial in 0..<250 {
+            utc.firstWeekday = (trial % 2 == 0) ? 1 : 2
+            let center = baseMS + Int64(next(365 * 86_400)) * 1_000
+            let spp = sppGrid[trial % sppGrid.count]
+            let width = Double(400 + next(2_200))
+            let layout = TimelineLayout(centerMS: Double(center), secondsPerPoint: spp, width: width)
+            let markers = layout.calendarMarkers(calendar: utc, nowMS: center + 43_200_000)
+            let range = layout.visibleRange
+            #expect(markers.count <= 256)
+            for (idx, m) in markers.enumerated() {
+                #expect(m.timeMS >= range.lowerBound && m.timeMS <= range.upperBound)
+                #expect(m.x >= -0.01 && m.x <= width + 0.01)
+                #expect(!m.label.isEmpty)
+                if idx > 0 { #expect(m.timeMS > markers[idx - 1].timeMS) }
+            }
+        }
+    }
+
     @Test func consecutiveGapsWithoutInterveningSegmentMergeIntoOneCaptureOffBand() {
         let layout = TimelineLayout(centerMS: 500_000, secondsPerPoint: 0.5, width: 1000)
         let gaps = [

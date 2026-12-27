@@ -306,10 +306,13 @@ public struct TimelineLayout: Equatable, Sendable {
             let wdIdx = max(1, min(7, comps.weekday ?? 1)) - 1
             let wdName = Self.weekdayShortNames[wdIdx]
             let weekNum = comps.weekOfYear ?? 1
-            let shortYear = String(format: "'%02d", (comps.year ?? 0) % 100)
+            let shortYear = String(format: "'%02d", abs(comps.year ?? 0) % 100)
 
             switch kind {
             case .month:
+                if let todayStart, date == todayStart, visibleSeconds <= 7 * 86_400 {
+                    return "Today · \(monthName) 1"
+                }
                 if visibleSeconds >= 10 * 86_400 {
                     return monthIdx == 0 ? "\(monthName) \(shortYear)" : monthName
                 }
@@ -342,12 +345,15 @@ public struct TimelineLayout: Equatable, Sendable {
         let upperDate = Date(timeIntervalSince1970: Double(range.upperBound) / 1000)
 
         if includeDays {
+            let maxDays = min(256, max(64, Int((width / 26.0).rounded(.up)) + 4))
             var cursor = calendar.startOfDay(for: lowerDate)
-            if cursor < lowerDate, let next = calendar.date(byAdding: .day, value: 1, to: cursor) {
-                cursor = next
+            if cursor < lowerDate,
+                let nextRaw = calendar.date(byAdding: .day, value: 1, to: cursor)
+            {
+                cursor = calendar.startOfDay(for: nextRaw)
             }
             var guardCount = 0
-            while cursor <= upperDate && guardCount < 64 {
+            while cursor <= upperDate && guardCount < maxDays {
                 guardCount += 1
                 let ms = Int64((cursor.timeIntervalSince1970 * 1000).rounded())
                 if ms >= range.lowerBound && ms <= range.upperBound {
@@ -365,25 +371,29 @@ public struct TimelineLayout: Equatable, Sendable {
                             x: x(forTimeMS: ms), timeMS: ms, kind: kind,
                             label: formatMarker(date: cursor, kind: kind)))
                 }
-                guard let next = calendar.date(byAdding: .day, value: 1, to: cursor) else { break }
+                guard let nextRaw = calendar.date(byAdding: .day, value: 1, to: cursor) else { break }
+                let next = calendar.startOfDay(for: nextRaw)
+                guard next > cursor else { break }
                 cursor = next
             }
             return markers
         }
 
         // Zoomed out to multi-week / multi-month spans: step directly by month and week boundaries
-        // so work stays O(visible weeks + months) even across a 100-day strip.
+        // so work stays O(visible weeks + months) even across a 100-day strip on ultrawide displays.
         var byTimeMS: [Int64: CalendarMarker] = [:]
 
         // 1. Month starts (1st of each month at local midnight).
         var monthComps = calendar.dateComponents([.year, .month], from: lowerDate)
         monthComps.day = 1
-        if var monthCursor = calendar.date(from: monthComps) {
-            if monthCursor < lowerDate, let next = calendar.date(byAdding: .month, value: 1, to: monthCursor) {
-                monthCursor = next
+        if var monthCursor = calendar.date(from: monthComps).map({ calendar.startOfDay(for: $0) }) {
+            if monthCursor < lowerDate,
+                let nextRaw = calendar.date(byAdding: .month, value: 1, to: monthCursor)
+            {
+                monthCursor = calendar.startOfDay(for: nextRaw)
             }
             var guardCount = 0
-            while monthCursor <= upperDate && guardCount < 24 {
+            while monthCursor <= upperDate && guardCount < 48 {
                 guardCount += 1
                 let ms = Int64((monthCursor.timeIntervalSince1970 * 1000).rounded())
                 if ms >= range.lowerBound && ms <= range.upperBound {
@@ -391,24 +401,29 @@ public struct TimelineLayout: Equatable, Sendable {
                         x: x(forTimeMS: ms), timeMS: ms, kind: .month,
                         label: formatMarker(date: monthCursor, kind: .month))
                 }
-                guard let next = calendar.date(byAdding: .month, value: 1, to: monthCursor) else { break }
+                guard let nextRaw = calendar.date(byAdding: .month, value: 1, to: monthCursor) else { break }
+                let next = calendar.startOfDay(for: nextRaw)
+                guard next > monthCursor else { break }
                 monthCursor = next
             }
         }
 
         // 2. Week starts (firstWeekday at local midnight), skipped where a month marker already sits.
         if includeWeeks {
+            let maxWeeks = min(128, max(32, Int((width / 28.0).rounded(.up)) + 4))
             var weekCursor = calendar.startOfDay(for: lowerDate)
             let wd = calendar.component(.weekday, from: weekCursor)
             let deltaToFirst = (calendar.firstWeekday - wd + 7) % 7
             if let aligned = calendar.date(byAdding: .day, value: deltaToFirst, to: weekCursor) {
-                weekCursor = aligned
+                weekCursor = calendar.startOfDay(for: aligned)
             }
-            if weekCursor < lowerDate, let next = calendar.date(byAdding: .day, value: 7, to: weekCursor) {
-                weekCursor = next
+            if weekCursor < lowerDate,
+                let nextRaw = calendar.date(byAdding: .day, value: 7, to: weekCursor)
+            {
+                weekCursor = calendar.startOfDay(for: nextRaw)
             }
             var guardCount = 0
-            while weekCursor <= upperDate && guardCount < 32 {
+            while weekCursor <= upperDate && guardCount < maxWeeks {
                 guardCount += 1
                 let ms = Int64((weekCursor.timeIntervalSince1970 * 1000).rounded())
                 if ms >= range.lowerBound && ms <= range.upperBound && byTimeMS[ms] == nil {
@@ -416,12 +431,52 @@ public struct TimelineLayout: Equatable, Sendable {
                         x: x(forTimeMS: ms), timeMS: ms, kind: .week,
                         label: formatMarker(date: weekCursor, kind: .week))
                 }
-                guard let next = calendar.date(byAdding: .day, value: 7, to: weekCursor) else { break }
+                guard let nextRaw = calendar.date(byAdding: .day, value: 7, to: weekCursor) else { break }
+                let next = calendar.startOfDay(for: nextRaw)
+                guard next > weekCursor else { break }
                 weekCursor = next
             }
         }
 
         return byTimeMS.values.sorted { $0.timeMS < $1.timeMS }
+    }
+
+    /// Calendar-aligned minor ticks for multi-day / week / month zoom: each tiny tick lands on
+    /// an exact local day (when days are >= 6 pt apart) or local week boundary instead of a
+    /// fixed-offset UTC modulo division.
+    public func calendarMinorTicks(calendar: Calendar = .current) -> [Tick] {
+        guard width > 0 else { return [] }
+        let range = visibleRange
+        let daySpacing = 86_400.0 / secondsPerPoint
+        let stepDays = daySpacing >= 6 ? 1 : 7
+        let lowerDate = Date(timeIntervalSince1970: Double(range.lowerBound) / 1000)
+        let upperDate = Date(timeIntervalSince1970: Double(range.upperBound) / 1000)
+        var cursor = calendar.startOfDay(for: lowerDate)
+        if stepDays == 7 {
+            let wd = calendar.component(.weekday, from: cursor)
+            let deltaToFirst = (calendar.firstWeekday - wd + 7) % 7
+            if let aligned = calendar.date(byAdding: .day, value: deltaToFirst, to: cursor) {
+                cursor = calendar.startOfDay(for: aligned)
+            }
+        }
+        if cursor < lowerDate,
+            let nextRaw = calendar.date(byAdding: .day, value: stepDays, to: cursor)
+        {
+            cursor = calendar.startOfDay(for: nextRaw)
+        }
+        var ticks: [Tick] = []
+        let limit = 448
+        while cursor <= upperDate && ticks.count < limit {
+            let ms = Int64((cursor.timeIntervalSince1970 * 1000).rounded())
+            if ms >= range.lowerBound && ms <= range.upperBound {
+                ticks.append(Tick(x: x(forTimeMS: ms), timeMS: ms))
+            }
+            guard let nextRaw = calendar.date(byAdding: .day, value: stepDays, to: cursor) else { break }
+            let next = calendar.startOfDay(for: nextRaw)
+            guard next > cursor else { break }
+            cursor = next
+        }
+        return ticks
     }
 
     /// How many unlabeled marks divide one labeled step, so that each lands on a round time too.
@@ -1178,8 +1233,9 @@ public final class TimelineScrubView: NSView {
         let minorHeight = (3.0 + 3.0 * vernier).rounded()
         let minorAlpha = 0.35 + 0.65 * vernier
         context.setFillColor(HUDTheme.tickMinor.withAlphaComponent(minorAlpha).cgColor)
+        let minors = layout.tickSeconds >= 86_400 ? layout.calendarMinorTicks() : layout.minorTicks()
         context.fill(
-            layout.minorTicks().map { CGRect(x: $0.x.rounded(), y: edge - minorHeight, width: 1, height: minorHeight) })
+            minors.map { CGRect(x: $0.x.rounded(), y: edge - minorHeight, width: 1, height: minorHeight) })
 
         let markers = layout.calendarMarkers(nowMS: now)
         var occupied: [ClosedRange<CGFloat>] = [(bubble.minX - 8)...(bubble.maxX + 8)]
