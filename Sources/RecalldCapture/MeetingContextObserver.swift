@@ -239,6 +239,18 @@ public final class MacMeetingContextObserver: MeetingContextObserving, Sendable 
         return (bestTitle, detectedSpeaker, participants, inCall)
     }
 
+    /// Whether `looksLikeMeetingWindow(title:bundle:)` has any accepting branch for `bundle`.
+    /// Derived directly from the matcher so unsupported dedicated apps (e.g. Webex/Spark) never
+    /// force futile general background SCK scans.
+    public static func hasGeneralMeetingTitleMatcher(for bundle: String) -> Bool {
+        let canonical = canonicalAppBundle(for: bundle).lowercased()
+        return canonical == "us.zoom.xos"
+            || canonical == "com.tinyspeck.slackmacgap"
+            || canonical.hasPrefix("com.microsoft.teams")
+            || canonical == "com.apple.facetime"
+            || isSupportedBrowser(canonical)
+    }
+
     public static func looksLikeMeetingWindow(title: String, bundle: String) -> Bool {
         let lower = title.lowercased()
         if isIgnoredTitle(title) && !genericTitles.contains(lower) { return false }

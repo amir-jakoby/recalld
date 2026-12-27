@@ -287,12 +287,22 @@ public actor CaptureCoordinator {
         guard token == session && runtime != nil else { return }
         switch event {
         case .sleep: sleeping = true
-        case .wake: sleeping = false
+        case .wake:
+            sleeping = false
+            await callWindow.invalidateBlankWindowCache()
         case .lock: locked = true
-        case .unlock: locked = false
+        case .unlock:
+            locked = false
+            await callWindow.invalidateBlankWindowCache()
         case .displaySleep: displayAsleep = true
-        case .displayWake: displayAsleep = false
-        case .focusChanged, .displayChanged:
+        case .displayWake:
+            displayAsleep = false
+            await callWindow.invalidateBlankWindowCache()
+        case .focusChanged:
+            if active { await refreshVisual() }
+            return
+        case .displayChanged:
+            await callWindow.invalidateBlankWindowCache()
             if active { await refreshVisual() }
             return
         case .powerChanged: break
@@ -382,7 +392,10 @@ public actor CaptureCoordinator {
                 await suspendSources()
                 throw error
             }
-            if next != exclusions { await suspendSources() }
+            if next != exclusions {
+                await suspendSources()
+                await callWindow.invalidateBlankWindowCache()
+            }
             exclusions = next
             if !active {
                 await resumeSources()
@@ -524,6 +537,7 @@ public actor CaptureCoordinator {
         guard generation == token && active else { return }
         do {
             try await audio.detect(signal)
+            await callWindow.invalidateBlankWindowCache()
             let health = await audio.health
             let inExternalCall = environment.hasExternalCall()
             let inLiveCall = (health.meetingID != nil) || inExternalCall
