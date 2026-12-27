@@ -24,6 +24,12 @@ public struct RecalldPaths: Sendable {
     /// Written by the app only. Lives in the archive folder, so every home has its own.
     public var settings: URL { home.appending(path: "settings.json") }
     public var spotlightSentinel: URL { home.appending(path: "recalld-spotlight-sentinel.txt") }
+    /// Optional neural embedding packs live strictly outside `LocalModels.folders` so
+    /// `recalld doctor` and core OCR/ASR provisioning remain healthy without them.
+    public var neuralModels: URL {
+        home.appending(path: "models", directoryHint: .isDirectory)
+            .appending(path: "neural", directoryHint: .isDirectory)
+    }
 
     public init(home: URL) { self.home = home }
     public static func resolve(
@@ -138,6 +144,7 @@ public struct DatabaseStore: Sendable {
         migrator.registerMigration("v7") { try $0.execute(sql: Schema.v7) }
         migrator.registerMigration("v8") { try $0.execute(sql: Schema.v8) }
         migrator.registerMigration("v8_semantic_retention") { try $0.execute(sql: Schema.v8SemanticRetention) }
+        migrator.registerMigration("v9") { try $0.execute(sql: Schema.v9) }
         return migrator
     }
 }

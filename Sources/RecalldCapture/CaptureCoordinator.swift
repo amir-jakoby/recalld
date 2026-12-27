@@ -2,6 +2,11 @@ import Foundation
 import GRDB
 import RecalldCore
 import RecalldMedia
+import Synchronization
+
+private final class NeuralAllowBox: Sendable {
+    let state = Mutex<(locked: Bool, displayAsleep: Bool)>((false, false))
+}
 
 /// The app's single capture owner. The lifecycle gate keeps asynchronous
 /// stop/restart transitions atomic with respect to new frames. Audio drains
@@ -20,6 +25,9 @@ public actor CaptureCoordinator {
     private let ocr: any ScreenTextExtracting
     private let transcriber: any MeetingTranscribing
     private let indexer: ArchiveIndexer
+    private let neuralIndexer: NeuralIndexer?
+    private let neuralIdleThreshold: TimeInterval
+    private let neuralAllowState = NeuralAllowBox()
     private let gaps: CaptureGaps
     private let gate = OperationGate()
     private var runtime: CaptureRuntime?
@@ -52,6 +60,7 @@ public actor CaptureCoordinator {
     private var hebrewApps: Set<String> = []
     private var indexWhilePaused = false
     private var autoTranscribeDuringCalls = true
+    private var neuralIndexingEnabled = false
     private struct PrivateWindowKey: Hashable {
         let pid: pid_t
         let windowID: Int
@@ -89,7 +98,9 @@ public actor CaptureCoordinator {
         meetingGraceWindow: Duration = .zero,
         videoWriter: HEVCChunkWriter? = nil, audioWriter: AudioChunkWriter? = nil,
         picturePace: Duration = .zero, pictureStartDelay: Duration = .zero, audioStartDelay: Duration = .zero,
-        deduplicatePictures: Bool = false, adaptivePacing: Bool = false
+        deduplicatePictures: Bool = false, adaptivePacing: Bool = false,
+        neuralBackend: (any NeuralEmbeddingBackend)? = nil,
+        neuralPolicy: NeuralIndexingPolicy = NeuralIndexingPolicy()
     ) {
         self.store = store
         self.environment = environment
@@ -108,6 +119,20 @@ public actor CaptureCoordinator {
             picturePace: picturePace, pictureStartDelay: pictureStartDelay, audioStartDelay: audioStartDelay,
             deduplicatePictures: deduplicatePictures, adaptivePacing: adaptivePacing)
         self.indexer = indexer
+        self.neuralIdleThreshold = neuralPolicy.idleThresholdSeconds
+        if let neuralBackend {
+            let allowState = neuralAllowState
+            self.neuralIndexer = NeuralIndexer(
+                store: store, backend: neuralBackend, policy: neuralPolicy,
+                shouldContinue: { [environment] in
+                    let state = allowState.state.withLock { $0 }
+                    return environment.isOnACPower()
+                        && (state.locked || state.displayAsleep
+                            || environment.userIdleSeconds() >= neuralPolicy.idleThresholdSeconds)
+                })
+        } else {
+            self.neuralIndexer = nil
+        }
         self.audio = MeetingRecorder(
             store: store, clock: environment,
             writer: audioWriter ?? AudioChunkWriter(store: store), indexer: indexer, system: system, microphone: mic,
@@ -182,6 +207,14 @@ public actor CaptureCoordinator {
         if runtime != nil { try await evaluate() }
     }
 
+    public func setNeuralIndexingEnabled(_ enabled: Bool) async throws {
+        await gate.enter()
+        defer { gate.leave() }
+        guard neuralIndexingEnabled != enabled else { return }
+        neuralIndexingEnabled = enabled
+        if runtime != nil { try await evaluate() }
+    }
+
     /// New models on disk. What waited for them is read now instead of at the next heartbeat.
     public func modelsInstalled() async {
         await indexer.schedulePictures()
@@ -229,9 +262,11 @@ public actor CaptureCoordinator {
         await lifecycle.stop()
         indexingActive = false
         await indexer.setEnabled(false)
+        await neuralIndexer?.setEnabled(false)
         await suspendSources()
         try await audio.setManual(false)
         await indexer.waitUntilIdle()
+        await neuralIndexer?.waitUntilIdle()
         _ = await maintenance?.value
         maintenance = nil
         lastRetentionNS = nil
@@ -323,7 +358,10 @@ public actor CaptureCoordinator {
         ax.cancel()
         await handle(event, token: session)
     }
-    func waitForIndexing() async { await indexer.waitUntilIdle() }
+    func waitForIndexing() async {
+        await indexer.waitUntilIdle()
+        await neuralIndexer?.waitUntilIdle()
+    }
 
     private func evaluate() async throws {
         guard let runtime else { return }
@@ -385,6 +423,22 @@ public actor CaptureCoordinator {
         let picturesEnabled = canIndex && !inLiveCall
         indexingActive = canIndex
         await indexer.setEnabled(audioEnabled, pictures: picturesEnabled)
+
+        // Idle-on-AC neural indexing is explicitly decoupled from `displayAsleep`/`isLocked`
+        // so an unattended Mac plugged into AC can backfill neural windows while respecting
+        // full system sleep, disk, thermal, low-power, live-call, and user-activity guards.
+        let neuralReasonAllowed =
+            reason == nil || reason == "locked" || (reason == "sleep" && displayAsleep && !sleeping)
+            || (reason == "user_paused" && indexWhilePaused)
+        let neuralIdle = isLocked || displayAsleep || conditions.userIdleSeconds >= neuralIdleThreshold
+        neuralAllowState.state.withLock { $0 = (locked: isLocked, displayAsleep: displayAsleep) }
+        let canNeuralIndex =
+            neuralIndexingEnabled && onAC && !conditions.lowPowerMode
+            && (conditions.thermalState == .nominal || conditions.thermalState == .fair)
+            && !sleeping && conditions.pauseReason == nil && !inLiveCall
+            && neuralReasonAllowed && neuralIdle
+        await neuralIndexer?.setEnabled(canNeuralIndex)
+        if canNeuralIndex { await neuralIndexer?.schedule() }
 
         if reason == nil {
             let next: CaptureExclusions

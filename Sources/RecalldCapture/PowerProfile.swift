@@ -57,10 +57,16 @@ public protocol CaptureEnvironment: RecalldCore.Clock {
     /// Lightweight probe used by callers that only need external-call state without
     /// querying disk capacity, IOKit battery, or display session dictionaries.
     func hasExternalCall() -> Bool
+    /// Lightweight probe used by idle-on-AC background workers to abort immediately
+    /// when external power is removed or the user resumes typing/pointing.
+    func isOnACPower() -> Bool
+    func userIdleSeconds() -> TimeInterval
 }
 
 extension CaptureEnvironment {
     public func hasExternalCall() -> Bool { conditions().inExternalCall }
+    public func isOnACPower() -> Bool { conditions().batteryPercent == nil }
+    public func userIdleSeconds() -> TimeInterval { conditions().userIdleSeconds }
 }
 
 public struct MacCaptureEnvironment: CaptureEnvironment {
@@ -134,6 +140,17 @@ public struct MacCaptureEnvironment: CaptureEnvironment {
         Self.hasActiveExternalCall()
     }
 
+    public func isOnACPower() -> Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+            let source = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue()
+        else { return true }
+        return (source as String) != kIOPSBatteryPowerValue
+    }
+
+    public func userIdleSeconds() -> TimeInterval {
+        AXLiteAdapter.idleSeconds
+    }
+
     public func conditions() -> CaptureConditions {
         let free = Self.availableDiskBytes(at: paths.home)
         return CaptureConditions(
@@ -154,11 +171,20 @@ public protocol CaptureLifecycleObserving: Sendable {
     func stop() async
 }
 
+private final class PowerCallbackBox: Sendable {
+    let continuation: AsyncStream<CaptureLifecycleEvent>.Continuation
+    init(continuation: AsyncStream<CaptureLifecycleEvent>.Continuation) {
+        self.continuation = continuation
+    }
+}
+
 /// Observations outlive a stopped SCStream, so wake and unlock can re-arm it.
 @MainActor
 public final class MacCaptureLifecycle: CaptureLifecycleObserving {
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var continuation: AsyncStream<CaptureLifecycleEvent>.Continuation?
+    private var powerRunLoopSource: CFRunLoopSource?
+    private var powerContext: Unmanaged<PowerCallbackBox>?
     public nonisolated init() {}
 
     public func events() -> AsyncStream<CaptureLifecycleEvent> {
@@ -184,12 +210,38 @@ public final class MacCaptureLifecycle: CaptureLifecycleObserving {
         let distributed = DistributedNotificationCenter.default()
         observe(distributed, Notification.Name("com.apple.screenIsLocked"), .lock)
         observe(distributed, Notification.Name("com.apple.screenIsUnlocked"), .unlock)
+
+        // Register an immediate IOKit power-source run-loop callback so AC unplug emits
+        // `.powerChanged` instantaneously instead of waiting for the 5-second coordinator timer.
+        let box = PowerCallbackBox(continuation: pair.continuation)
+        let unmanaged = Unmanaged.passRetained(box)
+        let callback: IOPowerSourceCallbackType = { context in
+            guard let context else { return }
+            let holder = Unmanaged<PowerCallbackBox>.fromOpaque(context).takeUnretainedValue()
+            holder.continuation.yield(.powerChanged)
+        }
+        if let source = IOPSNotificationCreateRunLoopSource(callback, unmanaged.toOpaque())?.takeRetainedValue() {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+            powerRunLoopSource = source
+            powerContext = unmanaged
+        } else {
+            unmanaged.release()
+        }
         return pair.stream
     }
 
     public func stop() {
         for (center, token) in observers { center.removeObserver(token) }
         observers.removeAll()
+        if let source = powerRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .defaultMode)
+            CFRunLoopSourceInvalidate(source)
+            powerRunLoopSource = nil
+        }
+        if let ctx = powerContext {
+            ctx.release()
+            powerContext = nil
+        }
         continuation?.finish()
         continuation = nil
     }

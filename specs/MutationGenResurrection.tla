@@ -5,7 +5,7 @@ VARIABLE s
 \* Two frame IDs (victim 1, survivor 2) and one intersecting audio segment
 \* (3, replaced by fresh slice 4). ArchiveIndexer, get_screenshot and
 \* clipboard reads retain their mutation_gen across asynchronous work.
-Writers == {"OCR", "ASR", "Diarization"}
+Writers == {"OCR", "ASR", "Diarization", "Neural"}
 Readers == {"Screenshot", "Clipboard"}
 Lanes == Writers \cup Readers
 Empty == [state |-> "idle", id |-> 0, readGen |-> 0, endGen |-> 0]
@@ -71,6 +71,7 @@ ASSUME LET a == [Initial EXCEPT !.frames = {2}, !.audio = 4, !.gen = 1]
        IN  /\ Rejects(FreshIDs, [a EXCEPT !.audio = 3], "reused audio")
            /\ Rejects(NoResurrection, [a EXCEPT !.jobs["OCR"] = stale], "late OCR")
            /\ Rejects(NoResurrection, [a EXCEPT !.jobs["ASR"] = [stale EXCEPT !.id = 3]], "old ASR")
+           /\ Rejects(NoResurrection, [a EXCEPT !.jobs["Neural"] = stale], "late Neural")
            /\ Rejects(NoStaleFailure,
                        [a EXCEPT !.jobs["OCR"] = [stale EXCEPT !.state = "failed"]], "stale failure")
            /\ \A w \in Readers :

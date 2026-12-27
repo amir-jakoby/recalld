@@ -181,8 +181,9 @@ public struct RetentionWorker: Sendable {
                 }) == 2000 {}
             }
         }
-        // Resumable defense-in-depth cleanup for any orphaned semantic_vectors rows.
+        // Resumable defense-in-depth cleanup for any orphaned semantic_vectors or neural_windows rows.
         while try store.pool.write({ try Self.sweepOrphanSemanticVectorsBatch($0) }) == 2000 {}
+        while try store.pool.write({ try Self.sweepOrphanNeuralWindowsBatch($0) }) == 2000 {}
         return policy
     }
 
@@ -220,6 +221,38 @@ public struct RetentionWorker: Sendable {
                 )
                 """)
         return db.changesCount
+    }
+
+    /// Deletes up to 2,000 orphaned `neural_windows` rows whose source evidence no longer exists.
+    @discardableResult
+    static func sweepOrphanNeuralWindowsBatch(_ db: Database) throws -> Int {
+        guard try db.tableExists("neural_windows") else { return 0 }
+        let victims = try Row.fetchAll(
+            db,
+            sql: """
+                SELECT w.generation, w.item_kind, w.item_id, w.ordinal FROM neural_windows w WHERE
+                    (w.item_kind='frame' AND NOT EXISTS (
+                        SELECT 1 FROM text_observations o JOIN frames f ON f.id=o.frame_id WHERE f.id=w.item_id
+                    ))
+                    OR (w.item_kind='transcript' AND NOT EXISTS (
+                        SELECT 1 FROM transcript_chunks t WHERE t.id=w.item_id AND t.is_final=1
+                    ))
+                    OR (w.item_kind='brief' AND NOT EXISTS (
+                        SELECT 1 FROM meeting_briefs b JOIN meetings m ON m.id=b.meeting_id
+                        WHERE b.meeting_id=w.item_id AND m.brief_status='done'
+                    ))
+                LIMIT 2000
+                """)
+        guard !victims.isEmpty else { return 0 }
+        for row in victims {
+            try db.execute(
+                sql: "DELETE FROM neural_windows WHERE generation=? AND item_kind=? AND item_id=? AND ordinal=?",
+                arguments: [
+                    row["generation"] as String, row["item_kind"] as String,
+                    row["item_id"] as Int64, row["ordinal"] as Int,
+                ])
+        }
+        return victims.count
     }
 
     private func batch(_ sql: String, _ args: StatementArguments) throws {
