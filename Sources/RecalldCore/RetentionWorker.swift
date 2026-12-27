@@ -126,18 +126,100 @@ public struct RetentionWorker: Sendable {
                 }),
                 (1...3_650_000).contains(days)
             else { continue }
-            try batch(
-                "DELETE FROM \(table) WHERE id IN (SELECT id FROM \(table) WHERE \(time) < ? LIMIT 2000)",
-                [now - days * 86_400_000])
+            let cutoff = now - days * 86_400_000
             if tier == "text" {
+                while try store.pool.write({ db in
+                    // Invalidate overlapping meeting briefs (including open meetings with NULL ended_at_ms)
+                    // atomically inside the same batch transaction before deleting expired text observations.
+                    let victimIDs = try Int64.fetchAll(
+                        db,
+                        sql: "SELECT id FROM text_observations WHERE captured_at_ms < ? LIMIT 2000",
+                        arguments: [cutoff])
+                    guard !victimIDs.isEmpty else { return 0 }
+                    let placeholders = victimIDs.map { _ in "?" }.joined(separator: ",")
+                    let affectedMeetings = try Int64.fetchAll(
+                        db,
+                        sql: """
+                            SELECT DISTINCT m.id FROM meetings m
+                            WHERE EXISTS (
+                                SELECT 1 FROM text_observations o
+                                JOIN frames r ON r.id = o.frame_id
+                                WHERE o.id IN (\(placeholders))
+                                  AND r.captured_at_ms BETWEEN m.started_at_ms AND coalesce(m.ended_at_ms, ?)
+                            )
+                            """, arguments: StatementArguments(victimIDs) + [now])
+                    try Self.invalidateMeetingBriefs(db, meetingIDs: affectedMeetings)
+                    try db.execute(
+                        sql: "DELETE FROM text_observations WHERE id IN (\(placeholders))",
+                        arguments: StatementArguments(victimIDs))
+                    return victimIDs.count
+                }) == 2000 {}
                 try batch(
                     """
                     DELETE FROM text_contents WHERE id IN (SELECT id FROM text_contents WHERE id NOT IN
                     (SELECT text_content_id FROM text_observations) LIMIT 2000)
                     """, [])
+            } else {
+                while try store.pool.write({ db in
+                    let victimIDs = try Int64.fetchAll(
+                        db,
+                        sql: "SELECT id FROM \(table) WHERE \(time) < ? LIMIT 2000",
+                        arguments: [cutoff])
+                    guard !victimIDs.isEmpty else { return 0 }
+                    let placeholders = victimIDs.map { _ in "?" }.joined(separator: ",")
+                    let affectedMeetings = try Int64.fetchAll(
+                        db,
+                        sql: """
+                            SELECT DISTINCT meeting_id FROM transcript_chunks
+                            WHERE id IN (\(placeholders)) AND meeting_id IS NOT NULL
+                            """, arguments: StatementArguments(victimIDs))
+                    try Self.invalidateMeetingBriefs(db, meetingIDs: affectedMeetings)
+                    try db.execute(
+                        sql: "DELETE FROM \(table) WHERE id IN (\(placeholders))",
+                        arguments: StatementArguments(victimIDs))
+                    return victimIDs.count
+                }) == 2000 {}
             }
         }
+        // Resumable defense-in-depth cleanup for any orphaned semantic_vectors rows.
+        while try store.pool.write({ try Self.sweepOrphanSemanticVectorsBatch($0) }) == 2000 {}
         return policy
+    }
+
+    /// Deletes cached `meeting_briefs` rows (triggering `sv_brief_ad`) and resets completed
+    /// meetings back to `'pending'` so neither `get_meeting_brief` nor `semantic_search`
+    /// can serve stale summaries referencing expired screen or transcript text.
+    static func invalidateMeetingBriefs(_ db: Database, meetingIDs: [Int64]) throws {
+        guard !meetingIDs.isEmpty else { return }
+        let placeholders = meetingIDs.map { _ in "?" }.joined(separator: ",")
+        let args = StatementArguments(meetingIDs)
+        try db.execute(sql: "DELETE FROM meeting_briefs WHERE meeting_id IN (\(placeholders))", arguments: args)
+        try db.execute(
+            sql: "UPDATE meetings SET brief_status='pending' WHERE id IN (\(placeholders)) AND brief_status='done'",
+            arguments: args)
+    }
+
+    /// Deletes up to 2,000 orphaned `semantic_vectors` rows whose source evidence no longer exists.
+    @discardableResult
+    static func sweepOrphanSemanticVectorsBatch(_ db: Database) throws -> Int {
+        try db.execute(
+            sql: """
+                DELETE FROM semantic_vectors WHERE id IN (
+                    SELECT v.id FROM semantic_vectors v WHERE
+                        (v.item_kind='frame' AND NOT EXISTS (
+                            SELECT 1 FROM text_observations o JOIN frames f ON f.id=o.frame_id WHERE f.id=v.item_id
+                        ))
+                        OR (v.item_kind='transcript' AND NOT EXISTS (
+                            SELECT 1 FROM transcript_chunks t WHERE t.id=v.item_id AND t.is_final=1
+                        ))
+                        OR (v.item_kind='brief' AND NOT EXISTS (
+                            SELECT 1 FROM meeting_briefs b JOIN meetings m ON m.id=b.meeting_id
+                            WHERE b.meeting_id=v.item_id AND m.brief_status='done'
+                        ))
+                    LIMIT 2000
+                )
+                """)
+        return db.changesCount
     }
 
     private func batch(_ sql: String, _ args: StatementArguments) throws {

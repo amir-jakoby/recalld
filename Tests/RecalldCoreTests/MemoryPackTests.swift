@@ -349,4 +349,178 @@ struct MemoryPackTests {
         #expect(excerpts.contains { $0.contains("Using Significant Energy") })
         #expect(excerpts.contains { $0.contains("והסוללה") })
     }
+
+    @Test func semanticVectorsRetentionTriggersBriefInvalidationAndLiveSourceChecks() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("recalld-sv-ret-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try DatabaseStore(RecalldPaths(home: dir), readOnly: false)
+        let now: Int64 = 1_800_000_000_000
+        let oldTime = now - 10 * 86_400_000
+        var closedMeetingID: Int64 = 0
+        var openMeetingID: Int64 = 0
+        var oldFrameID: Int64 = 0
+        var freshFrameID: Int64 = 0
+
+        try store.pool.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO displays(display_uuid,cg_display_id,pixel_width,pixel_height,scale_factor,last_seen_ms)
+                    VALUES('d1',1,1280,800,2,?)
+                    """, arguments: [now])
+            let disp = db.lastInsertedRowID
+
+            func seedFrame(timeMS: Int64, text: String) throws -> Int64 {
+                var cursor = SegmentCursor()
+                let f = Frame(
+                    timeMS: timeMS, monotonicNS: 1000,
+                    display: Display(uuid: "d1", width: 1280, height: 800, scale: 2),
+                    bundle: "com.apple.Terminal", app: "Terminal", title: "Work")
+                let segID = try cursor.record(db, frame: f)
+                try db.execute(
+                    sql: """
+                        INSERT INTO frames(captured_at_ms,monotonic_ns,segment_id,display_id,media_chunk_id,
+                            frame_index,pts_ns,is_keyframe,preceding_sync_idx,pixel_width,pixel_height,scale_factor,ocr_status)
+                        VALUES(?,1000,?,?,NULL,0,0,1,0,1280,800,2,'done')
+                        """, arguments: [timeMS, segID, disp])
+                let fid = db.lastInsertedRowID
+                try ArchiveIngest.publish(db, frameID: fid, observation: Observation(.visionOCR, text))
+                try db.execute(
+                    sql: """
+                        INSERT INTO semantic_vectors(item_kind,item_id,captured_at_ms,model,dim,vector_blob,snippet)
+                        VALUES('frame',?,?,?,?,?,?)
+                        """,
+                    arguments: [
+                        fid, timeMS, CrossLingualEmbedder.modelID, CrossLingualEmbedder.dimension,
+                        SemanticVectorCodec.encode(CrossLingualEmbedder.embed(text)), text,
+                    ])
+                return fid
+            }
+
+            oldFrameID = try seedFrame(timeMS: oldTime, text: "secret expired postgres migration deadline")
+            freshFrameID = try seedFrame(timeMS: now - 60_000, text: "active postgres migration status")
+
+            // Closed meeting with expired transcript chunk + saved brief + brief semantic vector.
+            try db.execute(
+                sql:
+                    "INSERT INTO meetings(started_at_ms,ended_at_ms,title,source_bundle_id,brief_status) VALUES(?,?,'Old Sync','us.zoom.xos','done')",
+                arguments: [oldTime - 10_000, oldTime + 10_000])
+            closedMeetingID = db.lastInsertedRowID
+            let oldChunkSeq = try ArchiveIngest.nextSequence(db)
+            try db.execute(
+                sql: """
+                    INSERT INTO transcript_chunks(meeting_id,audio_segment_id,audio_offset_ms,started_at_ms,ended_at_ms,
+                        published_seq,channel,speaker_label,language,engine,text)
+                    VALUES(?,NULL,0,?,?,?,'mic','me','en','whisperkit','secret expired postgres discussion')
+                    """, arguments: [closedMeetingID, oldTime, oldTime + 5_000, oldChunkSeq])
+            let oldChunkID = db.lastInsertedRowID
+            try db.execute(
+                sql: """
+                    INSERT INTO semantic_vectors(item_kind,item_id,captured_at_ms,model,dim,vector_blob,snippet)
+                    VALUES('transcript',?,?,?,?,?,?)
+                    """,
+                arguments: [
+                    oldChunkID, oldTime, CrossLingualEmbedder.modelID, CrossLingualEmbedder.dimension,
+                    SemanticVectorCodec.encode(CrossLingualEmbedder.embed("secret expired postgres discussion")),
+                    "secret expired postgres discussion",
+                ])
+            try db.execute(
+                sql: """
+                    INSERT INTO meeting_briefs(meeting_id,summary,decisions_json,action_items_json,open_questions_json,links_and_refs_json,engine,generated_at_ms,source_chunk_count)
+                    VALUES(?,'secret expired brief summary','[]','[]','[]','[]','extractive',?,1)
+                    """, arguments: [closedMeetingID, oldTime])
+            try db.execute(
+                sql: """
+                    INSERT INTO semantic_vectors(item_kind,item_id,captured_at_ms,model,dim,vector_blob,snippet)
+                    VALUES('brief',?,?,?,?,?,?)
+                    """,
+                arguments: [
+                    closedMeetingID, oldTime, CrossLingualEmbedder.modelID, CrossLingualEmbedder.dimension,
+                    SemanticVectorCodec.encode(CrossLingualEmbedder.embed("secret expired brief summary")),
+                    "secret expired brief summary",
+                ])
+
+            // Open meeting (ended_at_ms IS NULL) overlapping oldFrameID's timestamp.
+            try db.execute(
+                sql:
+                    "INSERT INTO meetings(started_at_ms,ended_at_ms,title,source_bundle_id,brief_status) VALUES(?,NULL,'Open Sync','us.zoom.xos','done')",
+                arguments: [oldTime - 5_000])
+            openMeetingID = db.lastInsertedRowID
+            try db.execute(
+                sql: """
+                    INSERT INTO meeting_briefs(meeting_id,summary,decisions_json,action_items_json,open_questions_json,links_and_refs_json,engine,generated_at_ms,source_chunk_count)
+                    VALUES(?,'open meeting stale summary','[]','[]','[]','[]','extractive',?,1)
+                    """, arguments: [openMeetingID, oldTime])
+            try db.execute(
+                sql: """
+                    INSERT INTO semantic_vectors(item_kind,item_id,captured_at_ms,model,dim,vector_blob,snippet)
+                    VALUES('brief',?,?,?,?,?,?)
+                    """,
+                arguments: [
+                    openMeetingID, oldTime, CrossLingualEmbedder.modelID, CrossLingualEmbedder.dimension,
+                    SemanticVectorCodec.encode(CrossLingualEmbedder.embed("open meeting stale summary")),
+                    "open meeting stale summary",
+                ])
+
+            // Also seed a synthetic orphan vector (simulating a pre-migration archive) to prove live-source guard.
+            try db.execute(
+                sql: """
+                    INSERT INTO semantic_vectors(item_kind,item_id,captured_at_ms,model,dim,vector_blob,snippet)
+                    VALUES('frame',999999,?,?,?,?,?)
+                    """,
+                arguments: [
+                    now - 1_000, CrossLingualEmbedder.modelID, CrossLingualEmbedder.dimension,
+                    SemanticVectorCodec.encode(CrossLingualEmbedder.embed("orphan postgres secret leak")),
+                    "orphan postgres secret leak",
+                ])
+
+            // Enable 7-day text & transcript retention.
+            try db.execute(
+                sql: "UPDATE retention_policies SET max_age_days=7, enabled=1 WHERE tier IN ('text','transcripts')")
+        }
+
+        // Before retention runs, live-source guard must ALREADY suppress the orphan vector.
+        let before = try SearchService(store: store).call(
+            .semanticSearch, ["query": .string("orphan postgres secret leak")])
+        let beforeSnippets = (before["items"]?.array ?? []).compactMap { $0.object?["excerpt"]?.string }
+        #expect(!beforeSnippets.contains { $0.contains("orphan postgres secret leak") })
+
+        // Run retention at `now`: expires oldFrameID, oldChunkID, invalidates both closed & open meeting briefs, and sweeps orphans.
+        try RetentionWorker(store: store).run(freeBytes: 100 * RetentionWorker.gib, now: now, recordDiskGap: false)
+
+        try store.pool.read { db in
+            // Only freshFrameID's vector should remain in semantic_vectors.
+            let remaining = try Row.fetchAll(db, sql: "SELECT item_kind, item_id FROM semantic_vectors ORDER BY id")
+            #expect(remaining.count == 1)
+            #expect(remaining.first?["item_kind"] == "frame")
+            #expect(remaining.first?["item_id"] == freshFrameID)
+            #expect(oldFrameID != freshFrameID)
+
+            // Both overlapping meeting briefs must be deleted and meetings reset to pending.
+            #expect(try Int.fetchOne(db, sql: "SELECT count(*) FROM meeting_briefs") == 0)
+            #expect(
+                try String.fetchOne(
+                    db, sql: "SELECT brief_status FROM meetings WHERE id=?", arguments: [closedMeetingID])
+                    == "pending")
+            #expect(
+                try String.fetchOne(db, sql: "SELECT brief_status FROM meetings WHERE id=?", arguments: [openMeetingID])
+                    == "pending")
+        }
+
+        // Unscoped semantic_search and get_meeting_brief must NOT return expired text.
+        let afterSem = try SearchService(store: store).call(
+            .semanticSearch, ["query": .string("secret expired postgres")])
+        let afterSnippets = (afterSem["items"]?.array ?? []).compactMap { $0.object?["excerpt"]?.string }
+        #expect(!afterSnippets.contains { $0.contains("secret expired") })
+
+        let briefResp = try SearchService(store: store).call(.meetingBrief, ["meeting_id": .int(closedMeetingID)])
+        let summary = briefResp["items"]?.array?.first?.object?["summary"]?.string ?? ""
+        #expect(!summary.contains("secret expired"))
+
+        // Verify UPDATE trigger invalidates semantic_vectors when observation body changes.
+        try store.pool.write { db in
+            try db.execute(
+                sql: "UPDATE text_observations SET body='updated body' WHERE frame_id=?", arguments: [freshFrameID])
+            #expect(try Int.fetchOne(db, sql: "SELECT count(*) FROM semantic_vectors") == 0)
+        }
+    }
 }
