@@ -18,9 +18,11 @@ public struct HelperSettings: Decodable, Sendable, Equatable {
     public var lastBackupAtMS: Int64?
     /// nil when the backup volume did not say.
     public var lastBackupEncrypted: Bool?
+    /// Opt-in local multilingual neural embeddings (default false; falls back to recalld-bilingual-v1).
+    public var neuralEmbeddingsEnabled = false
 
     private enum Key: String, CodingKey {
-        case auditLogRawQueries, auditRetentionDays, lastBackupAtMS, lastBackupEncrypted
+        case auditLogRawQueries, auditRetentionDays, lastBackupAtMS, lastBackupEncrypted, neuralEmbeddingsEnabled
     }
 
     public init() {}
@@ -31,6 +33,7 @@ public struct HelperSettings: Decodable, Sendable, Equatable {
             retentionDays: (try? values.decodeIfPresent(Int.self, forKey: .auditRetentionDays)) ?? 30)
         lastBackupAtMS = try? values.decodeIfPresent(Int64.self, forKey: .lastBackupAtMS)
         lastBackupEncrypted = try? values.decodeIfPresent(Bool.self, forKey: .lastBackupEncrypted)
+        neuralEmbeddingsEnabled = (try? values.decodeIfPresent(Bool.self, forKey: .neuralEmbeddingsEnabled)) ?? false
     }
 
     public static func load(_ paths: RecalldPaths) -> Self {

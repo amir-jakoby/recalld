@@ -24,6 +24,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// Opt-in. The helper stores only metadata about MCP calls unless this is on.
     public var auditLogRawQueries = false
     public var auditRetentionDays = 30
+    /// Opt-in idle-on-AC multilingual neural embeddings (default off; v1 remains fallback).
+    public var neuralEmbeddingsEnabled = false
     public var launchAtLogin = false
     /// A folder. nil until the user opts in to backups.
     public var backupDestinationPath: String?
@@ -52,6 +54,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         hebrewAppBundles = read(.hebrewAppBundles, hebrewAppBundles)
         auditLogRawQueries = read(.auditLogRawQueries, auditLogRawQueries)
         auditRetentionDays = read(.auditRetentionDays, auditRetentionDays)
+        neuralEmbeddingsEnabled = read(.neuralEmbeddingsEnabled, neuralEmbeddingsEnabled)
         launchAtLogin = read(.launchAtLogin, launchAtLogin)
         backupDestinationPath = read(.backupDestinationPath, backupDestinationPath)
         lastBackupAtMS = read(.lastBackupAtMS, lastBackupAtMS)

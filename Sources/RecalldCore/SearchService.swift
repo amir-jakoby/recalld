@@ -20,6 +20,7 @@ struct Snapshot: Codable {
     var rankedSegments: Set<Int64> = []
     var visualRank: Double?
     var audioRank: Double?
+    var neural_generation: String?
 
     static func open(_ db: Database, _ tool: ToolName, _ args: Object, _ scope: Scope) throws -> Self {
         var identity = args
@@ -148,18 +149,42 @@ struct Request {
     }
 }
 
+/// Optional query-time neural embedding provider injected by binaries that link `RecalldEmbed`,
+/// keeping `RecalldCore` strictly independent of model loaders and Accelerate inference.
+public struct NeuralQueryEmbedder: Sendable {
+    public let generation: String
+    public let dimension: Int
+    public let embedQuery: @Sendable (String) throws -> [Float]
+    public let dotProduct: @Sendable ([Float], Data) -> Float?
+
+    public init(
+        generation: String,
+        dimension: Int,
+        embedQuery: @escaping @Sendable (String) throws -> [Float],
+        dotProduct: @escaping @Sendable ([Float], Data) -> Float?
+    ) {
+        self.generation = generation
+        self.dimension = dimension
+        self.embedQuery = embedQuery
+        self.dotProduct = dotProduct
+    }
+}
+
 public struct SearchService: Sendable {
     public let store: DatabaseStore
     public let scope: Scope
     let media: (any MediaReader)?
     let clock: (any Clock)?
+    let neural: NeuralQueryEmbedder?
     public init(
-        store: DatabaseStore, scope: Scope = Scope(), media: (any MediaReader)? = nil, clock: (any Clock)? = nil
+        store: DatabaseStore, scope: Scope = Scope(), media: (any MediaReader)? = nil, clock: (any Clock)? = nil,
+        neural: NeuralQueryEmbedder? = nil
     ) {
         self.clock = clock
         self.store = store
         self.scope = scope
         self.media = media
+        self.neural = neural
     }
 
     public func call(_ tool: ToolName, _ input: Object = [:]) throws -> Object {

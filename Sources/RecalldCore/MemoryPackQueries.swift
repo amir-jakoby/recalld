@@ -602,6 +602,19 @@ extension SearchService {
     func semanticSearch(_ db: Database, _ request: Request, _ page: inout Page) throws {
         let query = (request.args["query"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { throw ArchiveError.invalid }
+
+        if request.args["cursor"] != nil {
+            if let pinnedGen = request.frozen.neural_generation {
+                guard let neural, neural.generation == pinnedGen else { throw ArchiveError.expired }
+                try runNeuralHybridSearch(db, request, &page, neural: neural, query: query, pinnedCursor: true)
+                return
+            }
+        } else if let neural {
+            if try runNeuralHybridSearch(db, request, &page, neural: neural, query: query, pinnedCursor: false) {
+                return
+            }
+        }
+
         let queryVec = CrossLingualEmbedder.embed(query)
         let queryAnalysis = CrossLingualEmbedder.analyze(query)
 
@@ -870,9 +883,9 @@ extension SearchService {
         }
     }
 
-    /// Defense-in-depth live-source validation for `semantic_vectors` rows so expired, unfinalized,
-    /// or orphaned vectors can never leak snippets even on read-only pre-migration archives.
-    private static func semanticSourceIsLive(
+    /// Defense-in-depth live-source validation for `semantic_vectors` and `neural_windows` rows so
+    /// expired, unfinalized, or orphaned vectors can never leak snippets even on pre-migration archives.
+    static func semanticSourceIsLive(
         _ db: Database, kind: String, id: Int64, snapshot: Snapshot
     ) throws -> Bool {
         switch kind {
