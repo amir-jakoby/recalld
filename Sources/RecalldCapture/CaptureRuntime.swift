@@ -15,11 +15,14 @@ public struct CaptureStatus: Sendable {
     public let audioSilent: Bool
     public let lastError: String?
     public let indexingActive: Bool
+    public let freeBytes: Int64?
+    public let freeBytesUpdatedAtNS: Int64?
 
     public init(
         profile: PowerProfile, pausedReason: String?, meetingID: Int64?, hardwareHEVC: Bool?, userIdle: Bool,
         audioSilent: Bool, lastError: String?, indexingActive: Bool = false, meetingBundle: String? = nil,
-        meetingTitle: String? = nil, meetingStartedAtMS: Int64? = nil, activeSpeaker: String? = nil
+        meetingTitle: String? = nil, meetingStartedAtMS: Int64? = nil, activeSpeaker: String? = nil,
+        freeBytes: Int64? = nil, freeBytesUpdatedAtNS: Int64? = nil
     ) {
         self.profile = profile
         self.pausedReason = pausedReason
@@ -33,6 +36,8 @@ public struct CaptureStatus: Sendable {
         self.audioSilent = audioSilent
         self.lastError = lastError
         self.indexingActive = indexingActive
+        self.freeBytes = freeBytes
+        self.freeBytesUpdatedAtNS = freeBytesUpdatedAtNS
     }
 }
 

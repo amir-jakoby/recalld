@@ -59,6 +59,8 @@ public actor CaptureCoordinator {
     private var excludePrivateBrowsing = true
     private var privateWindows: Set<PrivateWindowKey> = []
     private var indexingActive = false
+    private var lastFreeBytes: Int64?
+    private var lastFreeBytesNS: Int64?
 
     public init(store: DatabaseStore) {
         self.init(
@@ -207,7 +209,8 @@ public actor CaptureCoordinator {
             hardwareHEVC: await video.hardwareAvailable, userIdle: userIdle, audioSilent: health.silent,
             lastError: lastError ?? visualError ?? health.error ?? indexing, indexingActive: indexingActive,
             meetingBundle: health.meetingBundle, meetingTitle: health.meetingTitle,
-            meetingStartedAtMS: health.meetingStartedAtMS, activeSpeaker: health.activeSpeaker)
+            meetingStartedAtMS: health.meetingStartedAtMS, activeSpeaker: health.activeSpeaker,
+            freeBytes: lastFreeBytes, freeBytesUpdatedAtNS: lastFreeBytesNS)
     }
 
     public func stop() async throws {
@@ -284,12 +287,22 @@ public actor CaptureCoordinator {
         guard token == session && runtime != nil else { return }
         switch event {
         case .sleep: sleeping = true
-        case .wake: sleeping = false
+        case .wake:
+            sleeping = false
+            await callWindow.invalidateBlankWindowCache()
         case .lock: locked = true
-        case .unlock: locked = false
+        case .unlock:
+            locked = false
+            await callWindow.invalidateBlankWindowCache()
         case .displaySleep: displayAsleep = true
-        case .displayWake: displayAsleep = false
-        case .focusChanged, .displayChanged:
+        case .displayWake:
+            displayAsleep = false
+            await callWindow.invalidateBlankWindowCache()
+        case .focusChanged:
+            if active { await refreshVisual() }
+            return
+        case .displayChanged:
+            await callWindow.invalidateBlankWindowCache()
             if active { await refreshVisual() }
             return
         case .powerChanged: break
@@ -315,6 +328,8 @@ public actor CaptureCoordinator {
     private func evaluate() async throws {
         guard let runtime else { return }
         let conditions = environment.conditions()
+        lastFreeBytes = conditions.freeBytes < Int64.max ? conditions.freeBytes : nil
+        lastFreeBytesNS = environment.monotonicNS
         let now = environment.nowMS
         // Passive viewing can change the screen without any keyboard or mouse activity.
         // Only a lack of new pictures seals the movie. User idle is advisory.
@@ -377,7 +392,10 @@ public actor CaptureCoordinator {
                 await suspendSources()
                 throw error
             }
-            if next != exclusions { await suspendSources() }
+            if next != exclusions {
+                await suspendSources()
+                await callWindow.invalidateBlankWindowCache()
+            }
             exclusions = next
             if !active {
                 await resumeSources()
@@ -519,8 +537,9 @@ public actor CaptureCoordinator {
         guard generation == token && active else { return }
         do {
             try await audio.detect(signal)
+            await callWindow.invalidateBlankWindowCache()
             let health = await audio.health
-            let inExternalCall = environment.conditions().inExternalCall
+            let inExternalCall = environment.hasExternalCall()
             let inLiveCall = (health.meetingID != nil) || inExternalCall
             let audioEnabled = indexingActive && (!inLiveCall || autoTranscribeDuringCalls)
             let picturesEnabled = indexingActive && !inLiveCall

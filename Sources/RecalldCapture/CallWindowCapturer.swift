@@ -1,8 +1,10 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 import RecalldCore
 import ScreenCaptureKit
+import Synchronization
 
 public struct AvailableWindowInfo: Sendable, Equatable, Identifiable, Hashable {
     public let windowID: Int64
@@ -59,6 +61,7 @@ public protocol CallWindowCapturing: Sendable {
         targets: [WatchedWindowRecord], exclusions: CaptureExclusions
     ) async -> [BackgroundWindowSnapshot]
     func listAvailableWindows() async -> [AvailableWindowInfo]
+    func invalidateBlankWindowCache() async
     func reset() async
 }
 
@@ -70,6 +73,7 @@ extension CallWindowCapturing {
         targets: [WatchedWindowRecord], exclusions: CaptureExclusions
     ) async -> [BackgroundWindowSnapshot] { [] }
     public func listAvailableWindows() async -> [AvailableWindowInfo] { [] }
+    public func invalidateBlankWindowCache() async {}
 }
 
 public struct NoCallWindowCapturer: CallWindowCapturing {
@@ -98,52 +102,437 @@ public actor MacCallWindowCapturer: CallWindowCapturing {
         "cisco-systems.spark",
     ]
 
+    private final class ProcessCacheBox: Sendable {
+        let mutex = Mutex(ProcessBundleCache())
+    }
+
+    private final class StaleFlag: Sendable {
+        let dirty = Mutex(false)
+        func markStale() { dirty.withLock { $0 = true } }
+        func consume() -> Bool {
+            dirty.withLock { flag in
+                let was = flag
+                flag = false
+                return was
+            }
+        }
+    }
+
     private var lastFingerprint: VisualFingerprint?
     private var lastWindowID: Int64?
     private var lastCaptureTime: ContinuousClock.Instant?
     private var watchedFingerprints: [Int64: VisualFingerprint] = [:]
+    private let processCache = ProcessCacheBox()
+    private var blankCache = BlankWindowResolutionCache()
+    private let workspaceStale = StaleFlag()
+    private var workspaceObserversInstalled = false
 
     public init() {}
+
+    public func invalidateBlankWindowCache() {
+        blankCache.invalidateAll()
+    }
 
     public func reset() {
         lastFingerprint = nil
         lastWindowID = nil
         lastCaptureTime = nil
+        processCache.mutex.withLock { $0.invalidateAll() }
+        blankCache.invalidateAll()
+    }
+
+    private func ensureWorkspaceObservers() async {
+        guard !workspaceObserversInstalled else { return }
+        workspaceObserversInstalled = true
+        let flag = workspaceStale
+        await MainActor.run {
+            let center = NSWorkspace.shared.notificationCenter
+            for name in [
+                NSWorkspace.activeSpaceDidChangeNotification,
+                NSWorkspace.didLaunchApplicationNotification,
+                NSWorkspace.didTerminateApplicationNotification,
+            ] {
+                _ = center.addObserver(forName: name, object: nil, queue: nil) { _ in
+                    flag.markStale()
+                }
+            }
+        }
+    }
+
+    struct BlankWindowKey: Hashable, Sendable {
+        let windowID: CGWindowID
+        let ownerPID: pid_t
+        let startSec: UInt64
+        let startUsec: UInt64
+        let layer: Int
+        let width: Int
+        let height: Int
+        let isOnScreen: Bool
+        let canonicalBundle: String
+    }
+
+    enum ScanDecision: Equatable, Sendable {
+        case skipNoCandidates
+        case skipResolvedBlanks
+        case fullScan(blankKeys: [BlankWindowKey], isReconciliation: Bool, isShadowCheck: Bool)
+    }
+
+    /// Amendment A1 per-window blank-title resolution cache.
+    /// Keyed per window (never by global window order or unrelated focus) so active work benefits
+    /// equally with idle sessions. Never adds extra scans; triggers only mark entries stale and
+    /// reconciliation runs at most every 60 s on existing poll ticks.
+    struct BlankWindowResolutionCache: Sendable {
+        static let reconcileIntervalNS: Int64 = 60_000_000_000
+        private(set) var resolvedBlanks: Set<BlankWindowKey> = []
+        private(set) var disabledApps: Set<String> = []
+        private(set) var lastReconcileNS: Int64?
+
+        mutating func invalidateAll() {
+            resolvedBlanks.removeAll()
+            lastReconcileNS = nil
+        }
+
+        mutating func invalidateOwner(pid: pid_t) {
+            guard pid > 0, !resolvedBlanks.isEmpty else { return }
+            resolvedBlanks = resolvedBlanks.filter { $0.ownerPID != pid }
+        }
+
+        mutating func evaluate(
+            windows: [[String: Any]]?,
+            candidates: [pid_t: String],
+            tokensByPID: [pid_t: ProcessStartToken],
+            frontPID: pid_t,
+            nowNS: Int64,
+            cacheEnabled: Bool,
+            shadowEnabled: Bool
+        ) -> ScanDecision {
+            invalidateOwner(pid: frontPID)
+            guard let windows, !windows.isEmpty else {
+                return .fullScan(blankKeys: [], isReconciliation: false, isShadowCheck: false)
+            }
+            var blankKeys: [BlankWindowKey] = []
+            var forceFull = false
+
+            for info in windows {
+                guard let pid = info[kCGWindowOwnerPID as String] as? pid_t else {
+                    return .fullScan(blankKeys: [], isReconciliation: false, isShadowCheck: false)
+                }
+                guard let bundle = candidates[pid] else { continue }
+                let layerVal = info[kCGWindowLayer as String] as? Int
+                if let layerVal, layerVal != 0 { continue }
+                let bounds = info[kCGWindowBounds as String] as? [String: Any]
+                let widthVal = bounds?["Width"] as? Double
+                let heightVal = bounds?["Height"] as? Double
+                if let widthVal, let heightVal, widthVal < 320 || heightVal < 200 { continue }
+
+                guard let name = info[kCGWindowName as String] as? String else {
+                    return .fullScan(blankKeys: [], isReconciliation: false, isShadowCheck: false)
+                }
+                let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !title.isEmpty {
+                    if MacMeetingContextObserver.looksLikeMeetingWindow(title: title, bundle: bundle) {
+                        return .fullScan(blankKeys: [], isReconciliation: false, isShadowCheck: false)
+                    }
+                    continue
+                }
+                // Explicit blank title on an eligible candidate window.
+                if disabledApps.contains(bundle) {
+                    forceFull = true
+                    continue
+                }
+                let winNumber: CGWindowID? =
+                    (info[kCGWindowNumber as String] as? UInt32)
+                    ?? (info[kCGWindowNumber as String] as? Int).flatMap { $0 > 0 ? CGWindowID($0) : nil }
+                if let winNumber,
+                    let token = tokensByPID[pid],
+                    let layer = layerVal,
+                    let w = widthVal, let h = heightVal
+                {
+                    let isOnScreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
+                    blankKeys.append(
+                        BlankWindowKey(
+                            windowID: winNumber,
+                            ownerPID: pid,
+                            startSec: token.startSec,
+                            startUsec: token.startUsec,
+                            layer: layer,
+                            width: Int(w.rounded()),
+                            height: Int(h.rounded()),
+                            isOnScreen: isOnScreen,
+                            canonicalBundle: bundle))
+                } else {
+                    forceFull = true
+                }
+            }
+
+            if blankKeys.isEmpty && !forceFull {
+                return .skipNoCandidates
+            }
+            if !cacheEnabled || forceFull {
+                return .fullScan(blankKeys: blankKeys, isReconciliation: false, isShadowCheck: false)
+            }
+            let allResolved = blankKeys.allSatisfy { resolvedBlanks.contains($0) }
+            if !allResolved {
+                return .fullScan(blankKeys: blankKeys, isReconciliation: false, isShadowCheck: false)
+            }
+            if let last = lastReconcileNS, nowNS >= last, nowNS - last < Self.reconcileIntervalNS {
+                if shadowEnabled {
+                    return .fullScan(blankKeys: blankKeys, isReconciliation: false, isShadowCheck: true)
+                }
+                return .skipResolvedBlanks
+            }
+            return .fullScan(blankKeys: blankKeys, isReconciliation: true, isShadowCheck: false)
+        }
+
+        mutating func recordScanResult(
+            blankKeys: [BlankWindowKey],
+            sckTitlesByWindowID: [CGWindowID: String],
+            eligibleCandidateBundles: Set<String>,
+            wasReconciliation: Bool,
+            wasShadowCheck: Bool,
+            nowNS: Int64
+        ) {
+            lastReconcileNS = nowNS
+            if wasReconciliation || wasShadowCheck {
+                if !eligibleCandidateBundles.isEmpty {
+                    // Fail back automatically for any app where reconciliation/shadow discovered
+                    // a meeting window that the blank cache would have hidden.
+                    disabledApps.formUnion(eligibleCandidateBundles)
+                    resolvedBlanks = resolvedBlanks.filter { !disabledApps.contains($0.canonicalBundle) }
+                    EnergyCounters.shared.increment(\.meetingPollAutoFallbacks)
+                    if wasShadowCheck {
+                        EnergyCounters.shared.increment(\.meetingPollShadowMismatches)
+                    }
+                } else if wasShadowCheck {
+                    EnergyCounters.shared.increment(\.meetingPollShadowMatches)
+                }
+            }
+            // Keep cache strictly bounded to currently live SCK windows.
+            resolvedBlanks = resolvedBlanks.filter { sckTitlesByWindowID[$0.windowID] != nil }
+            for key in blankKeys where !disabledApps.contains(key.canonicalBundle) {
+                if let sckTitle = sckTitlesByWindowID[key.windowID],
+                    sckTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                {
+                    resolvedBlanks.insert(key)
+                }
+            }
+        }
+    }
+
+    struct ProcessStartToken: Hashable, Sendable {
+        let pid: pid_t
+        let startSec: UInt64
+        let startUsec: UInt64
+
+        static func current(pid: pid_t) -> ProcessStartToken? {
+            guard pid > 0 else { return nil }
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+            let returned = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+            guard returned == size, info.pbi_pid == UInt32(pid),
+                info.pbi_start_tvsec != 0 || info.pbi_start_tvusec != 0
+            else { return nil }
+            return ProcessStartToken(pid: pid, startSec: info.pbi_start_tvsec, startUsec: info.pbi_start_tvusec)
+        }
+    }
+
+    struct ProcessBundleCache: Sendable {
+        struct Entry: Equatable, Sendable {
+            let token: ProcessStartToken
+            let rawBundle: String
+            let canonicalLower: String
+        }
+
+        private var byPID: [pid_t: Entry] = [:]
+
+        mutating func invalidateAll() {
+            guard !byPID.isEmpty else { return }
+            EnergyCounters.shared.increment(\.processCacheInvalidations, by: Int64(byPID.count))
+            byPID.removeAll()
+        }
+
+        /// Caches verified `(pid, startTime) -> bundle` mappings for meeting-app discovery only.
+        /// Never used for privacy decisions. Falls back to uncached reads when identity is unavailable
+        /// or bundle ID is nil/empty.
+        mutating func resolve(
+            pid: pid_t,
+            token: ProcessStartToken?,
+            enabled: Bool,
+            readBundle: () -> String?
+        ) -> (raw: String, canonicalLower: String)? {
+            guard pid > 0 else { return nil }
+            if enabled, let token, let cached = byPID[pid] {
+                if cached.token == token {
+                    EnergyCounters.shared.increment(\.processCacheHits)
+                    return (cached.rawBundle, cached.canonicalLower)
+                }
+                byPID.removeValue(forKey: pid)
+                EnergyCounters.shared.increment(\.processCacheInvalidations)
+            }
+            EnergyCounters.shared.increment(\.processCacheMisses)
+            guard let raw = readBundle(), !raw.isEmpty else {
+                byPID.removeValue(forKey: pid)
+                return nil
+            }
+            let canonicalLower = MacMeetingContextObserver.canonicalAppBundle(for: raw).lowercased()
+            if enabled, let token {
+                byPID[pid] = Entry(token: token, rawBundle: raw, canonicalLower: canonicalLower)
+            }
+            return (raw, canonicalLower)
+        }
+
+        mutating func prune(livePIDs: Set<pid_t>) {
+            let before = byPID.count
+            byPID = byPID.filter { livePIDs.contains($0.key) }
+            let removed = before - byPID.count
+            if removed > 0 {
+                EnergyCounters.shared.increment(\.processCacheInvalidations, by: Int64(removed))
+            }
+        }
+    }
+
+    struct RunningAppProbe {
+        let pid: pid_t
+        let token: ProcessStartToken?
+        let readBundle: () -> String?
+        let isTerminated: () -> Bool
+    }
+
+    struct CandidateInventory: Equatable, Sendable {
+        let frontCanonical: String
+        let frontPID: pid_t
+        let bundles: Set<String>
+        let pidMap: [pid_t: String]
+        let tokensByPID: [pid_t: ProcessStartToken]
+    }
+
+    /// Pure candidate-collection core shared by live workspace polls and deterministic unit tests.
+    /// Applies dedicated/supported bundle filtering before checking `isTerminated` on matching apps only.
+    nonisolated static func collectCandidates(
+        frontBundle: String,
+        frontPID: pid_t,
+        apps: [RunningAppProbe],
+        cache: inout ProcessBundleCache,
+        cacheEnabled: Bool
+    ) -> CandidateInventory {
+        let frontCanon = MacMeetingContextObserver.canonicalAppBundle(for: frontBundle).lowercased()
+        var bundles: Set<String> = []
+        var pidMap: [pid_t: String] = [:]
+        var tokensByPID: [pid_t: ProcessStartToken] = [:]
+        var livePIDs: Set<pid_t> = []
+        livePIDs.reserveCapacity(apps.count)
+
+        for app in apps {
+            guard app.pid > 0 else { continue }
+            livePIDs.insert(app.pid)
+            guard
+                let resolved = cache.resolve(
+                    pid: app.pid, token: app.token, enabled: cacheEnabled, readBundle: app.readBundle)
+            else { continue }
+            let canon = resolved.canonicalLower
+            let qualifies: Bool
+            if !MacMeetingContextObserver.hasGeneralMeetingTitleMatcher(for: canon) {
+                qualifies = false
+            } else if Self.dedicatedMeetingBundles.contains(canon) {
+                qualifies = canon != frontCanon
+            } else if MacMeetingContextObserver.isSupportedCallApp(canon) {
+                // Browsers and Slack can have a meeting/huddle window in the background even
+                // while another window of the same app is frontmost.
+                qualifies = true
+            } else {
+                qualifies = false
+            }
+            guard qualifies else { continue }
+            // Late termination check: only inspect `isTerminated` on apps that actually matched.
+            guard !app.isTerminated() else { continue }
+            bundles.insert(canon)
+            pidMap[app.pid] = canon
+            if let token = app.token {
+                tokensByPID[app.pid] = token
+            }
+        }
+        if cacheEnabled {
+            cache.prune(livePIDs: livePIDs)
+        } else {
+            cache.invalidateAll()
+        }
+        return CandidateInventory(
+            frontCanonical: frontCanon, frontPID: frontPID, bundles: bundles, pidMap: pidMap, tokensByPID: tokensByPID)
     }
 
     public func captureAnyBackgroundMeetingWindow(
         exclusions: CaptureExclusions
     ) async -> BackgroundWindowSnapshot? {
         guard !Task.isCancelled else { return nil }
+        EnergyCounters.shared.increment(\.meetingPollTotal)
+        await ensureWorkspaceObservers()
+        if workspaceStale.consume() {
+            blankCache.invalidateAll()
+        }
+        let switches = EnergySwitches.current
+        let cacheEnabled = switches.processLookupCache
+        let blankCacheEnabled = switches.blankWindowCache
+        let blankShadowEnabled = switches.blankWindowShadow
+        let cacheBox = processCache
 
-        let (frontCanonical, candidateBundles, candidatePIDs): (String, Set<String>, [pid_t: String]) =
-            await MainActor.run {
-                let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-                let frontCanon = MacMeetingContextObserver.canonicalAppBundle(for: front).lowercased()
-                var bundles: Set<String> = []
-                var pidMap: [pid_t: String] = [:]
-                for app in NSWorkspace.shared.runningApplications where !app.isTerminated {
-                    guard let raw = app.bundleIdentifier, !raw.isEmpty else { continue }
-                    let canon = MacMeetingContextObserver.canonicalAppBundle(for: raw).lowercased()
-                    if Self.dedicatedMeetingBundles.contains(canon) {
-                        if canon != frontCanon {
-                            bundles.insert(canon)
-                            pidMap[app.processIdentifier] = canon
-                        }
-                    } else if MacMeetingContextObserver.isSupportedCallApp(canon) {
-                        // Browsers and Slack can have a meeting/huddle window in the background even
-                        // while another window of the same app is frontmost.
-                        bundles.insert(canon)
-                        pidMap[app.processIdentifier] = canon
-                    }
-                }
-                return (frontCanon, bundles, pidMap)
+        let inventory: CandidateInventory = await MainActor.run {
+            let frontApp = NSWorkspace.shared.frontmostApplication
+            let frontBundle = frontApp?.bundleIdentifier ?? ""
+            let frontPID = frontApp?.processIdentifier ?? 0
+            let running = NSWorkspace.shared.runningApplications
+            let probes = running.map { app in
+                let pid = app.processIdentifier
+                let token = (cacheEnabled || blankCacheEnabled) ? ProcessStartToken.current(pid: pid) : nil
+                return RunningAppProbe(
+                    pid: pid,
+                    token: token,
+                    readBundle: { app.bundleIdentifier },
+                    isTerminated: { app.isTerminated }
+                )
             }
-        guard !candidateBundles.isEmpty else { return nil }
+            return cacheBox.mutex.withLock { cache in
+                Self.collectCandidates(
+                    frontBundle: frontBundle, frontPID: frontPID, apps: probes, cache: &cache,
+                    cacheEnabled: cacheEnabled)
+            }
+        }
+        let frontCanonical = inventory.frontCanonical
+        let candidateBundles = inventory.bundles
+        let candidatePIDs = inventory.pidMap
+        guard !candidateBundles.isEmpty else {
+            EnergyCounters.shared.increment(\.meetingPollSkippedNoApps)
+            return nil
+        }
 
-        let windows = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID)
-        guard Self.needsWindowScan(windows as? [[String: Any]], candidates: candidatePIDs) else { return nil }
+        let nowNS = Int64(DispatchTime.now().uptimeNanoseconds)
+        let windows = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        let decision = blankCache.evaluate(
+            windows: windows,
+            candidates: candidatePIDs,
+            tokensByPID: inventory.tokensByPID,
+            frontPID: inventory.frontPID,
+            nowNS: nowNS,
+            cacheEnabled: blankCacheEnabled,
+            shadowEnabled: blankShadowEnabled)
 
+        let blankKeys: [BlankWindowKey]
+        let isReconciliation: Bool
+        let isShadowCheck: Bool
+        switch decision {
+        case .skipNoCandidates:
+            EnergyCounters.shared.increment(\.meetingPollSkippedCG)
+            return nil
+        case .skipResolvedBlanks:
+            EnergyCounters.shared.increment(\.meetingPollSkippedBlankCache)
+            return nil
+        case .fullScan(let keys, let reconcile, let shadow):
+            blankKeys = keys
+            isReconciliation = reconcile
+            isShadowCheck = shadow
+            if reconcile { EnergyCounters.shared.increment(\.meetingPollReconciliations) }
+        }
+
+        EnergyCounters.shared.increment(\.meetingPollSCKScans)
         guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         else { return nil }
 
@@ -174,6 +563,26 @@ public actor MacCallWindowCapturer: CallWindowCapturing {
                 return canon != frontCanonical
             }
             return true
+        }
+        if blankCacheEnabled {
+            var sckTitles: [CGWindowID: String] = [:]
+            sckTitles.reserveCapacity(content.windows.count)
+            for win in content.windows {
+                sckTitles[win.windowID] = win.title ?? ""
+            }
+            let eligibleBundles: Set<String> = Set(
+                candidates.compactMap { win in
+                    win.owningApplication.map {
+                        MacMeetingContextObserver.canonicalAppBundle(for: $0.bundleIdentifier).lowercased()
+                    }
+                })
+            blankCache.recordScanResult(
+                blankKeys: blankKeys,
+                sckTitlesByWindowID: sckTitles,
+                eligibleCandidateBundles: eligibleBundles,
+                wasReconciliation: isReconciliation,
+                wasShadowCheck: isShadowCheck,
+                nowNS: nowNS)
         }
         guard !candidates.isEmpty else { return nil }
 
@@ -273,6 +682,7 @@ public actor MacCallWindowCapturer: CallWindowCapturing {
             return nil
         }
 
+        EnergyCounters.shared.increment(\.inCallSCKScans)
         guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         else { return nil }
 

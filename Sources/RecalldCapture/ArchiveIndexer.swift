@@ -33,7 +33,17 @@ actor ArchiveIndexer {
         var fingerprint: VisualFingerprint?
     }
 
+    /// Selective single-frame anchor for G2 NV12 locality proofs (~1 frame max, allocated only
+    /// after an ordinary fuzzy skip and cleared on admission, disable, or segment switch).
+    private struct FuzzyAnchor {
+        let segmentID: Int64
+        let hebrew: Bool
+        let pixels: CVReadOnlyPixelBuffer
+        let fingerprint: VisualFingerprint
+    }
+
     private var segmentVisuals: [Int64: VisualBaseline] = [:]
+    private var fuzzyAnchor: FuzzyAnchor?
     private var appLumaLRU: [String: [(timeMS: Int64, grid: LumaGrid)]] = [:]
     private var windowHebrewState: [String: (lastProbeMS: Int64, confirmedHe: Bool)] = [:]
     private var parentObservations: [String: [TextSource: Observation]] = [:]
@@ -99,6 +109,7 @@ actor ArchiveIndexer {
             schedulePictures()
         } else if wasPictures && !forceDrainPictures {
             self.pictures?.cancel()
+            fuzzyAnchor = nil
             appLumaLRU.removeAll()
             windowHebrewState.removeAll()
             parentObservations.removeAll()
@@ -300,26 +311,29 @@ actor ArchiveIndexer {
         }
     }
 
+    private func hasMajorLiveLumaChange(live: LiveFrameRing.Snapshot, prior: LiveFrameRing.Snapshot?) -> Bool {
+        guard let prior, live.pixels.pixelFormatType == prior.pixels.pixelFormatType,
+            live.pixels.pixelFormatType.rawValue == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            let lhs = LumaGrid(pixelBuffer: live.pixels),
+            let rhs = LumaGrid(pixelBuffer: prior.pixels)
+        else { return false }
+        return lhs.diff(against: rhs).changedRatio > 0.25
+    }
+
     /// Only retain an ID for a new live segment. The first frame always needs OCR and drawing
     /// the full image just to produce a comparison that may never happen pins large providers.
     private func isDuplicateFrame(_ job: ImageJob, image: CGImage, live: LiveFrameRing.Snapshot?) -> Bool {
-        guard deduplicatePictures else { return false }
+        guard deduplicatePictures else {
+            fuzzyAnchor = nil
+            return false
+        }
         let segment = job.segmentID
         let hebrew = job.hints.needsHebrew
         var next = VisualBaseline(frameID: job.id, timeMS: job.capturedAtMS, hebrew: hebrew)
         let previous = segmentVisuals[segment]
         let prior = previous.flatMap { frames.snapshot(id: $0.frameID) }
         // Luma can admit a changed frame. It must never suppress OCR on its own.
-        let majorChange: Bool
-        if let live, let prior, live.pixels.pixelFormatType == prior.pixels.pixelFormatType,
-            live.pixels.pixelFormatType.rawValue == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-            let lhs = LumaGrid(pixelBuffer: live.pixels),
-            let rhs = LumaGrid(pixelBuffer: prior.pixels)
-        {
-            majorChange = lhs.diff(against: rhs).changedRatio > 0.25
-        } else {
-            majorChange = false
-        }
+        let majorChange = live.map { hasMajorLiveLumaChange(live: $0, prior: prior) } ?? false
         if live == nil || (previous != nil && !majorChange) {
             next.fingerprint = VisualFingerprint(image: image, segmentID: segment, hebrewHint: hebrew)
         }
@@ -336,10 +350,17 @@ actor ArchiveIndexer {
             if let baseline {
                 let ratio = baseline.changedRatio(against: current)
                 let dt = abs(job.capturedAtMS - previous.timeMS)
+                let isVideoApp = Self.videoCallBundles.contains(job.bundleID)
                 if baseline.matches(current) || (ratio < 0.015 && dt < 45_000)
-                    || (Self.videoCallBundles.contains(job.bundleID) && dt < 30_000 && ratio < 0.14)
+                    || (isVideoApp && dt < 30_000 && ratio < 0.14)
                 {
                     segmentVisuals[segment]?.fingerprint = baseline
+                    if let live, !isVideoApp, EnergySwitches.current.selectiveNV12Locality,
+                        NV12LocalityProof.isEligibleMemory420v(live.pixels)
+                    {
+                        fuzzyAnchor = FuzzyAnchor(
+                            segmentID: segment, hebrew: hebrew, pixels: live.pixels, fingerprint: current)
+                    }
                     return true
                 }
             }
@@ -350,6 +371,8 @@ actor ArchiveIndexer {
             segmentVisuals.removeValue(forKey: oldest)
         }
         segmentVisuals[segment] = next
+        // Clear selective anchor on admission so continuous scrolling pays zero locality overhead.
+        fuzzyAnchor = nil
         return false
     }
 
@@ -416,13 +439,60 @@ actor ArchiveIndexer {
                     let image: CGImage
                     let live = frames.snapshot(id: job.id)
                     if let live {
+                        EnergyCounters.shared.increment(\.nv12TicksTotal)
                         if deduplicatePictures, let previous = segmentVisuals[job.segmentID],
                             previous.hebrew == job.hints.needsHebrew, previous.frameID != job.id,
                             let prior = frames.snapshot(id: previous.frameID), live.pixels.sameImage(as: prior.pixels)
                         {
+                            EnergyCounters.shared.increment(\.nv12ExactSkips)
                             segmentVisuals[job.segmentID]?.frameID = job.id
                             skipped.append((job.id, job.hints.needsHebrew))
                             continue
+                        }
+                        let switches = EnergySwitches.current
+                        if deduplicatePictures, switches.selectiveNV12Locality,
+                            !Self.videoCallBundles.contains(job.bundleID),
+                            let previous = segmentVisuals[job.segmentID],
+                            previous.frameID != job.id,
+                            previous.hebrew == job.hints.needsHebrew,
+                            let baseline = previous.fingerprint,
+                            let anchor = fuzzyAnchor,
+                            anchor.segmentID == job.segmentID,
+                            anchor.hebrew == job.hints.needsHebrew
+                        {
+                            let prior = frames.snapshot(id: previous.frameID)
+                            if !hasMajorLiveLumaChange(live: live, prior: prior) {
+                                EnergyCounters.shared.increment(\.nv12LocalityAttempts)
+                                let verdict = NV12LocalityProof.proveDuplicate(
+                                    current: live.pixels,
+                                    anchorPixels: anchor.pixels,
+                                    anchorFingerprint: anchor.fingerprint,
+                                    baselineFingerprint: baseline,
+                                    ageMS: abs(job.capturedAtMS - previous.timeMS))
+                                switch verdict {
+                                case .provenStrict, .provenRatio:
+                                    EnergyCounters.shared.increment(
+                                        verdict == .provenStrict ? \.nv12LocalityProven3 : \.nv12LocalityProven9)
+                                    if !switches.selectiveNV12Shadow {
+                                        skipped.append((job.id, job.hints.needsHebrew))
+                                        continue
+                                    }
+                                    // Shadow mode: fall through to full RGB and compare outcomes.
+                                    let shadowImage = try autoreleasepool { try live.pixels.cgImage() }
+                                    let fullDuplicate = isDuplicateFrame(job, image: shadowImage, live: live)
+                                    EnergyCounters.shared.increment(
+                                        fullDuplicate ? \.nv12ShadowMatches : \.nv12ShadowMismatches)
+                                    if fullDuplicate {
+                                        skipped.append((job.id, job.hints.needsHebrew))
+                                    } else {
+                                        readyForOCR.append((job, shadowImage))
+                                        if readyForOCR.count >= maxConcurrentOCR { break }
+                                    }
+                                    continue
+                                case .fallback:
+                                    EnergyCounters.shared.increment(\.nv12LocalityFallbacks)
+                                }
+                            }
                         }
                         image = try autoreleasepool { try live.pixels.cgImage() }
                     } else {
@@ -1539,6 +1609,12 @@ struct VisualFingerprint: Sendable {
     let segmentID: Int64
     let hebrewHint: Bool
     let luma: [UInt8]
+
+    init(segmentID: Int64, hebrewHint: Bool, luma: [UInt8]) {
+        self.segmentID = segmentID
+        self.hebrewHint = hebrewHint
+        self.luma = luma
+    }
 
     init?(image: CGImage, segmentID: Int64, hebrewHint: Bool) {
         guard image.width >= 32, image.height >= 32 else { return nil }
