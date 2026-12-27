@@ -195,6 +195,9 @@ private final class WhisperWorker: Sendable {
             for await command in stream {
                 switch command {
                 case .release(let reply):
+                    if english != nil || hebrew != nil {
+                        EnergyCounters.shared.increment(\.asrReleaseQueueDrain)
+                    }
                     english = nil
                     hebrew = nil
                     reply.resume()
@@ -204,14 +207,21 @@ private final class WhisperWorker: Sendable {
                         switch mode {
                         case .en:
                             language = "en"
+                            if hebrew != nil {
+                                EnergyCounters.shared.increment(\.asrReleaseOppositeLanguage)
+                            }
                             hebrew = nil
                         case .he:
                             language = "he"
+                            if english != nil {
+                                EnergyCounters.shared.increment(\.asrReleaseOppositeLanguage)
+                            }
                             english = nil
                         case .auto:
                             if english == nil {
                                 english = try await Self.load(
                                     models.english, tokenizer: models.tokenizer, compute: compute)
+                                EnergyCounters.shared.increment(\.asrEnglishLoads)
                             }
                             guard let detector = english else { throw ModelError.inferenceFailed }
                             let detected = try await detector.detectLangauge(audioArray: samples).language
@@ -222,12 +232,14 @@ private final class WhisperWorker: Sendable {
                             if english == nil {
                                 english = try await Self.load(
                                     models.english, tokenizer: models.tokenizer, compute: compute)
+                                EnergyCounters.shared.increment(\.asrEnglishLoads)
                             }
                             guard let loaded = english else { throw ModelError.inferenceFailed }
                             engine = loaded
                         } else {
                             if hebrew == nil {
                                 hebrew = try await Self.load(models.hebrew, tokenizer: models.hebrew, compute: compute)
+                                EnergyCounters.shared.increment(\.asrHebrewLoads)
                             }
                             guard let loaded = hebrew else { throw ModelError.inferenceFailed }
                             engine = loaded

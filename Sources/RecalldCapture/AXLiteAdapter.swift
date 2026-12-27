@@ -112,7 +112,9 @@ public final class AXLiteAdapter: AXInspecting, Sendable {
     public func read(pid: pid_t) async -> AXSnapshot? {
         guard pid > 0, !Task.isCancelled else { return nil }
         let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
-        let budget = PrivateBrowsingDetector.isKnownBrowser(bundleID: bundleID) ? Self.browserBudgetNS : Self.budgetNS
+        let isBrowser = PrivateBrowsingDetector.isKnownBrowser(bundleID: bundleID)
+        EnergyCounters.shared.increment(isBrowser ? \.axBrowserReads : \.axNonBrowserReads)
+        let budget = isBrowser ? Self.browserBudgetNS : Self.budgetNS
         let request = Request(budgetNS: budget, bundleID: bundleID)
         active.withLock { current in
             current?.complete(nil)
