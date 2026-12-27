@@ -253,7 +253,8 @@ extension SearchService {
                     """, arguments: [startMS - 5000, endMS + 5000]) ?? 0
 
         let brief: MeetingBriefRecord
-        if let stored = try MeetingBriefRecord.fetch(from: db, meetingID: meetingID) {
+        let briefStatus: String = meeting["brief_status"] ?? "pending"
+        if briefStatus == "done", let stored = try MeetingBriefRecord.fetch(from: db, meetingID: meetingID) {
             brief = stored
         } else {
             let chunkRows = try Row.fetchAll(
@@ -750,6 +751,7 @@ extension SearchService {
             let score = CrossLingualEmbedder.hybridScore(
                 query: queryAnalysis, queryVec: queryVec, text: snippet, precomputedCosine: baseCos)
             guard score >= 0.20 else { continue }
+            guard try Self.semanticSourceIsLive(db, kind: kind, id: id, snapshot: request.frozen) else { continue }
             let t: Int64 = row["captured_at_ms"]
             coveredKeys.insert("\(kind):\(id)")
             let idKey = kind == "frame" ? "frame_id" : (kind == "brief" ? "meeting_id" : "chunk_id")
@@ -865,6 +867,43 @@ extension SearchService {
                         in: raw, primaryTerms: queryAnalysis.tokens, fallbackTerms: queryAnalysis.matchTerms))
             }
             if try !page.append(candidate.item, fields: ["excerpt", "title", "window_title", "url"]) { break }
+        }
+    }
+
+    /// Defense-in-depth live-source validation for `semantic_vectors` rows so expired, unfinalized,
+    /// or orphaned vectors can never leak snippets even on read-only pre-migration archives.
+    private static func semanticSourceIsLive(
+        _ db: Database, kind: String, id: Int64, snapshot: Snapshot
+    ) throws -> Bool {
+        switch kind {
+        case "frame":
+            guard id <= snapshot.max_capture_id else { return false }
+            return try Int.fetchOne(
+                db,
+                sql: """
+                    SELECT 1 FROM text_observations o
+                    JOIN frames f ON f.id = o.frame_id
+                    WHERE f.id = ? AND o.published_seq <= ? LIMIT 1
+                    """, arguments: [id, snapshot.max_published_seq]) != nil
+        case "transcript":
+            guard id <= snapshot.max_audio_id else { return false }
+            return try Int.fetchOne(
+                db,
+                sql: """
+                    SELECT 1 FROM transcript_chunks
+                    WHERE id = ? AND is_final = 1 AND published_seq <= ? LIMIT 1
+                    """, arguments: [id, snapshot.max_published_seq]) != nil
+        case "brief":
+            guard id <= snapshot.max_meeting_id else { return false }
+            return try Int.fetchOne(
+                db,
+                sql: """
+                    SELECT 1 FROM meeting_briefs b
+                    JOIN meetings m ON m.id = b.meeting_id
+                    WHERE b.meeting_id = ? AND m.brief_status = 'done' LIMIT 1
+                    """, arguments: [id]) != nil
+        default:
+            return false
         }
     }
 }

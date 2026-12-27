@@ -611,4 +611,33 @@ enum Schema {
         CREATE INDEX idx_display_time_segment ON frames(captured_at_ms DESC, id DESC, segment_id)
             WHERE capture_kind='display';
         """#
+
+    static let v8SemanticRetention = #"""
+
+        -- recalld Reference SQLite Schema (v8_semantic_retention, semantic_vectors lifecycle triggers)
+        CREATE TRIGGER sv_obs_ad AFTER DELETE ON text_observations BEGIN
+            DELETE FROM semantic_vectors WHERE item_kind='frame' AND item_id=OLD.frame_id;
+        END;
+        CREATE TRIGGER sv_frame_ad AFTER DELETE ON frames BEGIN
+            DELETE FROM semantic_vectors WHERE item_kind='frame' AND item_id=OLD.id;
+        END;
+        CREATE TRIGGER sv_chunk_ad AFTER DELETE ON transcript_chunks BEGIN
+            DELETE FROM semantic_vectors WHERE item_kind='transcript' AND item_id=OLD.id;
+        END;
+        CREATE TRIGGER sv_brief_ad AFTER DELETE ON meeting_briefs BEGIN
+            DELETE FROM semantic_vectors WHERE item_kind='brief' AND item_id=OLD.meeting_id;
+        END;
+        CREATE TRIGGER sv_meeting_ad AFTER DELETE ON meetings BEGIN
+            DELETE FROM semantic_vectors WHERE item_kind='brief' AND item_id=OLD.id;
+        END;
+        CREATE TRIGGER sv_obs_au AFTER UPDATE OF body, frame_id, published_seq ON text_observations BEGIN
+            DELETE FROM semantic_vectors WHERE item_kind='frame' AND item_id=OLD.frame_id;
+        END;
+        CREATE TRIGGER sv_chunk_au AFTER UPDATE OF text, is_final, meeting_id, published_seq ON transcript_chunks BEGIN
+            DELETE FROM semantic_vectors WHERE item_kind='transcript' AND item_id=OLD.id;
+        END;
+        CREATE TRIGGER sv_brief_au AFTER UPDATE OF summary, decisions_json, action_items_json, open_questions_json, links_and_refs_json ON meeting_briefs BEGIN
+            DELETE FROM semantic_vectors WHERE item_kind='brief' AND item_id=OLD.meeting_id;
+        END;
+        """#
 }
