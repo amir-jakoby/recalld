@@ -1,6 +1,7 @@
 import Foundation
 import GRDB
 import RecalldCore
+import RecalldEmbed
 import RecalldMedia
 import Synchronization
 
@@ -72,6 +73,12 @@ public actor CaptureCoordinator {
     private var lastFreeBytesNS: Int64?
 
     public init(store: DatabaseStore) {
+        let neuralBackend: (any NeuralEmbeddingBackend)? =
+            BekkoPackLoader.readManifest(in: store.paths.neuralModels).map { manifest in
+                BekkoNeuralBackend(
+                    packDirectory: store.paths.neuralModels, generation: manifest.generation,
+                    dimension: manifest.dimension)
+            }
         self.init(
             store: store, environment: MacCaptureEnvironment(paths: store.paths),
             lifecycle: MacCaptureLifecycle(), visual: VisualCaptureAdapter(), ax: AXLiteAdapter(),
@@ -84,7 +91,7 @@ public actor CaptureCoordinator {
             callWindowInterval: .seconds(6),
             meetingGraceWindow: .seconds(20),
             picturePace: .milliseconds(40), pictureStartDelay: .milliseconds(800), audioStartDelay: .seconds(4),
-            deduplicatePictures: true, adaptivePacing: true)
+            deduplicatePictures: true, adaptivePacing: true, neuralBackend: neuralBackend)
     }
 
     public init(

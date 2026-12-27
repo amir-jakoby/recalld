@@ -206,6 +206,19 @@ public enum BekkoPackLoader {
         return BekkoRuntime(manifest: manifest, tokenizer: tokenizer, encoder: encoder)
     }
 
+    /// Reads `manifest.json` without mapping weights so daemons can check for an installed opt-in pack lazily.
+    public static func readManifest(in directory: URL) -> BekkoPackManifest? {
+        try? loadManifest(in: directory, pinnedSHA256: nil).0
+    }
+
+    /// Opens a verified opt-in pack via receipt-checked `openFast`, returning `nil` cleanly when absent or unverified.
+    public static func discoverVerifiedPack(
+        in directory: URL, pinnedManifestSHA256: String? = nil, maxSequenceLength: Int = 128
+    ) -> BekkoRuntime? {
+        try? openFast(
+            in: directory, pinnedManifestSHA256: pinnedManifestSHA256, maxSequenceLength: maxSequenceLength)
+    }
+
     private static func loadManifest(
         in directory: URL, pinnedSHA256: String?
     ) throws(EmbedError) -> (BekkoPackManifest, String) {

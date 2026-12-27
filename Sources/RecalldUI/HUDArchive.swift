@@ -3,6 +3,7 @@ import Foundation
 import GRDB
 import ImageIO
 import RecalldCore
+import RecalldEmbed
 import RecalldMedia
 
 public enum MomentAnchor: Sendable, Equatable {
@@ -102,7 +103,19 @@ public struct HUDArchive: HUDDataSource {
 
     public init(store: DatabaseStore) {
         self.store = store
-        service = SearchService(store: store)
+        let neural: NeuralQueryEmbedder? =
+            if HelperSettings.load(store.paths).neuralEmbeddingsEnabled,
+                let runtime = BekkoPackLoader.discoverVerifiedPack(in: store.paths.neuralModels)
+            {
+                NeuralQueryEmbedder(
+                    generation: runtime.manifest.generation,
+                    dimension: runtime.manifest.dimension,
+                    embedQuery: { query in try runtime.embedText(query, tokenLimit: 64) },
+                    dotProduct: { queryVec, payload in QuantizedVectorCodec.dot(query: queryVec, payload: payload) })
+            } else {
+                nil
+            }
+        service = SearchService(store: store, neural: neural)
         liveOCR = HUDLiveOCRCache(paths: store.paths)
     }
 

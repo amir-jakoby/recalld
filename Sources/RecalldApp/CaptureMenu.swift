@@ -87,6 +87,7 @@ final class CaptureMenu: NSObject, ObservableObject {
                 try await capture.setIndexWhilePaused(saved.indexWhilePaused)
                 try await capture.setAutoTranscribeDuringCalls(saved.autoTranscribeDuringCalls)
                 try await capture.setExcludePrivateBrowsing(saved.excludePrivateBrowsing)
+                try await capture.setNeuralIndexingEnabled(saved.neuralEmbeddingsEnabled)
                 try await capture.prepare()
                 if saved.captureEnabled && saved.onboardingDismissed && CGPreflightScreenCaptureAccess() {
                     try await capture.start()
@@ -113,6 +114,9 @@ final class CaptureMenu: NSObject, ObservableObject {
             Task {
                 await capture?.setBilingual(always: new.alwaysBilingualOCR, appBundles: Set(new.hebrewAppBundles))
             }
+        }
+        if new.neuralEmbeddingsEnabled != old.neuralEmbeddingsEnabled {
+            Task { try? await capture?.setNeuralIndexingEnabled(new.neuralEmbeddingsEnabled) }
         }
         if new.indexWhilePaused != old.indexWhilePaused {
             indexWhilePaused = new.indexWhilePaused

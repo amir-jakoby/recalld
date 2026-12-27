@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import RecalldCore
+import RecalldEmbed
 import RecalldMedia
 
 struct Options {
@@ -118,8 +119,9 @@ enum RecalldTool {
             }
             if command == "mcp" {
                 guard options.values.isEmpty && options.positional.isEmpty else { throw ArchiveError.invalid }
+                let neural = loadOptionalNeuralEmbedder(paths: paths)
                 let service = try? SearchService(
-                    store: DatabaseStore(paths), scope: options.scope, media: MediaArchiveReader())
+                    store: DatabaseStore(paths), scope: options.scope, media: MediaArchiveReader(), neural: neural)
                 let audit = try AuditStore(paths) { [options] in
                     let saved = HelperSettings.load(paths).audit
                     return AuditPolicy(
@@ -142,8 +144,9 @@ enum RecalldTool {
             }
             guard let tool = commands[command] ?? ToolName(rawValue: command) else { throw ArchiveError.invalid }
             let output = tool == .screenshot ? options.values.removeValue(forKey: "output") : nil
+            let neural = tool == .semanticSearch ? loadOptionalNeuralEmbedder(paths: paths) : nil
             let service = try SearchService(
-                store: DatabaseStore(paths), scope: options.scope, media: MediaArchiveReader())
+                store: DatabaseStore(paths), scope: options.scope, media: MediaArchiveReader(), neural: neural)
             var result = try await service.callAsync(tool, options.arguments(tool))
             if let output, let image = result.removeValue(forKey: "image_base64")?.string,
                 let data = Data(base64Encoded: image)
@@ -169,6 +172,26 @@ enum RecalldTool {
         let encoder = JSONEncoder()
         encoder.outputFormatting = json ? [.sortedKeys] : [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         FileHandle.standardOutput.write(try encoder.encode(result) + Data([10]))
+    }
+
+    /// Loads an opt-in verified Bekko pack only when explicitly enabled in `settings.json`
+    /// (or selected via `RECALLD_NEURAL_PACK` for canary/testing). Returns `nil` cleanly so
+    /// `v1` (`recalld-bilingual-v1`) remains the zero-overhead default and fallback.
+    private static func loadOptionalNeuralEmbedder(paths: RecalldPaths) -> NeuralQueryEmbedder? {
+        let envDir = ProcessInfo.processInfo.environment["RECALLD_NEURAL_PACK"]
+        let packDir: URL
+        if let envDir, envDir.hasPrefix("/"), envDir != "/" {
+            packDir = URL(filePath: envDir, directoryHint: .isDirectory)
+        } else {
+            guard HelperSettings.load(paths).neuralEmbeddingsEnabled else { return nil }
+            packDir = paths.neuralModels
+        }
+        guard let runtime = BekkoPackLoader.discoverVerifiedPack(in: packDir) else { return nil }
+        return NeuralQueryEmbedder(
+            generation: runtime.manifest.generation,
+            dimension: runtime.manifest.dimension,
+            embedQuery: { query in try runtime.embedText(query, tokenLimit: 64) },
+            dotProduct: { queryVec, payload in QuantizedVectorCodec.dot(query: queryVec, payload: payload) })
     }
 
     // Synthetic writes are performed only by the sibling app executable in an explicit scratch home.

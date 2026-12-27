@@ -58,7 +58,7 @@ let package = Package(
             swiftSettings: warnings),
         .target(
             name: "RecalldUI",
-            dependencies: ["RecalldCore", "RecalldMedia", "RecalldCapture", "RecalldReplay", database],
+            dependencies: ["RecalldCore", "RecalldEmbed", "RecalldMedia", "RecalldCapture", "RecalldReplay", database],
             swiftSettings: warnings),
         .executableTarget(
             name: "RecalldApp",
@@ -67,7 +67,8 @@ let package = Package(
             ],
             swiftSettings: warnings),
         .executableTarget(
-            name: "RecalldTool", dependencies: ["RecalldCore", "RecalldMedia", mcp], swiftSettings: safe),
+            name: "RecalldTool", dependencies: ["RecalldCore", "RecalldEmbed", "RecalldMedia", mcp],
+            swiftSettings: safe),
         // Drives the bundled app from outside, as a user would. It links none of the app's own
         // modules, so what it expects is never taken from the code it checks.
         .executableTarget(name: "RecalldE2E", swiftSettings: warnings),
@@ -75,7 +76,9 @@ let package = Package(
         .testTarget(name: "RecalldE2ETests", dependencies: ["RecalldE2E"], swiftSettings: warnings),
         .testTarget(name: "RecalldEmbedTests", dependencies: ["RecalldEmbed"], swiftSettings: warnings),
         .testTarget(name: "RecalldCoreTests", dependencies: tests, swiftSettings: warnings),
-        .testTarget(name: "RecalldSearchTests", dependencies: tests, swiftSettings: warnings),
+        .testTarget(
+            name: "RecalldSearchTests", dependencies: tests + ["RecalldCapture", "RecalldEmbed"],
+            swiftSettings: warnings),
         .testTarget(name: "RecalldReplayTests", dependencies: tests, swiftSettings: warnings),
         .testTarget(name: "RecalldMediaTests", dependencies: tests, swiftSettings: warnings),
         .testTarget(
