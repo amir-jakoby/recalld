@@ -51,6 +51,9 @@ struct Page {
     var items = [JSON]()
     var more = false
     var timedOut = false
+    /// Optional tighter `[start, end)` window for `coverage.gaps` on point/item queries
+    /// (e.g. `get_screenshot`, `get_frame_context`, `get_recent_context`, `get_meeting_brief`).
+    var coverageRange: (start: Int64, end: Int64)?
 
     // The budget is shared by all verbatim fields. Continuation offsets are UTF-8 bytes,
     // while the public budget counts Unicode scalars, including combining marks.
@@ -208,18 +211,20 @@ public struct SearchService: Sendable {
             case .personTimeline: try personTimeline(db, request, &page)
             case .semanticSearch: try semanticSearch(db, request, &page)
             }
+            let covStart = page.coverageRange?.start ?? request.start
+            let covEnd = page.coverageRange?.end ?? request.end
             let gaps = try Row.fetchAll(
                 db,
                 sql: """
                     SELECT * FROM capture_gaps WHERE started_at_ms < ? AND (ended_at_ms IS NULL OR ended_at_ms > ?)
                     ORDER BY started_at_ms DESC LIMIT 50
-                    """, arguments: [request.end, request.start])
+                    """, arguments: [covEnd, covStart])
             let records = gaps.map { row -> JSON in
                 let time: Int64 = row["started_at_ms"]
                 let end: Int64? = row["ended_at_ms"]
                 return .object([
-                    "started_at_iso": .string(Timestamp.iso(max(request.start, time))),
-                    "ended_at_iso": end.map { .string(Timestamp.iso(min(request.end, $0))) } ?? .null,
+                    "started_at_iso": .string(Timestamp.iso(max(covStart, time))),
+                    "ended_at_iso": end.map { .string(Timestamp.iso(min(covEnd, $0))) } ?? .null,
                     "pipeline": .string(row["pipeline"]), "reason": .string(row["reason"]),
                 ])
             }

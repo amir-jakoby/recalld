@@ -303,8 +303,9 @@ public enum CrossLingualEmbedder {
         (
             13,
             [
-                "memory", "ram", "oom", "cpu", "gpu", "battery", "thermal", "performance", "זיכרון", "מעבד", "סוללה",
-                "ביצועים",
+                "memory", "ram", "oom", "cpu", "gpu", "battery", "energy", "power", "watt", "watts", "joule",
+                "thermal", "drain", "performance", "זיכרון", "מעבד", "סוללה", "אנרגיה", "חשמל", "צריכה", "צריכת",
+                "חום", "ביצועים",
             ]
         ),
         (14, ["network", "dns", "http", "api", "endpoint", "webhook", "tls", "ssl", "רשת", "שרת", "בקשה"]),
@@ -352,19 +353,184 @@ public enum CrossLingualEmbedder {
         (23, ["slack", "email", "message", "thread", "channel", "draft", "סלאק", "מייל", "הודעה", "ערוץ"]),
     ]
 
+    /// O(1) lookup from any normalized EN/HE concept keyword to its bucket index.
+    private static let keywordToBucket: [String: Int] = {
+        var map: [String: Int] = [:]
+        map.reserveCapacity(320)
+        for (bucket, keywords) in conceptBuckets {
+            for kw in keywords { map[kw] = bucket }
+        }
+        return map
+    }()
+
+    private static let stopwords: Set<String> = [
+        "the", "and", "for", "with", "from", "this", "that", "are", "was", "were", "have", "has", "not", "you",
+        "your", "about", "into", "over", "under", "been", "being", "will", "would", "could", "should",
+        "של", "את", "על", "עם", "זה", "זאת", "הוא", "היא", "אני", "אנחנו", "הם", "הן", "לא", "גם", "כל", "אבל",
+    ]
+
+    public struct QueryAnalysis: Sendable {
+        public let buckets: Set<Int>
+        public let tokens: Set<String>
+        /// Distinct high-signal search terms (direct query tokens + bilingual synonyms from matched buckets)
+        /// suitable for bounded FTS5 candidate retrieval.
+        public let ftsTerms: [String]
+        /// All literal/synonym terms used for hybrid match scoring and excerpt centering.
+        public let matchTerms: Set<String>
+    }
+
+    public static func analyze(_ query: String) -> QueryAnalysis {
+        let rawTokens = tokenize(query)
+        var tokens: Set<String> = []
+        var buckets: Set<Int> = []
+        var hasHebrew = false
+        var hasLatin = false
+
+        for token in rawTokens where token.count >= 2 && !stopwords.contains(token) {
+            let stripped = stripHebrewPrefix(token)
+            if stopwords.contains(stripped) { continue }
+            tokens.insert(token)
+            if stripped != token { tokens.insert(stripped) }
+            if token.unicodeScalars.contains(where: isHebrewScalar) { hasHebrew = true }
+            if token.unicodeScalars.contains(where: { $0.isASCII && $0.properties.isAlphabetic }) { hasLatin = true }
+            if let b = keywordToBucket[token] { buckets.insert(b) }
+            if stripped != token, let b = keywordToBucket[stripped] { buckets.insert(b) }
+        }
+
+        // Preserve query token order first so specific query words always get FTS5 probe slots,
+        // then append opposite-language concept synonyms (and high-signal same-language synonyms).
+        var orderedTerms: [String] = []
+        var seen: Set<String> = []
+        func appendTerm(_ term: String) {
+            guard term.unicodeScalars.count >= 3, seen.insert(term).inserted else { return }
+            orderedTerms.append(term)
+        }
+
+        for token in rawTokens where token.count >= 3 && !stopwords.contains(token) {
+            let stripped = stripHebrewPrefix(token)
+            if !stopwords.contains(stripped) {
+                appendTerm(stripped)
+                if stripped != token { appendTerm(token) }
+            }
+        }
+
+        var matchTerms = tokens
+        for bucket in buckets.sorted() {
+            guard let keywords = conceptBuckets.first(where: { $0.0 == bucket })?.1 else { continue }
+            for kw in keywords { matchTerms.insert(kw) }
+            // Prioritize opposite-language synonyms first for cross-lingual recall, then same-language anchors.
+            let hebrewKWs = keywords.filter { $0.unicodeScalars.contains(where: isHebrewScalar) }
+            let latinKWs = keywords.filter { !$0.unicodeScalars.contains(where: isHebrewScalar) }
+            if hasLatin && !hasHebrew {
+                for kw in hebrewKWs.prefix(5) { appendTerm(kw) }
+                for kw in latinKWs.prefix(3) { appendTerm(kw) }
+            } else if hasHebrew && !hasLatin {
+                for kw in latinKWs.prefix(5) { appendTerm(kw) }
+                for kw in hebrewKWs.prefix(3) { appendTerm(kw) }
+            } else {
+                for kw in hebrewKWs.prefix(4) { appendTerm(kw) }
+                for kw in latinKWs.prefix(4) { appendTerm(kw) }
+            }
+        }
+
+        return QueryAnalysis(
+            buckets: buckets,
+            tokens: tokens,
+            ftsTerms: Array(orderedTerms.prefix(10)),
+            matchTerms: matchTerms)
+    }
+
+    /// Hybrid cross-lingual score combining vector cosine similarity with verified concept/token overlap.
+    /// Checks concept/token overlap in O(tokens) FIRST so unrelated screens skip `embed()` completely
+    /// when `precomputedCosine` is nil, suppressing both CPU work and hash-bucket collision noise.
+    public static func hybridScore(
+        query: QueryAnalysis, queryVec: [Float], text: String, precomputedCosine: Float? = nil
+    ) -> Float {
+        let docTokens = tokenize(text)
+        guard !docTokens.isEmpty else { return 0 }
+
+        var matchedDirect = Set<String>()
+        var matchedBuckets = Set<Int>()
+        var matchedSynonym = false
+
+        for raw in docTokens where raw.count >= 2 && !stopwords.contains(raw) {
+            let stripped = stripHebrewPrefix(raw)
+            if query.tokens.contains(raw) || query.tokens.contains(stripped) {
+                matchedDirect.insert(stripped)
+            }
+            if !matchedSynonym && (query.matchTerms.contains(raw) || query.matchTerms.contains(stripped)) {
+                matchedSynonym = true
+            }
+            if !query.buckets.isEmpty {
+                if let b = keywordToBucket[raw], query.buckets.contains(b) {
+                    matchedBuckets.insert(b)
+                } else if stripped != raw, let b = keywordToBucket[stripped], query.buckets.contains(b) {
+                    matchedBuckets.insert(b)
+                }
+            }
+        }
+        let matchedQueryTokens = matchedDirect.count
+
+        // Require at least one verified concept or lexical hit to escape pure hash-collision damping.
+        if matchedQueryTokens == 0 && matchedBuckets.isEmpty && !matchedSynonym {
+            guard let precomputedCosine, precomputedCosine > 0 else { return 0 }
+            return precomputedCosine * 0.35
+        }
+
+        let baseCos = max(0, precomputedCosine ?? SemanticVectorCodec.cosine(queryVec, embed(text)))
+        let tokenDenom = Float(max(1, min(query.tokens.count, 4)))
+        let tokenFrac = min(1.0, Float(matchedQueryTokens) / tokenDenom)
+        let conceptFrac: Float =
+            query.buckets.isEmpty ? 0 : Float(matchedBuckets.count) / Float(query.buckets.count)
+
+        if !query.buckets.isEmpty {
+            return min(0.99, baseCos * 0.45 + conceptFrac * 0.35 + tokenFrac * 0.25 + (matchedSynonym ? 0.08 : 0))
+        }
+        return min(0.99, baseCos * 0.55 + tokenFrac * 0.45)
+    }
+
+    /// Extracts a compact excerpt centered around the first matching direct query term (falling back
+    /// to cross-lingual concept synonyms) so menu-bar chrome at the top of an OCR frame does not hide the hit.
+    public static func centeredExcerpt(
+        in text: String, primaryTerms: Set<String>, fallbackTerms: Set<String> = [], maxChars: Int = 320
+    ) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > maxChars else { return trimmed }
+        func earliestMatch(in terms: Set<String>) -> String.Index? {
+            let ordered = terms.filter { $0.count >= 3 }.sorted { $0.count > $1.count }
+            var best: String.Index?
+            for term in ordered {
+                if let range = trimmed.range(of: term, options: [.caseInsensitive, .literal]) {
+                    if best == nil || range.lowerBound < best! { best = range.lowerBound }
+                }
+            }
+            return best
+        }
+        guard let pos = earliestMatch(in: primaryTerms) ?? earliestMatch(in: fallbackTerms) else {
+            return String(trimmed.prefix(maxChars))
+        }
+        let dist = trimmed.distance(from: trimmed.startIndex, to: pos)
+        let lead = min(dist, maxChars / 3)
+        let startIdx =
+            trimmed.index(trimmed.startIndex, offsetBy: max(0, dist - lead), limitedBy: trimmed.endIndex)
+            ?? trimmed.startIndex
+        let endIdx = trimmed.index(startIdx, offsetBy: maxChars, limitedBy: trimmed.endIndex) ?? trimmed.endIndex
+        let prefix = startIdx > trimmed.startIndex ? "…" : ""
+        let suffix = endIdx < trimmed.endIndex ? "…" : ""
+        return prefix + String(trimmed[startIdx..<endIdx]).trimmingCharacters(in: .whitespacesAndNewlines) + suffix
+    }
+
     public static func embed(_ text: String) -> [Float] {
         var vector = [Float](repeating: 0, count: dimension)
-        let lowered = text.lowercased()
-        let tokens = lowered.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        let tokens = tokenize(text)
         guard !tokens.isEmpty else { return vector }
 
-        for token in tokens where token.count >= 2 {
-            // Strip common Hebrew single-letter prefixes (ה/ו/ב/ל/כ/מ/ש) for concept matching.
+        for token in tokens where token.count >= 2 && !stopwords.contains(token) {
+            // Strip up to two common Hebrew single-letter prefixes (e.g. ו+ה in והסוללה) for concept matching.
             let stripped = stripHebrewPrefix(token)
-            for (bucket, keywords) in conceptBuckets {
-                if keywords.contains(token) || (stripped != token && keywords.contains(stripped)) {
-                    vector[bucket] += 2.2
-                }
+            if stopwords.contains(stripped) { continue }
+            if let bucket = keywordToBucket[token] ?? (stripped != token ? keywordToBucket[stripped] : nil) {
+                vector[bucket] += 2.2
             }
             // Hash full token + stripped stem + character trigrams into dimensions 24..<128.
             addFeature(token, weight: 1.0, to: &vector)
@@ -382,15 +548,26 @@ public enum CrossLingualEmbedder {
         return SemanticVectorCodec.normalize(vector)
     }
 
+    private static func tokenize(_ text: String) -> [String] {
+        text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    }
+
+    private static func isHebrewScalar(_ scalar: Unicode.Scalar) -> Bool {
+        (0x0590...0x05FF).contains(scalar.value)
+    }
+
     private static func stripHebrewPrefix(_ token: String) -> String {
-        guard let first = token.unicodeScalars.first, token.unicodeScalars.count >= 4 else { return token }
         let prefixes: Set<Unicode.Scalar> = [
             "\u{05D4}", "\u{05D5}", "\u{05D1}", "\u{05DC}", "\u{05DB}", "\u{05DE}", "\u{05E9}",
         ]
-        if prefixes.contains(first) {
-            return String(token.unicodeScalars.dropFirst())
+        var scalars = Array(token.unicodeScalars)
+        // Strip up to two leading Hebrew prefix letters (e.g. "והסוללה" -> "סוללה")
+        // while always preserving at least a 3-letter root.
+        for _ in 0..<2 {
+            guard scalars.count >= 4, let first = scalars.first, prefixes.contains(first) else { break }
+            scalars.removeFirst()
         }
-        return token
+        return String(String.UnicodeScalarView(scalars))
     }
 
     private static func addFeature(_ feature: String, weight: Float, to vector: inout [Float]) {
