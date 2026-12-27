@@ -287,6 +287,29 @@ struct TimelineTests {
         }
     }
 
+    @Test func calendarMarkersFollowMachineTimeZoneAndRedrawOnSystemTimeZoneChange() throws {
+        var jerusalem = Calendar(identifier: .gregorian)
+        jerusalem.timeZone = try #require(TimeZone(identifier: "Asia/Jerusalem"))
+        var losAngeles = Calendar(identifier: .gregorian)
+        losAngeles.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+
+        // 2026-12-27 12:00 UTC across 2 days: local midnights differ by exactly 10 hours (UTC+2 vs UTC-8).
+        let centerMS: Int64 = 1_798_372_800_000
+        let layout = TimelineLayout(centerMS: Double(centerMS), secondsPerPoint: 200, width: 1000)
+        let ilMidnight = try #require(
+            layout.calendarMarkers(calendar: jerusalem).first(where: { $0.label.contains("27") }))
+        let laMidnight = try #require(
+            layout.calendarMarkers(calendar: losAngeles).first(where: { $0.label.contains("27") }))
+        #expect(laMidnight.timeMS - ilMidnight.timeMS == 10 * 3_600_000)
+
+        // Posting NSSystemTimeZoneDidChange clears the cached ruler/timecode labels and schedules redraw.
+        let view = TimelineScrubView(frame: NSRect(x: 0, y: 0, width: 800, height: 86))
+        _ = view.meetingLabel("Standup", active: true)
+        #expect(view.labelCacheCount > 0)
+        NotificationCenter.default.post(name: .NSSystemTimeZoneDidChange, object: nil)
+        #expect(view.labelCacheCount == 0)
+    }
+
     @Test func consecutiveGapsWithoutInterveningSegmentMergeIntoOneCaptureOffBand() {
         let layout = TimelineLayout(centerMS: 500_000, secondsPerPoint: 0.5, width: 1000)
         let gaps = [

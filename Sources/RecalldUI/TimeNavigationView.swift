@@ -920,7 +920,7 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
             draftEndMS = anchorEnd
             draftStartMS = anchorEnd - seconds * 1000
         } else {
-            let cal = Calendar.current
+            let cal = Calendar.autoupdatingCurrent
             let dayStart = cal.startOfDay(for: Date(timeIntervalSince1970: Double(anchorEnd) / 1000))
             draftStartMS = Int64((dayStart.timeIntervalSince1970 * 1000).rounded())
             if let nextDay = cal.date(byAdding: .day, value: 1, to: dayStart) {
@@ -935,9 +935,10 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
     }
 
     @objc private func rangeCalendarChanged() {
-        let pickedDay = Calendar.current.dateComponents([.year, .month, .day], from: rangeCalendar.dateValue)
+        let pickedDay = Calendar.autoupdatingCurrent.dateComponents(
+            [.year, .month, .day], from: rangeCalendar.dateValue)
         let baseMS = calendarTargetIsStart ? draftStartMS : draftEndMS
-        let baseClock = Calendar.current.dateComponents(
+        let baseClock = Calendar.autoupdatingCurrent.dateComponents(
             [.hour, .minute, .second], from: Date(timeIntervalSince1970: Double(baseMS) / 1000))
         var merged = DateComponents()
         merged.year = pickedDay.year
@@ -946,7 +947,7 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
         merged.hour = baseClock.hour
         merged.minute = baseClock.minute
         merged.second = baseClock.second
-        guard let date = Calendar.current.date(from: merged) else { return }
+        guard let date = Calendar.autoupdatingCurrent.date(from: merged) else { return }
         let ms = min(nowMS, Int64((date.timeIntervalSince1970 * 1000).rounded()))
         if calendarTargetIsStart {
             draftStartMS = ms
@@ -960,8 +961,9 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
     }
 
     @objc private func jumpCalendarChanged() {
-        let pickedDay = Calendar.current.dateComponents([.year, .month, .day], from: jumpCalendar.dateValue)
-        let baseClock = Calendar.current.dateComponents(
+        let pickedDay = Calendar.autoupdatingCurrent.dateComponents(
+            [.year, .month, .day], from: jumpCalendar.dateValue)
+        let baseClock = Calendar.autoupdatingCurrent.dateComponents(
             [.hour, .minute, .second], from: Date(timeIntervalSince1970: Double(draftJumpMS) / 1000))
         var merged = DateComponents()
         merged.year = pickedDay.year
@@ -970,14 +972,14 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
         merged.hour = baseClock.hour
         merged.minute = baseClock.minute
         merged.second = baseClock.second
-        guard let date = Calendar.current.date(from: merged) else { return }
+        guard let date = Calendar.autoupdatingCurrent.date(from: merged) else { return }
         draftJumpMS = min(nowMS, Int64((date.timeIntervalSince1970 * 1000).rounded()))
         exactTimeField.stringValue = HUDTheme.time(draftJumpMS)
     }
 
     private func jumpStartOfDay() {
         let nowDate = Date(timeIntervalSince1970: Double(nowMS) / 1000)
-        let start = Calendar.current.startOfDay(for: nowDate)
+        let start = Calendar.autoupdatingCurrent.startOfDay(for: nowDate)
         onJumpToTime?(Int64((start.timeIntervalSince1970 * 1000).rounded()))
     }
 
@@ -1002,7 +1004,7 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
     }
 
     private func parseExactClockOnJumpDay(_ text: String) -> Int64? {
-        let cal = Calendar.current
+        let cal = Calendar.autoupdatingCurrent
         let dayComps = cal.dateComponents([.year, .month, .day], from: jumpCalendar.dateValue)
         let formatter = DateFormatter()
         formatter.calendar = cal

@@ -284,7 +284,7 @@ public struct TimelineLayout: Equatable, Sendable {
     /// so scrubbing back across days, weeks, or months always shows clear date landmarks instead
     /// of anonymous `00:00` ticks.
     public func calendarMarkers(
-        calendar: Calendar = .current, nowMS: Int64? = nil
+        calendar: Calendar = .autoupdatingCurrent, nowMS: Int64? = nil
     ) -> [CalendarMarker] {
         guard width > 0 else { return [] }
         let range = visibleRange
@@ -444,7 +444,7 @@ public struct TimelineLayout: Equatable, Sendable {
     /// Calendar-aligned minor ticks for multi-day / week / month zoom: each tiny tick lands on
     /// an exact local day (when days are >= 6 pt apart) or local week boundary instead of a
     /// fixed-offset UTC modulo division.
-    public func calendarMinorTicks(calendar: Calendar = .current) -> [Tick] {
+    public func calendarMinorTicks(calendar: Calendar = .autoupdatingCurrent) -> [Tick] {
         guard width > 0 else { return [] }
         let range = visibleRange
         let daySpacing = 86_400.0 / secondsPerPoint
@@ -492,12 +492,12 @@ public struct TimelineLayout: Equatable, Sendable {
     }
 
     /// Ticks on round local times. Hour and day steps align to the zone, not to UTC.
-    public func ticks(zoneOffsetSeconds: Int = TimeZone.current.secondsFromGMT()) -> [Tick] {
+    public func ticks(zoneOffsetSeconds: Int = TimeZone.autoupdatingCurrent.secondsFromGMT()) -> [Tick] {
         marks(every: tickSeconds, zoneOffsetSeconds: zoneOffsetSeconds, limit: 64)
     }
 
     /// The marks between two labels. Labeled instants are part of the result.
-    public func minorTicks(zoneOffsetSeconds: Int = TimeZone.current.secondsFromGMT()) -> [Tick] {
+    public func minorTicks(zoneOffsetSeconds: Int = TimeZone.autoupdatingCurrent.secondsFromGMT()) -> [Tick] {
         marks(every: tickSeconds / Double(tickDivisions), zoneOffsetSeconds: zoneOffsetSeconds, limit: 448)
     }
 
@@ -603,6 +603,7 @@ public final class TimelineScrubView: NSView {
         didSet { if brushPreviewRange != oldValue { needsDisplay = true } }
     }
     private var labels: [String: NSAttributedString] = [:]
+    var labelCacheCount: Int { labels.count }
     private let ghost = NSView()
     /// Extra glow after a jump, from 1 down to 0.
     private var pulse = 0.0
@@ -622,7 +623,18 @@ public final class TimelineScrubView: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.slider)
         setAccessibilityLabel("Timeline")
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleTimeZoneChange), name: .NSSystemTimeZoneDidChange, object: nil)
         viewDidChangeEffectiveAppearance()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self, name: .NSSystemTimeZoneDidChange, object: nil)
+    }
+
+    @objc private func handleTimeZoneChange() {
+        labels.removeAll()
+        needsDisplay = true
     }
 
     @available(*, unavailable)

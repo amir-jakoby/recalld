@@ -297,16 +297,22 @@ enum HUDTheme {
 
     private static let clock: DateFormatter = {
         let formatter = DateFormatter()
+        formatter.calendar = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
         formatter.dateFormat = "HH:mm:ss"
         return formatter
     }()
     private static let shortClock: DateFormatter = {
         let formatter = DateFormatter()
+        formatter.calendar = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
         formatter.dateFormat = "HH:mm"
         return formatter
     }()
     private static let day: DateFormatter = {
         let formatter = DateFormatter()
+        formatter.calendar = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
         formatter.dateFormat = "EEE d MMM"
         return formatter
     }()
@@ -319,7 +325,7 @@ enum HUDTheme {
     /// Date section header for the left rail: e.g. `("Today", "Thu 24 Dec")`, `("Yesterday", "Wed 23 Dec")`.
     static func dateGroupHeader(_ ms: Int64, now: Date = .now) -> (title: String, detail: String) {
         let date = Date(timeIntervalSince1970: Double(ms) / 1000)
-        let cal = Calendar.current
+        let cal = Calendar.autoupdatingCurrent
         let formatted = day.string(from: date)
         if cal.isDate(date, inSameDayAs: now) { return ("Today", formatted) }
         if let yesterday = cal.date(byAdding: .day, value: -1, to: now), cal.isDate(date, inSameDayAs: yesterday) {
@@ -337,7 +343,7 @@ enum HUDTheme {
     /// Today's moments show only a clock. Older ones lead with the day.
     static func stamp(_ ms: Int64, now: Date = .now) -> String {
         let date = Date(timeIntervalSince1970: Double(ms) / 1000)
-        if Calendar.current.isDate(date, inSameDayAs: now) { return clock.string(from: date) }
+        if Calendar.autoupdatingCurrent.isDate(date, inSameDayAs: now) { return clock.string(from: date) }
         return day.string(from: date) + " · " + clock.string(from: date)
     }
 

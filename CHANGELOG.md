@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Makes scrubbing back through days, weeks, and months effortless with calendar-aligned ruler landmarks and an expanded multi-month zoom range.
 
 ### Added
-- **Day, Week, and Month timeline markers ([#9](https://github.com/amir-jakoby/recalld/pull/9)):** Replaces anonymous `00:00` midnight ticks with true local-calendar landmarks (`Today`, `Yesterday`, `Fri 25`, `W52 · Sun 27`, `Dec 1`, `Jan '27`) prioritized cleanly (**Playhead > Month > Week > Day > clock ticks**) with zero label overlap.
+- **Day, Week, and Month timeline markers ([#9](https://github.com/amir-jakoby/recalld/pull/9)):** Replaces anonymous `00:00` midnight ticks with true local-calendar landmarks (`Today`, `Yesterday`, `Fri 25`, `W52 · Sun 27`, `Dec 1`, `Jan '27`) prioritized cleanly (**Playhead > Month > Week > Day > clock ticks**) with zero label overlap and live adaptation when your Mac's timezone changes mid-flight.
 - **Multi-month zoom range ([#9](https://github.com/amir-jakoby/recalld/pull/9)):** Expands timeline zoom-out from 4.5 days to 100 days (~3.3 months) and raises the time-range filter span cap to 90 days so `Last 7d`, `Last 30d`, and custom multi-week ranges fit cleanly on screen (`7d`, `3w`, `2.5mo`).
 
 ## [0.1.5] - 2026-12-27
