@@ -644,4 +644,94 @@ struct AutoLanguageRoutingTests {
             #expect(wrongLangText == "Original language preserved")
         }
     }
+
+    @Test func cancellationMidRepairRetainsInterruptedAndRemainingDirtyChannelsForResume() async throws {
+        let store = try captureStore()
+        let base: Int64 = 1_775_000_000_000
+        let mid1 = try seedMeeting(in: store, mode: "auto", nowMS: base)
+        let mid2 = try seedMeeting(in: store, mode: "auto", nowMS: base + 500_000)
+
+        // Two meetings, each with [uncertain EN, HE, HE] on mic so both become dirty on drain.
+        let m1Seg1 = try seedAudioSegment(
+            in: store, meetingID: mid1, channel: "mic", name: "c1_1.wav", startMS: base, endMS: base + 60_000)
+        _ = try seedAudioSegment(
+            in: store, meetingID: mid1, channel: "mic", name: "c1_2.wav",
+            startMS: base + 60_000, endMS: base + 120_000)
+        _ = try seedAudioSegment(
+            in: store, meetingID: mid1, channel: "mic", name: "c1_3.wav",
+            startMS: base + 120_000, endMS: base + 180_000)
+
+        let m2Seg1 = try seedAudioSegment(
+            in: store, meetingID: mid2, channel: "mic", name: "c2_1.wav",
+            startMS: base + 500_000, endMS: base + 560_000)
+        _ = try seedAudioSegment(
+            in: store, meetingID: mid2, channel: "mic", name: "c2_2.wav",
+            startMS: base + 560_000, endMS: base + 620_000)
+        _ = try seedAudioSegment(
+            in: store, meetingID: mid2, channel: "mic", name: "c2_3.wav",
+            startMS: base + 620_000, endMS: base + 680_000)
+
+        let firstRepairCancelled = Mutex(false)
+        let speech = ScriptedTranscriber { chunk, mode in
+            if chunk.path == "c1_1.wav" || chunk.path == "c2_1.wav" {
+                if mode == .he {
+                    // Cancel on the VERY FIRST repair attempt (interrupting mid1 while mid2 is still unprocessed).
+                    let shouldCancel = firstRepairCancelled.withLock { already -> Bool in
+                        if !already {
+                            already = true
+                            return true
+                        }
+                        return false
+                    }
+                    if shouldCancel { throw CancellationError() }
+                    return [
+                        TranscribedUtterance(
+                            offsetMS: 200, durationMS: 4_000,
+                            transcript: Transcript("תיקון מלא לאחר ביטול והמשך", language: "he", speaker: "me"),
+                            confidence: nil)
+                    ]
+                }
+                return [
+                    TranscribedUtterance(
+                        offsetMS: 200, durationMS: 4_000,
+                        transcript: Transcript("Uncertain synthetic opening phrase", language: "en", speaker: "me"),
+                        confidence: 0.35)
+                ]
+            }
+            return [
+                TranscribedUtterance(
+                    offsetMS: 200, durationMS: 5_000,
+                    transcript: Transcript("שורה סינתטית מאומתת בעברית", language: "he", speaker: "me"),
+                    confidence: mode == .auto ? 0.92 : nil)
+            ]
+        }
+
+        let indexer = ArchiveIndexer(store: store, frames: LiveFrameRing(), ocr: ReplayOCR(), speech: speech)
+        await indexer.setEnabled(true, pictures: false)
+        await indexer.waitUntilIdle()
+
+        // First drain was cancelled mid-repair on mid1 -> BOTH mid1 and mid2 remain untouched in DB so far.
+        try await store.pool.read { db in
+            let before1 = try String.fetchOne(
+                db, sql: "SELECT language FROM transcript_chunks WHERE audio_segment_id = ?", arguments: [m1Seg1])
+            let before2 = try String.fetchOne(
+                db, sql: "SELECT language FROM transcript_chunks WHERE audio_segment_id = ?", arguments: [m2Seg1])
+            #expect(before1 == "en")
+            #expect(before2 == "en")
+        }
+
+        // Resuming audio drain MUST retry BOTH the interrupted mid1 target AND the remaining mid2 target!
+        await indexer.scheduleAudio()
+        await indexer.waitUntilIdle()
+        await indexer.setEnabled(false)
+
+        try await store.pool.read { db in
+            let l1 = try String.fetchOne(
+                db, sql: "SELECT language FROM transcript_chunks WHERE audio_segment_id = ?", arguments: [m1Seg1])
+            let l2 = try String.fetchOne(
+                db, sql: "SELECT language FROM transcript_chunks WHERE audio_segment_id = ?", arguments: [m2Seg1])
+            #expect(l1 == "he")
+            #expect(l2 == "he")
+        }
+    }
 }

@@ -1383,18 +1383,21 @@ actor ArchiveIndexer {
     /// Evaluates dirty `(meetingID, channel)` pairs once pending audio drains (covering both
     /// newest-first normal queues and oldest-first forced queues identically) before releasing
     /// Whisper or generating diarization / meeting briefs.
+    /// Retains any interrupted target and every remaining unprocessed target in
+    /// `dirtyAutoMeetingChannels` on cancellation so resuming finishes them cleanly.
     private func repairDirtyMeetingChannelsOnDrain() async {
         guard audioActive && !Task.isCancelled, !dirtyAutoMeetingChannels.isEmpty else { return }
         let pending = dirtyAutoMeetingChannels.sorted {
             ($0.meetingID, $0.channel) < ($1.meetingID, $1.channel)
         }
-        dirtyAutoMeetingChannels.removeAll()
         for target in pending {
-            guard audioActive && !Task.isCancelled else {
-                dirtyAutoMeetingChannels.insert(target)
+            guard audioActive && !Task.isCancelled else { break }
+            let completed = await repairUncertainEnglishSegments(for: target.meetingID, channel: target.channel)
+            if completed {
+                dirtyAutoMeetingChannels.remove(target)
+            } else {
                 break
             }
-            await repairUncertainEnglishSegments(for: target.meetingID, channel: target.channel)
         }
     }
 
@@ -1403,18 +1406,13 @@ actor ArchiveIndexer {
     /// `maxRepairsPerChannel` segments of `(meetingID, channel)` once that SAME channel confirms
     /// `>= 2` distinct Hebrew segments and has `0` confident English segments.
     ///
-    /// Guarantees:
-    /// - Never touches manual `.en`/`.he` meetings, confident English segments (`>= 0.80`),
-    ///   short high-confidence English greetings (`confidence == nil`), or other channels without
-    ///   positive channel Hebrew evidence.
-    /// - Rejects partial, whitespace-only, non-`"he"`, non-positive-duration, or offset-mismatched
-    ///   replacements (preserving originals intact).
-    /// - Revalidates meeting mode, segment status, channel evidence, cancellation, and exact full-row
-    ///   equality (catching in-place text/speaker/confidence edits) inside one atomic write transaction.
-    private func repairUncertainEnglishSegments(for meetingID: Int64, channel: String) async {
-        guard audioActive && !Task.isCancelled else { return }
+    /// Returns `true` if the channel check completed without cancellation (safe to dequeue from
+    /// `dirtyAutoMeetingChannels`), or `false` if interrupted by pause/cancellation.
+    @discardableResult
+    private func repairUncertainEnglishSegments(for meetingID: Int64, channel: String) async -> Bool {
+        guard audioActive && !Task.isCancelled else { return false }
         let channelKey = "\(meetingID):\(channel)"
-        guard !repairedMeetingChannels.contains(channelKey) else { return }
+        guard !repairedMeetingChannels.contains(channelKey) else { return true }
 
         let (eligible, hasPendingEarliest, candidates): (Bool, Bool, [RepairCandidate]) =
             (try? await store.pool.read { db in
@@ -1513,7 +1511,7 @@ actor ArchiveIndexer {
                 return (true, pendingInEarliest > 0, out)
             }) ?? (false, true, [])
 
-        guard eligible else { return }
+        guard eligible else { return true }
 
         var cancelled = false
         for candidate in candidates {
@@ -1683,6 +1681,7 @@ actor ArchiveIndexer {
         if !cancelled && !hasPendingEarliest {
             repairedMeetingChannels.insert(channelKey)
         }
+        return !cancelled
     }
 
     private static func fetchChunkSnapshots(_ db: Database, segmentID: Int64) throws -> [OriginalChunkSnapshot] {
@@ -1706,9 +1705,24 @@ actor ArchiveIndexer {
 
     /// Clears the uncertain marker on an unrepairable segment (missing media or non-Hebrew output)
     /// while preserving 100% of its original text, language, speaker label, and timings, preventing
-    /// repeated retry loops across restarts.
+    /// repeated retry loops across restarts. Revalidates mode, ownership, status, and exact rows.
     private func clearUncertainConfidenceIfUnchanged(_ candidate: RepairCandidate) async throws {
+        guard audioActive && !Task.isCancelled else { return }
         try await store.pool.write { db in
+            guard !Task.isCancelled else { return }
+            guard
+                try String.fetchOne(
+                    db, sql: "SELECT language_mode FROM meetings WHERE id = ?", arguments: [candidate.meetingID])
+                    == "auto"
+            else { return }
+            guard
+                let segRow = try Row.fetchOne(
+                    db, sql: "SELECT meeting_id, status, asr_status FROM audio_segments WHERE id = ?",
+                    arguments: [candidate.segmentID]),
+                (segRow["meeting_id"] as Int64?) == candidate.meetingID,
+                ["finalized", "recovered"].contains(segRow["status"] as String? ?? ""),
+                (segRow["asr_status"] as String?) == "done"
+            else { return }
             let current = try Self.fetchChunkSnapshots(db, segmentID: candidate.segmentID)
             guard current == candidate.originals else { return }
             try db.execute(
