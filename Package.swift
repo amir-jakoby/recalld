@@ -54,7 +54,8 @@ let package = Package(
                 .product(name: "SpeakerKit", package: "argmax-oss-swift"),
             ], swiftSettings: warnings, linkerSettings: runtimePaths),
         .target(
-            name: "RecalldCapture", dependencies: ["RecalldCore", "RecalldMedia", database], swiftSettings: warnings),
+            name: "RecalldCapture", dependencies: ["RecalldCore", "RecalldEmbed", "RecalldMedia", database],
+            swiftSettings: warnings),
         .target(
             name: "RecalldUI",
             dependencies: ["RecalldCore", "RecalldMedia", "RecalldCapture", "RecalldReplay", database],
@@ -78,7 +79,8 @@ let package = Package(
         .testTarget(name: "RecalldReplayTests", dependencies: tests, swiftSettings: warnings),
         .testTarget(name: "RecalldMediaTests", dependencies: tests, swiftSettings: warnings),
         .testTarget(
-            name: "RecalldCaptureTests", dependencies: tests + ["RecalldCapture"], swiftSettings: warnings),
+            name: "RecalldCaptureTests", dependencies: tests + ["RecalldCapture", "RecalldEmbed"],
+            swiftSettings: warnings),
         // Links RecalldMedia through `tests`, which carries the onnxruntime rpaths exactly once.
         .testTarget(
             name: "RecalldUITests", dependencies: tests + ["RecalldCapture", "RecalldUI"], swiftSettings: warnings),

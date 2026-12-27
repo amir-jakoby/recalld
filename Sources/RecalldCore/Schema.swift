@@ -640,4 +640,53 @@ enum Schema {
             DELETE FROM semantic_vectors WHERE item_kind='brief' AND item_id=OLD.meeting_id;
         END;
         """#
+
+    static let v9 = #"""
+
+        -- recalld Reference SQLite Schema (v9, standalone neural_windows table and lifecycle triggers)
+        -- Clustered by (generation, item_kind, item_id, ordinal) so generations never interleave
+        -- on disk and generation-scoped scans or deletes touch contiguous B-tree leaves.
+        CREATE TABLE IF NOT EXISTS neural_windows (
+            generation          TEXT NOT NULL,
+            item_kind           TEXT NOT NULL CHECK (item_kind IN ('frame', 'transcript', 'brief')),
+            item_id             INTEGER NOT NULL,
+            ordinal             INTEGER NOT NULL CHECK (ordinal >= 0),
+            captured_at_ms      INTEGER NOT NULL,
+            indexed_seq         INTEGER NOT NULL CHECK (indexed_seq > 0),
+            source_revision     BLOB NOT NULL,
+            dim                 INTEGER NOT NULL CHECK (dim > 0),
+            vec_q8              BLOB NOT NULL,
+            PRIMARY KEY (generation, item_kind, item_id, ordinal)
+        ) STRICT, WITHOUT ROWID;
+
+        CREATE INDEX IF NOT EXISTS idx_nw_source
+            ON neural_windows (item_kind, item_id);
+        CREATE INDEX IF NOT EXISTS idx_nw_gen_time
+            ON neural_windows (generation, captured_at_ms DESC, item_kind, item_id);
+
+        CREATE TRIGGER nw_obs_ad AFTER DELETE ON text_observations BEGIN
+            DELETE FROM neural_windows WHERE item_kind='frame' AND item_id=OLD.frame_id;
+        END;
+        CREATE TRIGGER nw_frame_ad AFTER DELETE ON frames BEGIN
+            DELETE FROM neural_windows WHERE item_kind='frame' AND item_id=OLD.id;
+        END;
+        CREATE TRIGGER nw_chunk_ad AFTER DELETE ON transcript_chunks BEGIN
+            DELETE FROM neural_windows WHERE item_kind='transcript' AND item_id=OLD.id;
+        END;
+        CREATE TRIGGER nw_brief_ad AFTER DELETE ON meeting_briefs BEGIN
+            DELETE FROM neural_windows WHERE item_kind='brief' AND item_id=OLD.meeting_id;
+        END;
+        CREATE TRIGGER nw_meeting_ad AFTER DELETE ON meetings BEGIN
+            DELETE FROM neural_windows WHERE item_kind='brief' AND item_id=OLD.id;
+        END;
+        CREATE TRIGGER nw_obs_au AFTER UPDATE OF body, frame_id, published_seq ON text_observations BEGIN
+            DELETE FROM neural_windows WHERE item_kind='frame' AND item_id=OLD.frame_id;
+        END;
+        CREATE TRIGGER nw_chunk_au AFTER UPDATE OF text, is_final, meeting_id, published_seq ON transcript_chunks BEGIN
+            DELETE FROM neural_windows WHERE item_kind='transcript' AND item_id=OLD.id;
+        END;
+        CREATE TRIGGER nw_brief_au AFTER UPDATE OF summary, decisions_json, action_items_json, open_questions_json, links_and_refs_json ON meeting_briefs BEGIN
+            DELETE FROM neural_windows WHERE item_kind='brief' AND item_id=OLD.meeting_id;
+        END;
+        """#
 }
