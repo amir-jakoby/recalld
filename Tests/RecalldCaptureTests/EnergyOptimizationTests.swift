@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreVideo
 import Foundation
 import RecalldCore
 import Synchronization
@@ -303,5 +304,163 @@ struct EnergyOptimizationTests {
         let inv = MacCallWindowCapturer.collectCandidates(
             frontBundle: "com.apple.Terminal", frontPID: 10, apps: probes, cache: &cache, cacheEnabled: true)
         #expect(inv.bundles.isEmpty && inv.pidMap.isEmpty)
+    }
+
+    private func make420vBuffer(
+        width: Int = 1920, height: Int = 1200, yFill: UInt8 = 128, cbFill: UInt8 = 128, crFill: UInt8 = 128,
+        matrix: CFString? = kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+        mutateY: ((UnsafeMutableRawBufferPointer, Int) -> Void)? = nil,
+        mutateUV: ((UnsafeMutableRawBufferPointer, Int) -> Void)? = nil
+    ) throws -> CVReadOnlyPixelBuffer {
+        var attributes = CVPixelBufferCreationAttributes(
+            pixelFormatType: .init(rawValue: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+            size: CVImageSize(width: width, height: height),
+            bytesPerRowAlignment: 64)
+        attributes.backing = .memory
+        var mutable = try CVMutablePixelBuffer(attributes)
+        mutable.accessUnsafeMutableRawPlaneBytes { planes in
+            let yPlane = planes[0]
+            yPlane.bytes.initializeMemory(as: UInt8.self, repeating: yFill)
+            mutateY?(yPlane.bytes, yPlane.properties.bytesPerRow)
+
+            let uvPlane = planes[1]
+            let stride = uvPlane.properties.bytesPerRow
+            for row in 0..<uvPlane.properties.size.height {
+                let rowBase = row * stride
+                for col in 0..<uvPlane.properties.size.width {
+                    uvPlane.bytes[rowBase + col * 2] = cbFill
+                    uvPlane.bytes[rowBase + col * 2 + 1] = crFill
+                }
+            }
+            mutateUV?(uvPlane.bytes, stride)
+        }
+        let readOnly = CVReadOnlyPixelBuffer(mutable)
+        if let matrix {
+            readOnly.withUnsafeBuffer { pb in
+                CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, matrix, .shouldPropagate)
+            }
+        }
+        return readOnly
+    }
+
+    @Test func g2LocalityProofGuardsColorMatrixChromaEditsAndAnchorBaselineDrift() throws {
+        let baseBuf = try make420vBuffer(
+            yFill: 128, cbFill: 16, crFill: 16, matrix: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+        let baseImage = try baseBuf.cgImage()
+        let baseFP = try #require(VisualFingerprint(image: baseImage, segmentID: 1, hebrewHint: false))
+
+        // 1. Color-matrix mismatch (601 vs 709) with IDENTICAL bytes must fall back!
+        let buf601 = try make420vBuffer(
+            yFill: 128, cbFill: 16, crFill: 16, matrix: kCVImageBufferYCbCrMatrix_ITU_R_601_4)
+        #expect(
+            NV12LocalityProof.proveDuplicate(
+                current: buf601, anchorPixels: baseBuf, anchorFingerprint: baseFP,
+                baselineFingerprint: baseFP, ageMS: 2_000) == .fallback)
+
+        // 2. Small single-pixel edit in the interior proves strict/ratio safely (and agrees with full RGB).
+        let smallEdit = try make420vBuffer(
+            yFill: 128, cbFill: 16, crFill: 16, matrix: kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            mutateY: { bytes, stride in
+                bytes[600 * stride + 960] = 200
+            })
+        let smallVerdict = NV12LocalityProof.proveDuplicate(
+            current: smallEdit, anchorPixels: baseBuf, anchorFingerprint: baseFP,
+            baselineFingerprint: baseFP, ageMS: 2_000)
+        #expect(smallVerdict == .provenStrict || smallVerdict == .provenRatio)
+        let smallFP = try #require(VisualFingerprint(image: try smallEdit.cgImage(), segmentID: 1, hebrewHint: false))
+        #expect(baseFP.matches(smallFP) || baseFP.changedRatio(against: smallFP) < 0.015)
+
+        // 3. Large chroma-only edit (identical Y plane!) must be detected and fall back.
+        let bigChromaEdit = try make420vBuffer(
+            yFill: 128, cbFill: 16, crFill: 16, matrix: kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            mutateUV: { bytes, stride in
+                for row in 100..<480 {
+                    for col in 100..<800 {
+                        bytes[row * stride + col * 2] = 240
+                        bytes[row * stride + col * 2 + 1] = 240
+                    }
+                }
+            })
+        #expect(
+            NV12LocalityProof.proveDuplicate(
+                current: bigChromaEdit, anchorPixels: baseBuf, anchorFingerprint: baseFP,
+                baselineFingerprint: baseFP, ageMS: 2_000) == .fallback)
+
+        // 4. Outside-difference Uq bound: anchor A already differs from baseline B in 3 cells (>= 12),
+        // and a new edit touches an outside region at age >= 45,000 ms -> U10 > 3 -> MUST fall back!
+        var driftedLuma = baseFP.luma
+        driftedLuma[0] = driftedLuma[0] >= 128 ? driftedLuma[0] - 40 : driftedLuma[0] + 40
+        driftedLuma[1] = driftedLuma[1] >= 128 ? driftedLuma[1] - 40 : driftedLuma[1] + 40
+        driftedLuma[2] = driftedLuma[2] >= 128 ? driftedLuma[2] - 40 : driftedLuma[2] + 40
+        let driftedAnchorFP = VisualFingerprint(segmentID: 1, hebrewHint: false, luma: driftedLuma)
+
+        // Age 45,000 ms disables the ratio rule (age < 45,000), leaving only U10 <= 3.
+        // Because base10 is already 3 and smallEdit touches outside cells around (320, 200), U10 > 3 -> fallback!
+        #expect(
+            NV12LocalityProof.proveDuplicate(
+                current: smallEdit, anchorPixels: baseBuf, anchorFingerprint: driftedAnchorFP,
+                baselineFingerprint: baseFP, ageMS: 45_000) == .fallback)
+
+        // At age 44,999 ms, ratio rule U12 <= 9 is active (3 outside + small local halo <= 9) -> provenRatio!
+        #expect(
+            NV12LocalityProof.proveDuplicate(
+                current: smallEdit, anchorPixels: baseBuf, anchorFingerprint: driftedAnchorFP,
+                baselineFingerprint: baseFP, ageMS: 44_999) == .provenRatio)
+    }
+
+    @Test func g2SelectiveAnchorProvesSmallEditsAndMakesZeroAttemptsDuringScrolling() async throws {
+        EnergyCounters.shared.reset()
+        let store = try captureStore()
+        let frames = LiveFrameRing()
+        let ocr = ReplayOCR()
+        let indexer = ArchiveIndexer(
+            store: store, frames: frames, ocr: ocr, speech: ReplaySpeech(), deduplicatePictures: true)
+        let writer = HEVCChunkWriter(store: store) { _, _ in throw VideoError.status(-12908) }
+        await indexer.setEnabled(true)
+
+        // Frame 0: initial baseline (admitted to OCR).
+        let buf0 = try make420vBuffer(yFill: 100)
+        // Frame 1: tiny 4x4 caret edit -> ordinary full-RGB fuzzy skip activates selective fuzzyAnchor!
+        let buf1 = try make420vBuffer(
+            yFill: 100,
+            mutateY: { bytes, stride in
+                for y in 600..<604 {
+                    for x in 960..<964 { bytes[y * stride + x] = 220 }
+                }
+            })
+        // Frame 2: another tiny 4x4 caret edit -> proven directly by G2 NV12 locality proof!
+        let buf2 = try make420vBuffer(
+            yFill: 100,
+            mutateY: { bytes, stride in
+                for y in 600..<604 {
+                    for x in 964..<968 { bytes[y * stride + x] = 220 }
+                }
+            })
+        // Frame 3: full-screen scroll (new content) -> falls back, admits to OCR, and clears fuzzyAnchor!
+        let buf3 = try make420vBuffer(yFill: 180)
+        // Frame 4: another full-screen scroll -> fuzzyAnchor is nil -> ZERO locality attempts!
+        let buf4 = try make420vBuffer(yFill: 50)
+
+        let buffers = [buf0, buf1, buf2, buf3, buf4]
+        var attemptsAfterFrame3: Int64 = 0
+        for (idx, buf) in buffers.enumerated() {
+            let input = captureFrame(Int64(idx), pixels: buf, bundle: "dev.editor")
+            let written = try await writer.append(frame: input.frame, pixels: buf, hebrewHint: false)
+            frames.insert(input, id: written.id)
+            await indexer.schedulePictures()
+            await indexer.waitUntilIdle()
+            if idx == 3 {
+                attemptsAfterFrame3 = EnergyCounters.shared.snapshot().nv12LocalityAttempts
+            }
+        }
+        try await writer.seal()
+        await indexer.setEnabled(false)
+
+        let snap = EnergyCounters.shared.snapshot()
+        // Frames 0, 3, 4 admitted to OCR; Frames 1 (fuzzy skip) & 2 (G2 locality proven) skipped!
+        #expect(await ocr.calls.count == 3)
+        #expect(snap.nv12LocalityProven3 + snap.nv12LocalityProven9 >= 1)
+        // Frame 4 (scrolling after admission cleared anchor) must make 0 locality attempts.
+        #expect(snap.nv12LocalityAttempts == attemptsAfterFrame3)
     }
 }
