@@ -120,6 +120,15 @@ public struct PermissionReport: Sendable, Equatable {
 /// Status checks that never show a prompt. Tests supply a fixed report.
 public protocol PermissionInspecting: Sendable {
     func report() async -> PermissionReport
+    /// Lightweight check used while the menu popover is closed: refreshes only Screen Recording
+    /// (the sole permission reflected by the menu bar icon) without querying EventKit or audio TCC.
+    func closedMenuReport(preserving previous: PermissionReport) async -> PermissionReport
+}
+
+extension PermissionInspecting {
+    public func closedMenuReport(preserving previous: PermissionReport) async -> PermissionReport {
+        await report()
+    }
 }
 
 public struct SystemPermissionInspector: PermissionInspecting {
@@ -144,6 +153,12 @@ public struct SystemPermissionInspector: PermissionInspecting {
             .accessibility: AXIsProcessTrusted() ? .granted : .missing,
             .systemAudio: await systemAudio(), .microphone: microphone, .calendar: calendar,
         ])
+    }
+
+    public func closedMenuReport(preserving previous: PermissionReport) async -> PermissionReport {
+        var next = previous
+        next.states[.screenRecording] = CGPreflightScreenCaptureAccess() ? .granted : .missing
+        return next
     }
 
     /// macOS has no silent check for audio taps. The capture heartbeat of this very process

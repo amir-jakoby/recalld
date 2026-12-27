@@ -54,6 +54,13 @@ public struct CaptureConditions: PowerSource, Sendable {
 
 public protocol CaptureEnvironment: RecalldCore.Clock {
     func conditions() -> CaptureConditions
+    /// Lightweight probe used by callers that only need external-call state without
+    /// querying disk capacity, IOKit battery, or display session dictionaries.
+    func hasExternalCall() -> Bool
+}
+
+extension CaptureEnvironment {
+    public func hasExternalCall() -> Bool { conditions().inExternalCall }
 }
 
 public struct MacCaptureEnvironment: CaptureEnvironment {
@@ -121,6 +128,10 @@ public struct MacCaptureEnvironment: CaptureEnvironment {
         }
         return (try? FileManager.default.attributesOfFileSystem(forPath: url.path)[.systemFreeSize] as? NSNumber)?
             .int64Value
+    }
+
+    public func hasExternalCall() -> Bool {
+        Self.hasActiveExternalCall()
     }
 
     public func conditions() -> CaptureConditions {

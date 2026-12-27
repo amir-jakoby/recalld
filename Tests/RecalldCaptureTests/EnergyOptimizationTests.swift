@@ -1,8 +1,10 @@
 import Foundation
 import RecalldCore
+import Synchronization
 import Testing
 
 @testable import RecalldCapture
+@testable import RecalldMedia
 
 struct EnergyOptimizationTests {
     @Test func i2ProcessCacheMatchesUncachedInventoryHandlesPIDReuseAndChecksTerminationLate() {
@@ -87,5 +89,56 @@ struct EnergyOptimizationTests {
         #expect(bundleReads[200] == nil)  // Dia still cached
         #expect(bundleReads[300] == nil)  // Zoom still cached
         #expect(cached3.pidMap == [100: "com.google.chrome", 200: "company.thebrowser.dia"])
+    }
+
+    @Test func i3CoordinatorSharesFreshCapacityAndUsesDedicatedExternalCallProbe() async throws {
+        final class CountingEnvironment: CaptureEnvironment {
+            let conditionsCount = Mutex(0)
+            let externalCallCount = Mutex(0)
+            private let time = Mutex<Int64>(20_000)
+            var nowMS: Int64 { time.withLock { $0 } }
+            var monotonicNS: Int64 { (nowMS - 10_000) * 1_000_000 }
+            func advance(_ ms: Int64) { time.withLock { $0 += ms } }
+
+            func conditions() -> CaptureConditions {
+                conditionsCount.withLock { $0 += 1 }
+                return CaptureConditions(
+                    freeBytes: 88 * RetentionWorker.gib, accessibility: true, screenAccess: true,
+                    inExternalCall: false)
+            }
+
+            func hasExternalCall() -> Bool {
+                externalCallCount.withLock { $0 += 1 }
+                return false
+            }
+        }
+
+        let env = CountingEnvironment()
+        let store = try captureStore()
+        let screens = ReplayFeed<CapturedFrame>()
+        let events = ReplayFeed<CaptureLifecycleEvent>()
+        let mic = ReplayFeed<AudioCaptureEvent>()
+        let system = ReplayFeed<AudioCaptureEvent>()
+        let meetings = ReplayFeed<MeetingSignal>()
+        let coordinator = CaptureCoordinator(
+            store: store, environment: env, lifecycle: events, visual: screens, ax: ReplayAX(),
+            system: system, mic: mic, meetings: meetings, ocr: ReplayOCR(), transcriber: ReplaySpeech(),
+            videoWriter: HEVCChunkWriter(store: store) { _, _ in throw VideoError.status(-12908) },
+            audioWriter: AudioChunkWriter(store: store, encoding: .pcm))
+
+        try await coordinator.start()
+        let status = await coordinator.status()
+        #expect(status.freeBytes == 88 * RetentionWorker.gib)
+        #expect(status.freeBytesUpdatedAtNS == env.monotonicNS)
+
+        let condBeforeMeeting = env.conditionsCount.withLock { $0 }
+        let extBeforeMeeting = env.externalCallCount.withLock { $0 }
+        await meetings.send(.input(99, bundle: "us.zoom.xos"))
+        try await eventually { env.externalCallCount.withLock { $0 } > extBeforeMeeting }
+        // Meeting transition must query hasExternalCall() directly instead of full conditions().
+        #expect(env.conditionsCount.withLock { $0 } == condBeforeMeeting)
+        #expect(env.externalCallCount.withLock { $0 } == extBeforeMeeting + 1)
+
+        try await coordinator.stop()
     }
 }

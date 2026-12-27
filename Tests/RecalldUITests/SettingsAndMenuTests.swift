@@ -707,4 +707,23 @@ struct AuditLogTests {
         #expect(meeting?.chunks.first(where: { $0.channel == "system" })?.speaker == "Daniel Cohen")
         #expect(meeting?.chunks.first(where: { $0.channel == "mic" })?.speaker == "me")
     }
+
+    @Test func closedMenuPermissionReportPreservesNonIconPermissionsWithoutEventKit() async throws {
+        let store = try scratchStore()
+        let inspector = SystemPermissionInspector(store: store)
+        let previous = PermissionReport([
+            .screenRecording: .unknown,
+            .accessibility: .granted,
+            .systemAudio: .granted,
+            .microphone: .denied,
+            .calendar: .granted,
+        ])
+        let closed = await inspector.closedMenuReport(preserving: previous)
+        // Only Screen Recording is refreshed; Calendar, Microphone, Accessibility, System Audio stay preserved.
+        #expect(closed[.accessibility] == .granted)
+        #expect(closed[.systemAudio] == .granted)
+        #expect(closed[.microphone] == .denied)
+        #expect(closed[.calendar] == .granted)
+        #expect(closed[.screenRecording] == .granted || closed[.screenRecording] == .missing)
+    }
 }

@@ -98,9 +98,11 @@ final class CaptureMenu: NSObject, ObservableObject {
             }
             self?.health.archive = .ready
             self?.busy = false
+            await self?.refreshHealth(full: true)
             while !Task.isCancelled {
-                await self?.refreshHealth()
                 try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled else { break }
+                await self?.refreshHealth(full: false)
             }
         }
     }
@@ -142,17 +144,37 @@ final class CaptureMenu: NSObject, ObservableObject {
         if new.mediaBudgetGB != old.mediaBudgetGB { Task { await refreshStatistics() } }
     }
 
-    private func refreshHealth() async {
+    private func refreshHealth(full: Bool = true) async {
         guard let capture, let store, let permissions else { return }
+        let useClosedFastPath = !full && EnergySwitches.current.closedMenuOptimization
         let status = await capture.status()
-        let report = await permissions.report()
+        let report: PermissionReport
+        if useClosedFastPath {
+            EnergyCounters.shared.increment(\.closedMenuHealthRefreshes)
+            report = await permissions.closedMenuReport(preserving: health.permissions)
+        } else {
+            EnergyCounters.shared.increment(\.openMenuHealthRefreshes)
+            report = await permissions.report()
+        }
         let backlog = try? await store.backlog()
         var next = health
         next.apply(status)
         next.permissions = report
         next.backlog = backlog ?? next.backlog
         updateIndexingRate(backlog: next.backlog, active: next.indexingActive && !next.recordingMeeting)
-        next.freeBytes = MacCaptureEnvironment.availableDiskBytes(at: store.paths.home)
+        let nowNS = Int64(DispatchTime.now().uptimeNanoseconds)
+        if useClosedFastPath,
+            let sharedFree = status.freeBytes,
+            let updatedAtNS = status.freeBytesUpdatedAtNS,
+            nowNS >= updatedAtNS,
+            nowNS - updatedAtNS <= 5_000_000_000
+        {
+            next.freeBytes = sharedFree
+            EnergyCounters.shared.increment(\.menuDiskReuses)
+        } else {
+            next.freeBytes = MacCaptureEnvironment.availableDiskBytes(at: store.paths.home)
+            EnergyCounters.shared.increment(\.menuDiskReads)
+        }
         next.missingModels = ModelPack.missing(in: LocalModels(paths: store.paths))
         if next != health { health = next }
     }
@@ -298,14 +320,19 @@ final class CaptureMenu: NSObject, ObservableObject {
 
     func copyDiagnostics(hotKeyConflict: String?) {
         guard let store else { return }
-        var snapshot = health
-        snapshot.hotKeyConflict = hotKeyConflict
-        let text = snapshot.diagnostics(
-            version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev",
-            bundle: Bundle.main.bundleIdentifier ?? RecalldPaths.development, statistics: statistics,
-            models: LocalModels(paths: store.paths).folders)
-        NSPasteboard.general.prepareForNewContents(with: [.currentHostOnly])
-        NSPasteboard.general.setString(text, forType: .string)
+        Task { [weak self] in
+            guard let self else { return }
+            await self.refreshHealth(full: true)
+            let stats = (try? await store.statistics()) ?? self.statistics
+            var snapshot = self.health
+            snapshot.hotKeyConflict = hotKeyConflict
+            let text = snapshot.diagnostics(
+                version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev",
+                bundle: Bundle.main.bundleIdentifier ?? RecalldPaths.development, statistics: stats,
+                models: LocalModels(paths: store.paths).folders)
+            NSPasteboard.general.prepareForNewContents(with: [.currentHostOnly])
+            NSPasteboard.general.setString(text, forType: .string)
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
