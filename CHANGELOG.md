@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-27
+
+Makes scrubbing back through days, weeks, and months effortless with calendar-aligned ruler landmarks and an expanded multi-month zoom range.
+
+### Added
+- **Day, Week, and Month timeline markers ([#9](https://github.com/amir-jakoby/recalld/pull/9)):** Replaces anonymous `00:00` midnight ticks with true local-calendar landmarks (`Today`, `Yesterday`, `Fri 25`, `W52 · Sun 27`, `Dec 1`, `Jan '27`) prioritized cleanly (**Playhead > Month > Week > Day > clock ticks**) with zero label overlap and live adaptation when your Mac's timezone changes mid-flight.
+- **Multi-month zoom range ([#9](https://github.com/amir-jakoby/recalld/pull/9)):** Expands timeline zoom-out from 4.5 days to 100 days (~3.3 months) and raises the time-range filter span cap to 90 days so `Last 7d`, `Last 30d`, and custom multi-week ranges fit cleanly on screen (`7d`, `3w`, `2.5mo`).
+
 ## [0.1.5] - 2026-12-27
 
 Eliminates false **"Needs Attention — System audio is silent"** alerts when your Mac's speakers are muted or when browsers and chat apps keep an idle audio stream open.
@@ -67,7 +75,8 @@ Initial public release of `recalld` — a local-first macOS visual and audio mem
 - **13-tool read-only stdio MCP server & CLI:** `recalld` helper binary with `--since`/`--apps` scoping and separate `audit.db`.
 - **Verification & licensing:** Deterministic replay harness, ASan/TSan CI, TLA+ formal models, SLSA release attestations, Apple Developer ID signing/notarization, and Apache-2.0 license.
 
-[Unreleased]: https://github.com/amir-jakoby/recalld/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/amir-jakoby/recalld/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/amir-jakoby/recalld/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/amir-jakoby/recalld/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/amir-jakoby/recalld/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/amir-jakoby/recalld/compare/v0.1.2...v0.1.3

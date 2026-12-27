@@ -48,7 +48,9 @@ struct TimelineTests {
         #expect(layout.secondsPerPoint == TimelineLayout.maxSecondsPerPoint)
         layout.setZoom(secondsPerPoint: .nan)
         #expect(layout.secondsPerPoint == 1.5)
-        #expect(TimelineLayout(centerMS: 0, secondsPerPoint: 1e9, width: 10).secondsPerPoint == 400)
+        #expect(
+            TimelineLayout(centerMS: 0, secondsPerPoint: 1e9, width: 10).secondsPerPoint
+                == TimelineLayout.maxSecondsPerPoint)
         #expect(TimelineLayout(centerMS: 0, secondsPerPoint: 0, width: 10).secondsPerPoint == 0.02)
     }
 
@@ -166,6 +168,146 @@ struct TimelineTests {
         #expect(view.layout.spanLabel == "2m")
         view.smartZoom()
         #expect(view.layout.spanLabel == "2.0h")
+    }
+
+    @Test func calendarMarkersEmitDayWeekAndMonthBoundariesAcrossZoomLevels() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        cal.firstWeekday = 1  // Sunday starts week
+
+        func ms(_ year: Int, _ month: Int, _ day: Int, _ hour: Int = 0) throws -> Int64 {
+            let comps = DateComponents(timeZone: cal.timeZone, year: year, month: month, day: day, hour: hour)
+            let date = try #require(cal.date(from: comps))
+            return Int64((date.timeIntervalSince1970 * 1000).rounded())
+        }
+
+        // 1. Multi-day zoom (~4 days across 1,000pt): shows Day, Week, and relative Today/Yesterday markers.
+        let now = try ms(2026, 12, 27, 11)  // Sun Dec 27 2026 11:00 UTC (week start + Today)
+        let center4d = try ms(2026, 12, 26, 12)
+        let layout4d = TimelineLayout(centerMS: Double(center4d), secondsPerPoint: 360, width: 1000)
+        let markers4d = layout4d.calendarMarkers(calendar: cal, nowMS: now)
+        #expect(markers4d.contains { $0.kind == .day && $0.label == "Yesterday" })
+        #expect(markers4d.contains { $0.kind == .week && $0.label.contains("Today") && $0.label.contains("W") })
+        #expect(markers4d.contains { $0.kind == .day && $0.label.contains("25") })
+
+        // 2. Multi-week zoom (~21 days across 1,000pt): shows Month boundary (Jan 1) + Week + Day markers.
+        let center3w = try ms(2026, 12, 28, 0)
+        let layout3w = TimelineLayout(centerMS: Double(center3w), secondsPerPoint: 1800, width: 1000)
+        let markers3w = layout3w.calendarMarkers(calendar: cal, nowMS: now)
+        #expect(markers3w.contains { $0.kind == .month && $0.label.contains("Jan") })
+        #expect(markers3w.contains { $0.kind == .week && $0.label.contains("W") })
+        #expect(layout3w.spanLabel.hasSuffix("w"))
+
+        // 3. Multi-month zoom (~90 days across 1,000pt): steps directly by Month and Week with compact labels.
+        let center3m = try ms(2026, 12, 15, 0)
+        let layout3m = TimelineLayout(centerMS: Double(center3m), secondsPerPoint: 7800, width: 1000)
+        let markers3m = layout3m.calendarMarkers(calendar: cal, nowMS: now)
+        let monthLabels = markers3m.filter { $0.kind == .month }.map(\.label)
+        #expect(monthLabels.contains("Dec"))
+        #expect(monthLabels.contains { $0.hasPrefix("Jan") })
+        #expect(markers3m.contains { $0.kind == .week && $0.label.hasPrefix("W") })
+        #expect(markers3m.allSatisfy { $0.kind != .day })
+        #expect(layout3m.spanLabel.hasSuffix("mo"))
+    }
+
+    @Test func calendarMarkersHandleDSTLeapYearLocaleWeekStartAndUltrawideDisplays() throws {
+        // 1. DST spring-forward in America/New_York (Mar 8, 2026 — 23-hour day) and fall-back (Nov 1, 2026 — 25-hour day):
+        // Every day marker must remain at exact local 00:00 (zero 01:00 drift).
+        var ny = Calendar(identifier: .gregorian)
+        ny.timeZone = try #require(TimeZone(identifier: "America/New_York"))
+        ny.firstWeekday = 2  // Monday starts week
+        let springCenter = try #require(ny.date(from: DateComponents(year: 2026, month: 3, day: 9, hour: 12)))
+        let springLayout = TimelineLayout(
+            centerMS: springCenter.timeIntervalSince1970 * 1000, secondsPerPoint: 360, width: 1000)
+        let springMarkers = springLayout.calendarMarkers(calendar: ny)
+        #expect(!springMarkers.isEmpty)
+        for marker in springMarkers {
+            let d = Date(timeIntervalSince1970: Double(marker.timeMS) / 1000)
+            let c = ny.dateComponents([.hour, .minute, .second, .weekday], from: d)
+            #expect(c.hour == 0 && c.minute == 0 && c.second == 0)
+            if marker.kind == .week { #expect(c.weekday == 2) }  // Monday week start respected
+        }
+
+        // 2. Leap year (2024-02-28 -> 2024-02-29 -> 2024-03-01): Feb 29 and Mar 1 both land cleanly.
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        utc.firstWeekday = 1
+        let leapCenter = try #require(utc.date(from: DateComponents(year: 2024, month: 2, day: 29, hour: 12)))
+        let leapLayout = TimelineLayout(
+            centerMS: leapCenter.timeIntervalSince1970 * 1000, secondsPerPoint: 360, width: 1000)
+        let leapMarkers = leapLayout.calendarMarkers(calendar: utc)
+        #expect(leapMarkers.contains { $0.label.contains("29") })
+        #expect(leapMarkers.contains { $0.kind == .month && $0.label == "Mar 1" })
+
+        // 3. Ultrawide 3,000pt display at daySpacing ~27pt (111 days): must NEVER truncate the right edge!
+        let ultraCenter = try #require(utc.date(from: DateComponents(year: 2026, month: 12, day: 15)))
+        let ultraLayout = TimelineLayout(
+            centerMS: ultraCenter.timeIntervalSince1970 * 1000, secondsPerPoint: 3_200, width: 3_000)
+        let ultraMarkers = ultraLayout.calendarMarkers(calendar: utc)
+        let rightMostX = try #require(ultraMarkers.last?.x)
+        #expect(rightMostX > 2_900, "Ultrawide right-edge markers truncated at x=\(rightMostX)")
+
+        // 4. Calendar-aligned minor ticks at multi-week zoom land on exact local midnights.
+        let minor3w = TimelineLayout(
+            centerMS: ultraCenter.timeIntervalSince1970 * 1000, secondsPerPoint: 1_800, width: 1000
+        ).calendarMinorTicks(calendar: ny)
+        #expect(minor3w.count >= 18)
+        for tick in minor3w {
+            let d = Date(timeIntervalSince1970: Double(tick.timeMS) / 1000)
+            let c = ny.dateComponents([.hour, .minute, .second], from: d)
+            #expect(c.hour == 0 && c.minute == 0 && c.second == 0)
+        }
+    }
+
+    @Test func randomizedCalendarMarkersSatisfyOrderingBoundsAndUniquenessInvariants() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        var seed: UInt64 = 0xCA1E_D47E
+        func next(_ bound: UInt64) -> UInt64 {
+            seed = seed &* 6364136223846793005 &+ 1
+            return (seed >> 16) % bound
+        }
+        let baseMS: Int64 = 1_767_225_600_000  // 2026-01-01 00:00:00 UTC
+        let sppGrid: [Double] = [0.02, 1.5, 60, 400, 1_200, 3_300, 8_640]
+        for trial in 0..<250 {
+            utc.firstWeekday = (trial % 2 == 0) ? 1 : 2
+            let center = baseMS + Int64(next(365 * 86_400)) * 1_000
+            let spp = sppGrid[trial % sppGrid.count]
+            let width = Double(400 + next(2_200))
+            let layout = TimelineLayout(centerMS: Double(center), secondsPerPoint: spp, width: width)
+            let markers = layout.calendarMarkers(calendar: utc, nowMS: center + 43_200_000)
+            let range = layout.visibleRange
+            #expect(markers.count <= 256)
+            for (idx, m) in markers.enumerated() {
+                #expect(m.timeMS >= range.lowerBound && m.timeMS <= range.upperBound)
+                #expect(m.x >= -0.01 && m.x <= width + 0.01)
+                #expect(!m.label.isEmpty)
+                if idx > 0 { #expect(m.timeMS > markers[idx - 1].timeMS) }
+            }
+        }
+    }
+
+    @Test func calendarMarkersFollowMachineTimeZoneAndRedrawOnSystemTimeZoneChange() throws {
+        var jerusalem = Calendar(identifier: .gregorian)
+        jerusalem.timeZone = try #require(TimeZone(identifier: "Asia/Jerusalem"))
+        var losAngeles = Calendar(identifier: .gregorian)
+        losAngeles.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+
+        // 2026-12-27 12:00 UTC across 2 days: local midnights differ by exactly 10 hours (UTC+2 vs UTC-8).
+        let centerMS: Int64 = 1_798_372_800_000
+        let layout = TimelineLayout(centerMS: Double(centerMS), secondsPerPoint: 200, width: 1000)
+        let ilMidnight = try #require(
+            layout.calendarMarkers(calendar: jerusalem).first(where: { $0.label.contains("27") }))
+        let laMidnight = try #require(
+            layout.calendarMarkers(calendar: losAngeles).first(where: { $0.label.contains("27") }))
+        #expect(laMidnight.timeMS - ilMidnight.timeMS == 10 * 3_600_000)
+
+        // Posting NSSystemTimeZoneDidChange clears the cached ruler/timecode labels and schedules redraw.
+        let view = TimelineScrubView(frame: NSRect(x: 0, y: 0, width: 800, height: 86))
+        _ = view.meetingLabel("Standup", active: true)
+        #expect(view.labelCacheCount > 0)
+        NotificationCenter.default.post(name: .NSSystemTimeZoneDidChange, object: nil)
+        #expect(view.labelCacheCount == 0)
     }
 
     @Test func consecutiveGapsWithoutInterveningSegmentMergeIntoOneCaptureOffBand() {

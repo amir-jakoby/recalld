@@ -426,7 +426,7 @@ public final class HUDViewModel {
             let durationSeconds = Double(max(60_000, bounds.upperBound - bounds.lowerBound)) / 1000.0
             // Playhead sits at center of the strip; 2.15× duration guarantees the ENTIRE narrowed
             // window [start, end] fits visibly on screen even when playhead is at `end` (now).
-            timelineSpan = min(4.5 * 86_400, max(60, durationSeconds * 2.15))
+            timelineSpan = min(90 * 86_400, max(60, durationSeconds * 2.15))
             // Proactively load timeline metadata covering the narrowed range.
             let pad = max(60_000, (bounds.upperBound - bounds.lowerBound) / 4)
             timelineVisible((bounds.lowerBound - pad)...(bounds.upperBound + pad))

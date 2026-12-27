@@ -106,7 +106,7 @@ public enum TimeRangeFilter: Sendable, Equatable {
     }
 
     /// Resolves this filter into concrete epoch-millisecond bounds `[startMS, endMS]`.
-    public func resolvedBounds(nowMS: Int64, calendar: Calendar = .current) -> ClosedRange<Int64>? {
+    public func resolvedBounds(nowMS: Int64, calendar: Calendar = .autoupdatingCurrent) -> ClosedRange<Int64>? {
         switch self {
         case .any:
             return nil
@@ -146,7 +146,9 @@ public enum TimeRangeFilter: Sendable, Equatable {
 
     /// Shifts the active window backward (`delta < 0`) or forward (`delta > 0`) by its own width,
     /// clamping the upper bound to `nowMS` so forward stepping never sails into empty future time.
-    public func shifted(byWindows delta: Int, nowMS: Int64, calendar: Calendar = .current) -> TimeRangeFilter {
+    public func shifted(byWindows delta: Int, nowMS: Int64, calendar: Calendar = .autoupdatingCurrent)
+        -> TimeRangeFilter
+    {
         guard delta != 0, let bounds = resolvedBounds(nowMS: nowMS, calendar: calendar) else { return self }
         let width = max(60_000, bounds.upperBound - bounds.lowerBound)
         let offset = Int64(delta) * width
@@ -161,7 +163,7 @@ public enum TimeRangeFilter: Sendable, Equatable {
 
     /// Doubles the active duration symmetrically around its center (Grafana "Zoom out 2×"),
     /// clamping the upper bound to `nowMS`.
-    public func zoomedOut(nowMS: Int64, calendar: Calendar = .current) -> TimeRangeFilter {
+    public func zoomedOut(nowMS: Int64, calendar: Calendar = .autoupdatingCurrent) -> TimeRangeFilter {
         guard let bounds = resolvedBounds(nowMS: nowMS, calendar: calendar) else { return self }
         let width = max(60_000, bounds.upperBound - bounds.lowerBound)
         let maxWidth: Int64 = 30 * 86_400_000
@@ -178,7 +180,7 @@ public enum TimeRangeFilter: Sendable, Equatable {
     }
 
     /// Concise badge label for the HUD top bar button.
-    public func shortLabel(nowMS: Int64, calendar: Calendar = .current) -> String {
+    public func shortLabel(nowMS: Int64, calendar: Calendar = .autoupdatingCurrent) -> String {
         switch self {
         case .any, .last5Minutes, .last15Minutes, .last30Minutes, .lastHour,
             .last3Hours, .last6Hours, .last12Hours, .last24Hours, .today, .yesterday, .last7Days:
@@ -189,7 +191,7 @@ public enum TimeRangeFilter: Sendable, Equatable {
     }
 
     public static func compactSpanLabel(
-        startMS rawStart: Int64, endMS rawEnd: Int64, nowMS: Int64, calendar: Calendar = .current
+        startMS rawStart: Int64, endMS rawEnd: Int64, nowMS: Int64, calendar: Calendar = .autoupdatingCurrent
     ) -> String {
         let startMS = min(rawStart, rawEnd)
         let endMS = max(rawStart, rawEnd)
@@ -214,7 +216,7 @@ public enum TimeRangeFilter: Sendable, Equatable {
     }
 
     /// Crisp 24-hour industrial ISO timestamp (`2026-12-25 14:21:46`) immune to AM/PM locale quirks.
-    public static func formatISO(_ ms: Int64, calendar: Calendar = .current) -> String {
+    public static func formatISO(_ ms: Int64, calendar: Calendar = .autoupdatingCurrent) -> String {
         let formatter = DateFormatter()
         formatter.calendar = calendar
         formatter.timeZone = calendar.timeZone
@@ -256,7 +258,7 @@ public enum TimeCommand: Sendable, Equatable {
 /// - Exact instants: `14:30`, `14:30:15`, `2:15pm`, `-45m`, `20m ago`, `yesterday 16:00`, `2026-12-24 10:15`, `now`
 public enum TimeInputParser {
     public static func parseCommand(
-        _ raw: String, nowMS: Int64, calendar: Calendar = .current
+        _ raw: String, nowMS: Int64, calendar: Calendar = .autoupdatingCurrent
     ) -> TimeCommand? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -319,7 +321,7 @@ public enum TimeInputParser {
         return nil
     }
 
-    public static func parse(_ raw: String, nowMS: Int64, calendar: Calendar = .current) -> Int64? {
+    public static func parse(_ raw: String, nowMS: Int64, calendar: Calendar = .autoupdatingCurrent) -> Int64? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let lower = trimmed.lowercased()
