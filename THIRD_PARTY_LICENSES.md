@@ -71,3 +71,4 @@ These model weights are **not** bundled in source or binary distributions and ar
 - **ivrit-ai/whisper-large-v3-turbo CoreML** — see upstream model card (`https://huggingface.co/eranshir/ivrit-ai-whisper-large-v3-turbo-coreml`)
 - **argmaxinc/whisperkit-coreml & openai/whisper-large-v3 tokenizer** — MIT (`https://huggingface.co/argmaxinc/whisperkit-coreml`, `https://huggingface.co/openai/whisper-large-v3`)
 - **argmaxinc/speakerkit-coreml** — Creative Commons Attribution 4.0 International (`CC-BY-4.0`, `https://huggingface.co/argmaxinc/speakerkit-coreml`)
+- **hotchpotch/bekko-embedding-v1-a8m & hotchpotch/bekko-embedding-v1-a25m** (opt-in neural embedding packs) — MIT (`https://huggingface.co/hotchpotch/bekko-embedding-v1-a25m`, `Copyright (c) hotchpotch`)
