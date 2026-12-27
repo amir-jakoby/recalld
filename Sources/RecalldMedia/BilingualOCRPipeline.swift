@@ -85,19 +85,23 @@ public struct OCRExtraction: Sendable {
 public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
     private let vision = VisionOCREngine()
     private let workers: [HebrewWorker]
-    private let laneCounter = LaneCounter()
+    private let workerPool: HebrewWorkerLeasePool
     public var hebrewLaneCount: Int { workers.count }
 
     public init(models: LocalModels, nrtrHebrewOnlyGate: Bool = true) {
         let cores = ProcessInfo.processInfo.activeProcessorCount
         let lanes = min(4, max(2, cores / 4))
         workers = (0..<lanes).map { _ in HebrewWorker(models: models, gated: nrtrHebrewOnlyGate) }
+        workerPool = HebrewWorkerLeasePool(laneCount: lanes)
     }
 
     public func warmUp() async { await vision.warmUp() }
     public func hasHebrewModel() async -> Bool { await workers[0].available }
     public func releaseMemory() async {
-        for worker in workers { await worker.unload() }
+        for (idx, worker) in workers.enumerated() {
+            await worker.unload()
+            workerPool.markUnloaded(idx)
+        }
     }
 
     /// Distinguishes genuine Hebrew text on screen (>= 1 word with >= 3 Hebrew letters, or
@@ -129,8 +133,15 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
 
     public func recognizeHebrew(_ visionPass: VisionPassResult, forceFull: Bool) async -> Observation? {
         if Task.isCancelled { return nil }
-        let hebrew = workers[laneCounter.next() % workers.count]
-        guard let detection = try? await hebrew.detect(visionPass.preparedImage) else { return nil }
+        let idx = workerPool.acquire(preferWarm: EnergySwitches.current.warmHebrewWorker)
+        let hebrew = workers[idx]
+        var loaded = false
+        defer { workerPool.release(idx, loaded: loaded) }
+        guard let detection = try? await hebrew.detect(visionPass.preparedImage) else {
+            loaded = await hebrew.isLoaded
+            return nil
+        }
+        loaded = true
         if Task.isCancelled { return nil }
         return try? await hebrew.recognize(
             detection, latinRegions: visionPass.latinRegions, latinWords: visionPass.latinWords,
@@ -147,7 +158,6 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
 
     private func extract(_ image: CGImage, hints: OCRHints) async -> OCRExtraction {
         if Task.isCancelled { return OCRExtraction([]) }
-        let hebrew = workers[laneCounter.next() % workers.count]
         let forceFull = hints.hebrewApp || hints.hebrewKeyboard || hints.hebrewScript
         let maxWidth = forceFull ? 2048 : 1920
         // Resize oversized Retina screenshots once so Vision and Rivok do not each pay for a
@@ -159,13 +169,31 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
                 image
             }
         // Overlap single-threaded CPU FP32 detection with Vision ANE (~190ms hidden inside Vision).
-        // Either tier can still succeed alone.
+        // Either tier can still succeed alone. Only lease a Hebrew worker when Hebrew OCR is needed.
         async let visionResult = try? vision.recognizeWithCoverage(prepared, maxWidth: maxWidth)
-        let detection = hints.needsHebrew ? try? await hebrew.detect(prepared) : nil
+        let leasedIndex: Int? =
+            hints.needsHebrew
+            ? workerPool.acquire(preferWarm: EnergySwitches.current.warmHebrewWorker)
+            : nil
+        var leasedLoaded = false
+        defer {
+            if let leasedIndex {
+                workerPool.release(leasedIndex, loaded: leasedLoaded)
+            }
+        }
+        let detection: RivokOCR.Detection?
+        if let leasedIndex {
+            let hebrew = workers[leasedIndex]
+            detection = try? await hebrew.detect(prepared)
+            leasedLoaded = detection != nil ? true : await hebrew.isLoaded
+        } else {
+            detection = nil
+        }
         let primary = await visionResult
         if Task.isCancelled { return OCRExtraction([]) }
         let mixed: Observation?
-        if let detection {
+        if let leasedIndex, let detection {
+            let hebrew = workers[leasedIndex]
             mixed = try? await hebrew.recognize(
                 detection, latinRegions: primary?.latinRegions ?? [], latinWords: primary?.latinWords ?? [],
                 strictASCII: primary?.strictASCII ?? [], forceFull: forceFull)
@@ -178,13 +206,64 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
             failed: primary == nil || (hints.needsHebrew && mixed == nil))
     }
 
-    private final class LaneCounter: Sendable {
-        private let counter = Mutex(0)
-        func next() -> Int {
-            counter.withLock { value in
-                let current = value
-                value &+= 1
-                return current
+    final class HebrewWorkerLeasePool: Sendable {
+        private struct State {
+            var active: [Int]
+            var loaded: [Bool]
+            var roundRobin: Int = 0
+        }
+
+        private let state: Mutex<State>
+        let laneCount: Int
+
+        init(laneCount: Int) {
+            let count = max(1, laneCount)
+            self.laneCount = count
+            self.state = Mutex(
+                State(active: Array(repeating: 0, count: count), loaded: Array(repeating: false, count: count)))
+        }
+
+        /// Prefers an idle already-loaded worker for serial jobs to avoid cold-loading duplicate
+        /// ~106 MiB ONNX sessions, while spilling cleanly to additional lanes on concurrent overlap.
+        func acquire(preferWarm: Bool) -> Int {
+            state.withLock { s in
+                if !preferWarm {
+                    let idx = s.roundRobin % laneCount
+                    s.roundRobin &+= 1
+                    s.active[idx] += 1
+                    return idx
+                }
+                if let warmIdle = (0..<laneCount).first(where: { s.active[$0] == 0 && s.loaded[$0] }) {
+                    s.active[warmIdle] += 1
+                    EnergyCounters.shared.increment(\.hebrewWarmReuses)
+                    return warmIdle
+                }
+                if let coldIdle = (0..<laneCount).first(where: { s.active[$0] == 0 }) {
+                    if s.loaded.contains(true) {
+                        EnergyCounters.shared.increment(\.hebrewColdSpills)
+                    }
+                    s.active[coldIdle] += 1
+                    return coldIdle
+                }
+                // All lanes busy: pick the least-loaded lane (lowest index breaks ties).
+                let chosen = (0..<laneCount).min(by: { s.active[$0] < s.active[$1] }) ?? 0
+                s.active[chosen] += 1
+                return chosen
+            }
+        }
+
+        func release(_ index: Int, loaded: Bool) {
+            state.withLock { s in
+                guard index >= 0 && index < laneCount else { return }
+                s.active[index] = max(0, s.active[index] - 1)
+                s.loaded[index] = loaded
+            }
+        }
+
+        func markUnloaded(_ index: Int) {
+            state.withLock { s in
+                guard index >= 0 && index < laneCount else { return }
+                s.loaded[index] = false
             }
         }
     }
@@ -193,6 +272,7 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
         let models: LocalModels
         let gated: Bool
         var engine: RivokOCR?
+        var isLoaded: Bool { engine != nil }
         var available: Bool { engine != nil || models.rivokReady }
 
         init(models: LocalModels, gated: Bool) {
@@ -225,6 +305,7 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
                 config.concurrentBatches = min(3, max(2, ProcessInfo.processInfo.activeProcessorCount / 5))
                 engine = try RivokOCR(
                     runtime: OrtRuntime(intraOpThreads: 1), modelsDirectory: models.rivok.path, configuration: config)
+                EnergyCounters.shared.increment(\.hebrewWorkerLoads)
             }
             guard let engine else { throw ModelError.inferenceFailed }
             return try engine.detect(BGRImage(image))
