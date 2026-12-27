@@ -7,12 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-25
+## [0.1.5] - 2026-12-27
+
+Eliminates false **"Needs Attention — System audio is silent"** alerts when your Mac's speakers are muted or when browsers and chat apps keep an idle audio stream open.
+
+### Fixed
+- **Muted speakers & idle audio tabs ([#7](https://github.com/amir-jakoby/recalld/pull/7)):** `SilenceDetector` now remembers once real system audio has flowed in the session (persisting across tap park/resume and audio route changes) and checks whether macOS default output is muted (`kAudioDevicePropertyMute`) lazily at the 10 s threshold. Real System Audio Recording permission denials on an unmuted Mac still alert immediately.
+
+## [0.1.4] - 2026-12-27
+
+Cuts background energy consumption and memory footprint across both active desktop work and idle sessions without reducing capture fidelity or features. In live battery measurements on Apple Silicon, `replayd`-billed energy dropped **75%** (`4.0×`), interrupt wakeups dropped **89%** (`9.3×`), and median physical memory footprint dropped **32%**.
+
+### Performance & Energy
+- **Per-window blank-title meeting cache ([#6](https://github.com/amir-jakoby/recalld/pull/6)):** Stops blank background windows from forcing full off-screen `SCShareableContent` scans every 6 seconds, with 60 s reconciliation, automatic per-app fallback if a hidden meeting window is ever discovered, and deterministic matcher filtering for unsupported dedicated apps.
+- **Selective NV12 two-plane locality bound ([#6](https://github.com/amir-jakoby/recalld/pull/6)):** Proves small localized screen edits (typing, caret blink, chat messages) are fuzzy duplicates directly on memory-backed `420v` Y/CbCr planes before paying for full-resolution RGB conversion, with color-matrix metadata guards, an exact `Uq` upper bound, and zero overhead during scrolling.
+- **Verified PID-to-bundle cache & late termination check ([#6](https://github.com/amir-jakoby/recalld/pull/6)):** Caches process start-time-verified bundle identities for meeting discovery and checks `isTerminated` only on matching apps.
+- **Closed-menu EventKit skip & shared disk capacity ([#6](https://github.com/amir-jakoby/recalld/pull/6)):** Stops polling EventKit every 5 s while the menu bar popover is closed, reuses `CaptureCoordinator`'s fresh capacity reading (`<= 5 s`), and switches meeting transitions to a dedicated external-call probe.
+- **Warm Hebrew OCR worker pool ([#6](https://github.com/amir-jakoby/recalld/pull/6)):** Reuses an already-loaded Rivok ONNX worker for serial Hebrew frames instead of cold-loading duplicate ~106 MiB sessions, while spilling cleanly to parallel lanes on backlog overlap.
+- **Energy telemetry & passive `v6` meter ([#6](https://github.com/amir-jakoby/recalld/pull/6)):** Adds bounded integer counters, independent `RECALLD_ENERGY_*` rollback switches, and `scripts/energy-meter.c` + `scripts/read-energy-meter.py` for `proc_pid_rusage` v6 measurement.
+
+## [0.1.3] - 2026-12-26
+
+Hardens private/incognito browsing protection to fail closed under load and eliminates future-looking ghost boxes on the HUD timeline.
+
+### Security & Privacy
+- **Fail-closed incognito & private browsing detection ([#5](https://github.com/amir-jakoby/recalld/pull/5)):** Uses batched `AXUIElementCopyMultipleAttributeValues`, a `< 1 ms` top-level `AXWindow` check, a `120 ms` browser AX budget, and a fail-closed gate with per-window privacy caching so Dia, Chrome, Safari, and other private windows never leak during slow page loads or tab switches. Visible background private windows are also masked out of `SCStream` via public AX window bounds.
+
+### Fixed
+- **HUD timeline bounds & quiet tails ([#5](https://github.com/amir-jakoby/recalld/pull/5)):** Clamps active segments, quiet tails, meeting spans, and time-picker jumps to `min(now, archive bounds)` so no ghost box appears past the playhead and quiet tails never bleed across `"Capture off"` gaps.
+
+## [0.1.2] - 2026-12-26
+
+Improves bilingual Hebrew + English ("Hebrish") OCR accuracy on dark-mode chat apps and mixed-script screens.
+
+### Fixed
+- **Configured Hebrew apps & mixed-script probing ([#4](https://github.com/amir-jakoby/recalld/pull/4)):** Wires configured Hebrew app bundles (including Slack, WhatsApp, Telegram, and Messages) through to `ArchiveIndexer`, keeps confirmed-Hebrew windows on full Rivok passes, preserves untouched parent Hebrew lines during ROI merges, and focuses fallback Hebrew probing on Vision-uncovered non-Latin crops (`maxSide = 1280`).
+
+## [0.1.1] - 2026-12-26
+
+Delivers major speedups across storage, search, HUD scrubbing, OCR throughput, and MCP queries alongside HUD time-range controls.
 
 ### Added
-- **Pure Swift 6.4 local visual & audio memory engine** for macOS 27+ on Apple Silicon with no first-party network code, verified zero-network CLI/MCP helper, disabled ONNX telemetry, and local-only `.noindex` storage.
-- **Instant AppKit Recall HUD (`⌥⇧Space`)** with 120 Hz trackpad scrubbing, cursor-anchored image zoom (`1×–6×`), full-screen mode, Preview-style bidirectional English + Hebrew ("Hebrish") Live Text selection, and click-to-switch dual-window call view (`Both` / `My Screen` / `Call Window` + floating PiP).
-- **Hardware HEVC capture & 3-tier bilingual extraction:** Active-display `SCStream` + background meeting window capture (`Zoom`, `Microsoft Teams`, `Slack`, `Google Meet`, `FaceTime`), fragmented `.mov` GOP-30 recording, `thumbs.db` preview cache, read-only AX-lite, Apple Vision `.accurate` OCR, and local ONNX `Rivok/paddleocr-hebrew` OCR emitting `RCL1` line boxes.
-- **Bilingual meeting recording & transcription:** Core Audio Process Taps + meeting-triggered or manual mic capture into separate AAC tracks, auto-transcribe during calls, dual-checkpoint `WhisperKit` (`ivrit-ai` Hebrew/Hebrish + stock `whisper-large-v3-turbo` English), offline speaker diarization, voiceprint learning, and synchronized HUD audio playback.
-- **13-tool read-only stdio MCP server & CLI (`recalld-cli` / `Contents/Helpers/recalld`):** `get_status`, `activity_summary`, `search_memory`, `get_timeline`, `get_frame_context`, `get_screenshot`, `list_meetings`, `get_meeting_transcript`, `get_recent_context`, `get_meeting_brief`, `find_errors_seen`, `person_timeline`, and `semantic_search`, with `--since`/`--apps` scoping and separate `audit.db`.
-- **Verification & formal specs:** Deterministic replay harness (`--hud-fixture demo`), ASan/TSan CI verification, TLA+ formal models & Swift DST trace checks (`specs/`), GitHub Actions CI/CD, security hardening (`zizmor`, `gitleaks`, dependency review), and Apache-2.0 licensing.
+- **HUD time range & jump-to-time picker ([#1](https://github.com/amir-jakoby/recalld/pull/1)):** Narrow the timeline to preset or custom ranges (e.g. last 30 m, 1 h, today, custom calendar dates) and jump directly to an exact timestamp.
+
+### Performance
+- **100× performance autoresearch across core subsystems ([#3](https://github.com/amir-jakoby/recalld/pull/3)):** Accelerates retention pruning, HUD archive bounds, backlog health queries, OCR queue selection, and Hebrew CTC crop caching, with an additive `v7 → v8` SQLite migration.
+
+### Fixed
+- **Low-disk protection & meeting visibility ([#2](https://github.com/amir-jakoby/recalld/pull/2)):** Protects small archives under the low-disk guard, surfaces recent meetings in the HUD `All` rail, and isolates test scratch directories.
+
+## [0.1.0] - 2026-12-25
+
+Initial public release of `recalld` — a local-first macOS visual and audio memory engine in Pure Swift 6.4 for Apple Silicon (macOS 27+).
+
+### Added
+- **Local-first visual & audio capture:** Hardware HEVC `.mov` recording, background meeting window capture (`Zoom`, `Microsoft Teams`, `Slack`, `Google Meet`, `FaceTime`), Core Audio Process Taps + mic recording, and local-only `.noindex` storage with zero first-party network code.
+- **Instant AppKit Recall HUD (`⌥⇧Space`):** 120 Hz trackpad scrubbing, cursor-anchored zoom (`1×–6×`), bidirectional English + Hebrew Live Text selection, and dual-window call view (`Both` / `My Screen` / `Call Window` + PiP).
+- **3-tier bilingual extraction & transcription:** AX-lite, Apple Vision `.accurate`, local ONNX `Rivok/paddleocr-hebrew` (`RCL1` boxes), dual-checkpoint `WhisperKit` (`ivrit-ai` Hebrew + `whisper-large-v3-turbo` English), offline speaker diarization, and voiceprint learning.
+- **13-tool read-only stdio MCP server & CLI:** `recalld` helper binary with `--since`/`--apps` scoping and separate `audit.db`.
+- **Verification & licensing:** Deterministic replay harness, ASan/TSan CI, TLA+ formal models, SLSA release attestations, Apple Developer ID signing/notarization, and Apache-2.0 license.
+
+[Unreleased]: https://github.com/amir-jakoby/recalld/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/amir-jakoby/recalld/compare/v0.1.4...v0.1.5
+[0.1.4]: https://github.com/amir-jakoby/recalld/compare/v0.1.3...v0.1.4
+[0.1.3]: https://github.com/amir-jakoby/recalld/compare/v0.1.2...v0.1.3
+[0.1.2]: https://github.com/amir-jakoby/recalld/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/amir-jakoby/recalld/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/amir-jakoby/recalld/releases/tag/v0.1.0

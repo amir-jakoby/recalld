@@ -227,14 +227,39 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
-          cat > "$NOTES_FILE" <<'EOF'
-          Verify downloaded artifacts with:
-          ```bash
-          shasum -a 256 -c SHA256SUMS.txt
-          gh attestation verify Recalld-*.dmg --repo amir-jakoby/recalld
-          ```
-          EOF
+          /usr/bin/python3 - "$VERSION" "$NOTES_FILE" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          version, out_path = sys.argv[1], Path(sys.argv[2])
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8") if Path("CHANGELOG.md").exists() else ""
+          pattern = re.compile(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(changelog)
+          sections = []
+          if match and match.group(1).strip():
+              sections.append(match.group(1).strip())
+          sections.append(
+              "### Install or Upgrade (Apple Silicon · macOS 27+)\n"
+              "```bash\n"
+              "# Fresh install\n"
+              "brew install --cask amir-jakoby/tap/recalld\n\n"
+              "# Upgrade an existing install\n"
+              "brew upgrade --cask recalld\n"
+              "```\n\n"
+              "### Verify Artifacts\n"
+              "```bash\n"
+              "shasum -a 256 -c SHA256SUMS.txt\n"
+              f"gh attestation verify Recalld-{version}-arm64.dmg --repo amir-jakoby/recalld\n"
+              "```"
+          )
+          out_path.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
+          PY
           gh release create "$RELEASE_TAG" \
             dist/Recalld-*.dmg dist/Recalld-*.zip dist/SHA256SUMS.txt \
             --title "Recalld ${RELEASE_TAG}" \
