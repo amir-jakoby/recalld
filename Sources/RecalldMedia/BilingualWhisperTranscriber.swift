@@ -19,10 +19,14 @@ public struct TranscribedUtterance: Sendable {
     public let offsetMS: Int64
     public let durationMS: Int64
     public let transcript: Transcript
-    public init(offsetMS: Int64, durationMS: Int64, transcript: Transcript) {
+    /// Calibrated auto-detection confidence in `0...1` when produced in `Auto EN/HE` mode;
+    /// `nil` for manual (`en`/`he`), promoted, or repaired transcriptions.
+    public let confidence: Float?
+    public init(offsetMS: Int64, durationMS: Int64, transcript: Transcript, confidence: Float? = nil) {
         self.offsetMS = offsetMS
         self.durationMS = durationMS
         self.transcript = transcript
+        self.confidence = confidence
     }
 }
 
@@ -147,24 +151,42 @@ public actor BilingualWhisperTranscriber: RecalldCore.Transcriber, MeetingTransc
         await gate.enter()
         defer { gate.leave() }
         try Task.checkCancellation()
+        let ranges = VADChunker().ranges(in: samples)
+        guard !ranges.isEmpty else { return [] }
+
+        let verdicts: [AutoLanguageVerdict?]
+        if mode == .auto {
+            let planned = try await SpeechLanguageDetector.planSegment(in: samples, ranges: ranges) { window in
+                try await self.worker.detectLanguage(window)
+            }
+            verdicts = planned.map(Optional.some)
+        } else {
+            verdicts = Array(repeating: nil, count: ranges.count)
+        }
+
         var output = [TranscribedUtterance]()
-        // Detect language once per 60s segment on its first substantial speech window instead of
-        // repeating full-encoder language detection on every 10s VAD slice.
-        var segmentMode = mode
-        for range in VADChunker().ranges(in: samples) {
+        for (idx, range) in ranges.enumerated() {
             try Task.checkCancellation()
             var input = Array(samples[range])
             let padding = 10 * VADChunker.rate - input.count
             if padding > 0 { input.append(contentsOf: repeatElement(0, count: padding)) }
             let duration = Int64(range.count / 16)
-            let transcript = try await worker.infer(input, mode: segmentMode, speaker: speaker, duration: duration)
-            if !transcript.text.isEmpty {
-                if segmentMode == .auto && transcript.text.count >= 16 {
-                    segmentMode = transcript.language == "en" ? .en : .he
+            let verdict = verdicts[idx]
+            let chosenLanguage: String =
+                switch mode {
+                case .en: "en"
+                case .he: "he"
+                case .auto: verdict?.language ?? "he"
                 }
+            let releaseOpposite = mode != .auto
+            let transcript = try await worker.infer(
+                input, language: chosenLanguage, releaseOpposite: releaseOpposite, speaker: speaker, duration: duration)
+            if !transcript.text.isEmpty {
+                let conf = verdict?.persistedConfidence(decodedText: transcript.text)
                 output.append(
                     TranscribedUtterance(
-                        offsetMS: Int64(range.lowerBound / 16), durationMS: duration, transcript: transcript))
+                        offsetMS: Int64(range.lowerBound / 16), durationMS: duration,
+                        transcript: transcript, confidence: conf))
             }
         }
         return output
@@ -173,8 +195,11 @@ public actor BilingualWhisperTranscriber: RecalldCore.Transcriber, MeetingTransc
 
 private final class WhisperWorker: Sendable {
     private enum Command: Sendable {
+        case detect(
+            samples: [Float],
+            reply: CheckedContinuation<(language: String, langProbs: [String: Float]), any Error>)
         case infer(
-            samples: [Float], mode: MeetingLanguageMode, speaker: String, duration: Int64,
+            samples: [Float], language: String, releaseOpposite: Bool, speaker: String, duration: Int64,
             reply: CheckedContinuation<Transcript, any Error>)
         case release(CheckedContinuation<Void, Never>)
     }
@@ -201,34 +226,27 @@ private final class WhisperWorker: Sendable {
                     english = nil
                     hebrew = nil
                     reply.resume()
-                case .infer(let samples, let mode, let speaker, let duration, let reply):
+                case .detect(let samples, let reply):
                     do {
-                        let language: String
-                        switch mode {
-                        case .en:
-                            language = "en"
-                            if hebrew != nil {
-                                EnergyCounters.shared.increment(\.asrReleaseOppositeLanguage)
-                            }
-                            hebrew = nil
-                        case .he:
-                            language = "he"
-                            if english != nil {
-                                EnergyCounters.shared.increment(\.asrReleaseOppositeLanguage)
-                            }
-                            english = nil
-                        case .auto:
-                            if english == nil {
-                                english = try await Self.load(
-                                    models.english, tokenizer: models.tokenizer, compute: compute)
-                                EnergyCounters.shared.increment(\.asrEnglishLoads)
-                            }
-                            guard let detector = english else { throw ModelError.inferenceFailed }
-                            let detected = try await detector.detectLangauge(audioArray: samples).language
-                            language = mode.language(detected: detected)
+                        if english == nil {
+                            english = try await Self.load(
+                                models.english, tokenizer: models.tokenizer, compute: compute)
+                            EnergyCounters.shared.increment(\.asrEnglishLoads)
                         }
+                        guard let detector = english else { throw ModelError.inferenceFailed }
+                        let result = try await detector.detectLangauge(audioArray: samples)
+                        reply.resume(returning: (language: result.language, langProbs: result.langProbs))
+                    } catch {
+                        reply.resume(throwing: error as? ModelError ?? .inferenceFailed)
+                    }
+                case .infer(let samples, let language, let releaseOpposite, let speaker, let duration, let reply):
+                    do {
                         let engine: OfflineWhisperKit
                         if language == "en" {
+                            if releaseOpposite && hebrew != nil {
+                                EnergyCounters.shared.increment(\.asrReleaseOppositeLanguage)
+                                hebrew = nil
+                            }
                             if english == nil {
                                 english = try await Self.load(
                                     models.english, tokenizer: models.tokenizer, compute: compute)
@@ -237,6 +255,10 @@ private final class WhisperWorker: Sendable {
                             guard let loaded = english else { throw ModelError.inferenceFailed }
                             engine = loaded
                         } else {
+                            if releaseOpposite && english != nil {
+                                EnergyCounters.shared.increment(\.asrReleaseOppositeLanguage)
+                                english = nil
+                            }
                             if hebrew == nil {
                                 hebrew = try await Self.load(models.hebrew, tokenizer: models.hebrew, compute: compute)
                                 EnergyCounters.shared.increment(\.asrHebrewLoads)
@@ -278,12 +300,21 @@ private final class WhisperWorker: Sendable {
         }
     }
 
-    func infer(_ samples: [Float], mode: MeetingLanguageMode, speaker: String, duration: Int64) async throws
-        -> Transcript
-    {
+    func detectLanguage(_ samples: [Float]) async throws -> (language: String, langProbs: [String: Float]) {
+        try await withCheckedThrowingContinuation { reply in
+            let result = commands.yield(.detect(samples: samples, reply: reply))
+            if case .terminated = result { reply.resume(throwing: CancellationError()) }
+        }
+    }
+
+    func infer(
+        _ samples: [Float], language: String, releaseOpposite: Bool, speaker: String, duration: Int64
+    ) async throws -> Transcript {
         try await withCheckedThrowingContinuation { reply in
             let result = commands.yield(
-                .infer(samples: samples, mode: mode, speaker: speaker, duration: duration, reply: reply))
+                .infer(
+                    samples: samples, language: language, releaseOpposite: releaseOpposite,
+                    speaker: speaker, duration: duration, reply: reply))
             if case .terminated = result { reply.resume(throwing: CancellationError()) }
         }
     }

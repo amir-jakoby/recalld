@@ -47,7 +47,20 @@ actor ArchiveIndexer {
     private var appLumaLRU: [String: [(timeMS: Int64, grid: LumaGrid)]] = [:]
     private var windowHebrewState: [String: (lastProbeMS: Int64, confirmedHe: Bool)] = [:]
     private var parentObservations: [String: [TextSource: Observation]] = [:]
-    private var meetingHebrewStreak: [Int64: Int] = [:]
+    /// Channels (`"\(meetingID):\(channel)"`) that already completed their bounded one-time
+    /// retroactive repair pass once all earliest-4 segments finished draining.
+    private var repairedMeetingChannels: Set<String> = []
+    /// Channels touched by committed auto-mode audio work since the last drain-time repair pass.
+    private var dirtyAutoMeetingChannels: Set<MeetingChannel> = []
+    /// Per-session guard against retrying a segment whose repair failed transiently.
+    private var attemptedRepairSegments: Set<Int64> = []
+    private static let maxRepairsPerChannel = 4
+
+    private struct MeetingChannel: Hashable, Sendable {
+        let meetingID: Int64
+        let channel: String
+        var key: String { "\(meetingID):\(channel)" }
+    }
     private var enabled = false
     private var picturesEnabled = false
     private var forceDrainPictures = false
@@ -1181,6 +1194,7 @@ actor ArchiveIndexer {
             do {
                 guard let job = try await nextAudio() else {
                     if wasForced != nil || wasForceDrain {
+                        await repairDirtyMeetingChannelsOnDrain()
                         if wasForced != nil { forcedAudioMeetingID = nil }
                         if wasForceDrain { forceDrainAudio = false }
                         await speech.releaseMemory()
@@ -1192,8 +1206,10 @@ actor ArchiveIndexer {
                         break
                     }
                     if version == audioRevision {
-                        // Release Whisper CoreML models once transcription drains, then run
-                        // post-call speaker diarization & local meeting briefs on finished meetings.
+                        // Evaluate bounded channel repairs once pending audio finishes draining
+                        // (identical for both newest-first normal queues and oldest-first forced queues),
+                        // BEFORE unloading Whisper or running diarization and meeting briefs.
+                        await repairDirtyMeetingChannelsOnDrain()
                         await speech.releaseMemory()
                         await diarizePendingMeetings()
                         await diarizer.releaseMemory()
@@ -1238,8 +1254,13 @@ actor ArchiveIndexer {
                     continue
                 }
                 guard audioActive && !Task.isCancelled else { break }
-                try await publish(job, utterances: utterances)
-                recordLanguage(for: job, utterances: utterances)
+                let committed = try await publish(job, utterances: utterances, effectiveMode: effectiveMode)
+                if committed, job.mode == .auto, let meeting = job.meeting {
+                    let target = MeetingChannel(meetingID: meeting, channel: job.chunk.channel)
+                    if !repairedMeetingChannels.contains(target.key) {
+                        dirtyAutoMeetingChannels.insert(target)
+                    }
+                }
                 speechError = nil
                 if dynamicAudioPace > .zero && forcedAudioMeetingID == nil {
                     try? await Task.sleep(for: dynamicAudioPace)
@@ -1254,14 +1275,18 @@ actor ArchiveIndexer {
         }
     }
 
-    private func publish(_ job: AudioJob, utterances: [TranscribedUtterance]) async throws {
+    @discardableResult
+    private func publish(
+        _ job: AudioJob, utterances: [TranscribedUtterance], effectiveMode: MeetingLanguageMode
+    ) async throws -> Bool {
         try await store.pool.write { db in
             try db.execute(
                 sql: """
                     UPDATE audio_segments SET asr_status='done' WHERE id=? AND asr_status='pending'
                       AND status IN ('finalized','recovered')
                     """, arguments: [job.id])
-            guard db.changesCount == 1 else { return }
+            guard db.changesCount == 1 else { return false }
+            let persistAutoConfidence = job.mode == .auto && effectiveMode == .auto
             for fragment in utterances {
                 let text = fragment.transcript
                 guard fragment.offsetMS >= 0, fragment.durationMS >= 0, !text.text.isEmpty,
@@ -1269,50 +1294,440 @@ actor ArchiveIndexer {
                 else { continue }
                 let start = job.chunk.startMS + fragment.offsetMS
                 let end = min(job.chunk.endMS, start + fragment.durationMS)
+                // Only true auto-mode detections persist calibrated `confidence`; manual, promoted,
+                // and repaired segments store NULL so they can never self-reinforce promotion or
+                // re-trigger retroactive repair.
+                let storedConfidence: Double? = persistAutoConfidence ? fragment.confidence.map(Double.init) : nil
                 try db.execute(
                     sql: """
                         INSERT INTO transcript_chunks(meeting_id,audio_segment_id,audio_offset_ms,started_at_ms,
-                            ended_at_ms,published_seq,channel,speaker_label,language,engine,text,word_timings_blob)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                            ended_at_ms,published_seq,channel,speaker_label,language,engine,confidence,text,word_timings_blob)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
                         """,
                     arguments: [
                         job.meeting, job.id, fragment.offsetMS, start, end, try ArchiveIngest.nextSequence(db),
                         job.chunk.channel, text.speaker, text.language,
                         text.language == "en" ? "whisperkit_en_turbo" : "whisperkit_ivrit_turbo",
-                        text.text, text.wordTimings,
+                        storedConfidence, text.text, text.wordTimings,
                     ])
                 let chunkID = db.lastInsertedRowID
                 Self.upsertSemanticVector(
                     in: db, kind: "transcript", itemID: chunkID, capturedAtMS: start, text: text.text)
             }
+            return true
         }
     }
 
-    /// Once a meeting in `auto` mode has >= 2 confirmed Hebrew utterances, route subsequent chunks
-    /// directly to `ivrit-ai` (which excels at both Hebrew and Hebrish) so Whisper skips loading
-    /// the 1.5 GB English model for per-chunk language detection.
+    /// Single DB-authoritative, channel-scoped, chronology-safe promotion policy (identical across
+    /// live runs, restarts, newest-first normal queues, and oldest-first forced queues):
+    /// - Manual `.en` / `.he` modes always bypass promotion.
+    /// - In `.auto` mode, promote `job` to `.he` ONLY when:
+    ///   1. The SAME `(meeting, channel)` has `>= 2` distinct confirmed auto-detected Hebrew segments
+    ///      (`confidence >= 0.50`) strictly EARLIER than `job.chunk.startMS`, AND
+    ///   2. That `(meeting, channel)` has `0` confirmed auto-detected English segments (`confidence >= 0.80`).
+    /// This ensures unknown channels and earlier unobserved time ranges (e.g. a real English intro
+    /// drained last by a newest-first queue) always run `.auto` detection.
     private func resolvedMode(for job: AudioJob) async -> MeetingLanguageMode {
         guard job.mode == .auto, let meeting = job.meeting else { return job.mode }
-        if meetingHebrewStreak[meeting] == nil {
-            let count =
-                (try? await store.pool.read { db in
+        let channel = job.chunk.channel
+        let startMS = job.chunk.startMS
+        let counts: (earlierHebrewSegments: Int, channelConfidentEnglishSegments: Int) =
+            (try? await store.pool.read { db in
+                let he =
                     try Int.fetchOne(
                         db,
-                        sql: "SELECT count(*) FROM transcript_chunks WHERE meeting_id=? AND language='he'",
-                        arguments: [meeting])
-                }) ?? 0
-            meetingHebrewStreak[meeting] = count
-        }
-        return (meetingHebrewStreak[meeting] ?? 0) >= 2 ? .he : .auto
+                        sql: """
+                            SELECT count(DISTINCT t.audio_segment_id)
+                            FROM transcript_chunks t
+                            JOIN audio_segments a ON a.id = t.audio_segment_id
+                            WHERE t.meeting_id = ? AND t.channel = ?
+                              AND a.started_at_ms < ?
+                              AND t.language = 'he'
+                              AND t.confidence >= ?
+                            """,
+                        arguments: [
+                            meeting, channel, startMS, Double(SpeechLanguageDetector.hebrewConfidentThreshold),
+                        ]) ?? 0
+                let enOnChannel =
+                    try Int.fetchOne(
+                        db,
+                        sql: """
+                            SELECT count(DISTINCT audio_segment_id) FROM transcript_chunks
+                            WHERE meeting_id = ? AND channel = ? AND audio_segment_id IS NOT NULL
+                              AND language = 'en'
+                              AND confidence >= ?
+                            """,
+                        arguments: [meeting, channel, Double(SpeechLanguageDetector.englishConfidentThreshold)]) ?? 0
+                return (he, enOnChannel)
+            }) ?? (0, 0)
+        return (counts.earlierHebrewSegments >= 2 && counts.channelConfidentEnglishSegments == 0) ? .he : .auto
     }
 
-    private func recordLanguage(for job: AudioJob, utterances: [TranscribedUtterance]) {
-        guard job.mode == .auto, let meeting = job.meeting, !utterances.isEmpty else { return }
-        let hebrewCount = utterances.filter { $0.transcript.language != "en" }.count
-        if hebrewCount > 0 {
-            meetingHebrewStreak[meeting, default: 0] += hebrewCount
-        } else if (meetingHebrewStreak[meeting] ?? 0) < 2 {
-            meetingHebrewStreak[meeting] = 0
+    private struct OriginalChunkSnapshot: Sendable, Equatable {
+        let id: Int64
+        let offsetMS: Int64
+        let publishedSeq: Int64
+        let language: String
+        let confidence: Double?
+        let speakerLabel: String
+        let text: String
+    }
+
+    private struct RepairCandidate: Sendable {
+        let segmentID: Int64
+        let meetingID: Int64
+        let chunk: AudioChunk
+        let originals: [OriginalChunkSnapshot]
+    }
+
+    /// Evaluates dirty `(meetingID, channel)` pairs once pending audio drains (covering both
+    /// newest-first normal queues and oldest-first forced queues identically) before releasing
+    /// Whisper or generating diarization / meeting briefs.
+    /// Retains any interrupted target and every remaining unprocessed target in
+    /// `dirtyAutoMeetingChannels` on cancellation so resuming finishes them cleanly.
+    private func repairDirtyMeetingChannelsOnDrain() async {
+        guard audioActive && !Task.isCancelled, !dirtyAutoMeetingChannels.isEmpty else { return }
+        let pending = dirtyAutoMeetingChannels.sorted {
+            ($0.meetingID, $0.channel) < ($1.meetingID, $1.channel)
+        }
+        for target in pending {
+            guard audioActive && !Task.isCancelled else { break }
+            let completed = await repairUncertainEnglishSegments(for: target.meetingID, channel: target.channel)
+            if completed {
+                dirtyAutoMeetingChannels.remove(target)
+            } else {
+                break
+            }
+        }
+    }
+
+    /// Bounded, idempotent, channel-scoped, cancellation- and retention-safe retroactive repair for
+    /// independently uncertain auto-mode English segments (`confidence < 0.80`) within the earliest
+    /// `maxRepairsPerChannel` segments of `(meetingID, channel)` once that SAME channel confirms
+    /// `>= 2` distinct Hebrew segments and has `0` confident English segments.
+    ///
+    /// Returns `true` if the channel check completed without cancellation (safe to dequeue from
+    /// `dirtyAutoMeetingChannels`), or `false` if interrupted by pause/cancellation.
+    @discardableResult
+    private func repairUncertainEnglishSegments(for meetingID: Int64, channel: String) async -> Bool {
+        guard audioActive && !Task.isCancelled else { return false }
+        let channelKey = "\(meetingID):\(channel)"
+        guard !repairedMeetingChannels.contains(channelKey) else { return true }
+
+        let (eligible, hasPendingEarliest, candidates): (Bool, Bool, [RepairCandidate]) =
+            (try? await store.pool.read { db in
+                guard
+                    try String.fetchOne(
+                        db, sql: "SELECT language_mode FROM meetings WHERE id = ?", arguments: [meetingID])
+                        == "auto"
+                else { return (false, false, []) }
+                let hebrewSegments =
+                    try Int.fetchOne(
+                        db,
+                        sql: """
+                            SELECT count(DISTINCT audio_segment_id) FROM transcript_chunks
+                            WHERE meeting_id = ? AND channel = ? AND audio_segment_id IS NOT NULL
+                              AND language = 'he' AND confidence >= ?
+                            """,
+                        arguments: [meetingID, channel, Double(SpeechLanguageDetector.hebrewConfidentThreshold)]) ?? 0
+                guard hebrewSegments >= 2 else { return (false, true, []) }
+
+                let confidentEnglish =
+                    try Int.fetchOne(
+                        db,
+                        sql: """
+                            SELECT count(DISTINCT audio_segment_id) FROM transcript_chunks
+                            WHERE meeting_id = ? AND channel = ? AND audio_segment_id IS NOT NULL
+                              AND language = 'en' AND confidence >= ?
+                            """,
+                        arguments: [meetingID, channel, Double(SpeechLanguageDetector.englishConfidentThreshold)]) ?? 0
+                guard confidentEnglish == 0 else { return (true, false, []) }
+
+                // Check whether any of the earliest `maxRepairsPerChannel` segments on this channel
+                // are still pending or open (e.g. during a live call) before marking the channel done.
+                let pendingInEarliest =
+                    try Int.fetchOne(
+                        db,
+                        sql: """
+                            WITH earliest AS (
+                                SELECT id, status, asr_status FROM audio_segments
+                                WHERE meeting_id = ? AND channel = ?
+                                ORDER BY started_at_ms ASC, id ASC
+                                LIMIT ?
+                            )
+                            SELECT count(*) FROM earliest
+                            WHERE status = 'open' OR asr_status = 'pending'
+                            """, arguments: [meetingID, channel, Self.maxRepairsPerChannel]) ?? 0
+
+                // Strictly cap the candidate window to the earliest `maxRepairsPerChannel` segments
+                // of `(meetingID, channel)` so rework stays bounded even across restarts.
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        WITH earliest AS (
+                            SELECT id FROM audio_segments
+                            WHERE meeting_id = ? AND channel = ?
+                            ORDER BY started_at_ms ASC, id ASC
+                            LIMIT ?
+                        )
+                        SELECT a.id, a.channel, a.file_rel_path, a.started_at_ms, a.ended_at_ms
+                        FROM audio_segments a
+                        JOIN earliest e ON e.id = a.id
+                        WHERE a.status IN ('finalized', 'recovered')
+                          AND a.asr_status = 'done'
+                          AND a.ended_at_ms IS NOT NULL
+                          AND EXISTS (
+                              SELECT 1 FROM transcript_chunks t
+                              WHERE t.audio_segment_id = a.id AND t.language = 'en'
+                                AND t.confidence IS NOT NULL AND t.confidence < ?
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM transcript_chunks t
+                              WHERE t.audio_segment_id = a.id
+                                AND (t.language != 'en' OR t.confidence IS NULL OR t.confidence >= ?)
+                          )
+                        ORDER BY a.started_at_ms ASC, a.id ASC
+                        """,
+                    arguments: [
+                        meetingID, channel, Self.maxRepairsPerChannel,
+                        Double(SpeechLanguageDetector.englishConfidentThreshold),
+                        Double(SpeechLanguageDetector.englishConfidentThreshold),
+                    ])
+
+                var out: [RepairCandidate] = []
+                for row in rows {
+                    let segID: Int64 = row["id"]
+                    let existing = try Self.fetchChunkSnapshots(db, segmentID: segID)
+                    guard !existing.isEmpty else { continue }
+                    out.append(
+                        RepairCandidate(
+                            segmentID: segID,
+                            meetingID: meetingID,
+                            chunk: AudioChunk(
+                                startMS: row["started_at_ms"], endMS: row["ended_at_ms"],
+                                channel: row["channel"], path: row["file_rel_path"]),
+                            originals: existing))
+                }
+                return (true, pendingInEarliest > 0, out)
+            }) ?? (false, true, [])
+
+        guard eligible else { return true }
+
+        var cancelled = false
+        for candidate in candidates {
+            guard audioActive && !Task.isCancelled else {
+                cancelled = true
+                break
+            }
+            guard !attemptedRepairSegments.contains(candidate.segmentID) else { continue }
+            guard let url = try? store.paths.mediaFile(candidate.chunk.path, audio: true),
+                FileManager.default.fileExists(atPath: url.path)
+            else {
+                attemptedRepairSegments.insert(candidate.segmentID)
+                try? await clearUncertainConfidenceIfUnchanged(candidate)
+                continue
+            }
+
+            let repaired: [TranscribedUtterance]
+            do {
+                await inferenceGate.enter()
+                defer { inferenceGate.leave() }
+                guard audioActive && !Task.isCancelled else {
+                    cancelled = true
+                    break
+                }
+                repaired = try await speech.utterances(candidate.chunk, mode: .he)
+            } catch is CancellationError {
+                cancelled = true
+                break
+            } catch {
+                // Transient inference failure: preserve originals intact and avoid looping this session.
+                attemptedRepairSegments.insert(candidate.segmentID)
+                continue
+            }
+
+            guard audioActive && !Task.isCancelled else {
+                cancelled = true
+                break
+            }
+            attemptedRepairSegments.insert(candidate.segmentID)
+
+            // Require a complete, valid, non-partial replacement:
+            // - exact language == "he" and strictly positive duration on every fragment
+            // - non-whitespace trimmed text on every fragment
+            // - deterministic VAD offset coverage of every original utterance offset
+            // - positive Hebrew script evidence (>= 2 Hebrew scalars)
+            let chunkDuration = candidate.chunk.endMS - candidate.chunk.startMS
+            let originalOffsets = Set(candidate.originals.map(\.offsetMS))
+            let repairedOffsets = Set(repaired.map(\.offsetMS))
+            let allValid =
+                !repaired.isEmpty
+                && repaired.count >= candidate.originals.count
+                && originalOffsets.isSubset(of: repairedOffsets)
+                && repaired.allSatisfy { fragment in
+                    let trimmed = fragment.transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return fragment.offsetMS >= 0 && fragment.durationMS > 0
+                        && fragment.offsetMS <= chunkDuration
+                        && !trimmed.isEmpty
+                        && fragment.transcript.language == "he"
+                }
+            let totalHebrewScalars = repaired.reduce(0) {
+                $0 + SpeechLanguageDetector.hebrewScalarCount(in: $1.transcript.text)
+            }
+            guard allValid && totalHebrewScalars >= 2 else {
+                // Preserve original chunks intact and clear uncertain marker so restarts do not retry.
+                try? await clearUncertainConfidenceIfUnchanged(candidate)
+                continue
+            }
+
+            guard audioActive && !Task.isCancelled else {
+                cancelled = true
+                break
+            }
+
+            try? await store.pool.write { db in
+                guard !Task.isCancelled else { return }
+                // Revalidate mode, channel evidence, retention status, and exact full-row equality
+                // (catching in-place text/speaker/confidence edits) inside one atomic write transaction.
+                guard
+                    try String.fetchOne(
+                        db, sql: "SELECT language_mode FROM meetings WHERE id = ?", arguments: [candidate.meetingID])
+                        == "auto"
+                else { return }
+                let heNow =
+                    try Int.fetchOne(
+                        db,
+                        sql: """
+                            SELECT count(DISTINCT audio_segment_id) FROM transcript_chunks
+                            WHERE meeting_id = ? AND channel = ? AND audio_segment_id IS NOT NULL
+                              AND language = 'he' AND confidence >= ?
+                            """,
+                        arguments: [
+                            candidate.meetingID, candidate.chunk.channel,
+                            Double(SpeechLanguageDetector.hebrewConfidentThreshold),
+                        ]) ?? 0
+                let enNow =
+                    try Int.fetchOne(
+                        db,
+                        sql: """
+                            SELECT count(DISTINCT audio_segment_id) FROM transcript_chunks
+                            WHERE meeting_id = ? AND channel = ? AND audio_segment_id IS NOT NULL
+                              AND language = 'en' AND confidence >= ?
+                            """,
+                        arguments: [
+                            candidate.meetingID, candidate.chunk.channel,
+                            Double(SpeechLanguageDetector.englishConfidentThreshold),
+                        ]) ?? 0
+                guard heNow >= 2 && enNow == 0 else { return }
+
+                guard
+                    let segRow = try Row.fetchOne(
+                        db,
+                        sql: "SELECT meeting_id, status, asr_status FROM audio_segments WHERE id = ?",
+                        arguments: [candidate.segmentID]),
+                    (segRow["meeting_id"] as Int64?) == candidate.meetingID,
+                    ["finalized", "recovered"].contains(segRow["status"] as String? ?? ""),
+                    (segRow["asr_status"] as String?) == "done"
+                else { return }
+
+                let current = try Self.fetchChunkSnapshots(db, segmentID: candidate.segmentID)
+                guard current == candidate.originals else { return }
+
+                let labelByOffset = Dictionary(
+                    candidate.originals.compactMap { snap -> (Int64, String)? in
+                        snap.speakerLabel.isEmpty ? nil : (snap.offsetMS, snap.speakerLabel)
+                    }, uniquingKeysWith: { first, _ in first })
+                let distinctLabels = Set(candidate.originals.map(\.speakerLabel).filter { !$0.isEmpty })
+                let sharedLabel = distinctLabels.count == 1 ? distinctLabels.first : nil
+
+                // Deleting old chunks triggers FTS5 (`trg_transcript_ad`), `semantic_vectors`
+                // (`sv_chunk_ad`), and `neural_windows` (`nw_chunk_ad`) cleanup automatically.
+                try db.execute(
+                    sql: "DELETE FROM transcript_chunks WHERE audio_segment_id = ?",
+                    arguments: [candidate.segmentID])
+
+                for fragment in repaired {
+                    let text = fragment.transcript
+                    let start = candidate.chunk.startMS + fragment.offsetMS
+                    let end = min(candidate.chunk.endMS, start + fragment.durationMS)
+                    let speaker = labelByOffset[fragment.offsetMS] ?? sharedLabel ?? text.speaker
+                    try db.execute(
+                        sql: """
+                            INSERT INTO transcript_chunks(meeting_id,audio_segment_id,audio_offset_ms,started_at_ms,
+                                ended_at_ms,published_seq,channel,speaker_label,language,engine,confidence,text,word_timings_blob)
+                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                            """,
+                        arguments: [
+                            candidate.meetingID, candidate.segmentID, fragment.offsetMS, start, end,
+                            try ArchiveIngest.nextSequence(db), candidate.chunk.channel, speaker,
+                            "he", "whisperkit_ivrit_turbo", nil as Double?, text.text, text.wordTimings,
+                        ])
+                    let chunkID = db.lastInsertedRowID
+                    Self.upsertSemanticVector(
+                        in: db, kind: "transcript", itemID: chunkID, capturedAtMS: start, text: text.text)
+                }
+
+                // Invalidate stale cached brief & diarization so derived summaries/speakers refresh cleanly.
+                try db.execute(sql: "DELETE FROM meeting_briefs WHERE meeting_id = ?", arguments: [candidate.meetingID])
+                try db.execute(
+                    sql: "UPDATE meetings SET brief_status = 'pending' WHERE id = ? AND brief_status = 'done'",
+                    arguments: [candidate.meetingID])
+                try db.execute(
+                    sql:
+                        "UPDATE meetings SET diarization_status = 'pending' WHERE id = ? AND diarization_status = 'done'",
+                    arguments: [candidate.meetingID])
+            }
+        }
+        if !cancelled && !hasPendingEarliest {
+            repairedMeetingChannels.insert(channelKey)
+        }
+        return !cancelled
+    }
+
+    private static func fetchChunkSnapshots(_ db: Database, segmentID: Int64) throws -> [OriginalChunkSnapshot] {
+        try Row.fetchAll(
+            db,
+            sql: """
+                SELECT id, audio_offset_ms, published_seq, language, confidence, speaker_label, text
+                FROM transcript_chunks WHERE audio_segment_id = ? ORDER BY id ASC
+                """, arguments: [segmentID]
+        ).map { row in
+            OriginalChunkSnapshot(
+                id: row["id"],
+                offsetMS: row["audio_offset_ms"],
+                publishedSeq: row["published_seq"],
+                language: row["language"] ?? "",
+                confidence: row["confidence"],
+                speakerLabel: row["speaker_label"] ?? "",
+                text: row["text"] ?? "")
+        }
+    }
+
+    /// Clears the uncertain marker on an unrepairable segment (missing media or non-Hebrew output)
+    /// while preserving 100% of its original text, language, speaker label, and timings, preventing
+    /// repeated retry loops across restarts. Revalidates mode, ownership, status, and exact rows.
+    private func clearUncertainConfidenceIfUnchanged(_ candidate: RepairCandidate) async throws {
+        guard audioActive && !Task.isCancelled else { return }
+        try await store.pool.write { db in
+            guard !Task.isCancelled else { return }
+            guard
+                try String.fetchOne(
+                    db, sql: "SELECT language_mode FROM meetings WHERE id = ?", arguments: [candidate.meetingID])
+                    == "auto"
+            else { return }
+            guard
+                let segRow = try Row.fetchOne(
+                    db, sql: "SELECT meeting_id, status, asr_status FROM audio_segments WHERE id = ?",
+                    arguments: [candidate.segmentID]),
+                (segRow["meeting_id"] as Int64?) == candidate.meetingID,
+                ["finalized", "recovered"].contains(segRow["status"] as String? ?? ""),
+                (segRow["asr_status"] as String?) == "done"
+            else { return }
+            let current = try Self.fetchChunkSnapshots(db, segmentID: candidate.segmentID)
+            guard current == candidate.originals else { return }
+            try db.execute(
+                sql: "UPDATE transcript_chunks SET confidence = NULL WHERE audio_segment_id = ?",
+                arguments: [candidate.segmentID])
         }
     }
 

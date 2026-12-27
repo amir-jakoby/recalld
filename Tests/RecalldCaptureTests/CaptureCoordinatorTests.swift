@@ -247,21 +247,17 @@ struct CaptureCoordinatorTests {
         try await eventually { await test.system.active }
         await test.meetings.send(.input(510, bundle: "us.zoom.xos"))
         try await eventually { await test.mic.active }
-        // Send 3 separate audio segments (separated by route changes) in .auto mode;
-        // heavy ML defers while the call is live, then once the call ends ReplaySpeech returns
-        // language="he" so the 3rd chunk receives .he directly.
+        // Send 3 separate audio segments chronologically on the same channel in .auto mode;
+        // once 2 earlier confirmed Hebrew segments publish, the 3rd later segment receives .he directly.
         for i in 0..<3 {
             let t = Int64(i * 3000)
             await test.mic.send(.samples(tone(.mic, start: t)))
             await test.mic.send(.routeChanged)
-        }
-        try await eventually {
-            try test.count("SELECT count(*) FROM audio_segments WHERE status='finalized'") >= 3
+            try await eventually {
+                try test.count("SELECT count(*) FROM audio_segments WHERE asr_status='done'") >= i + 1
+            }
         }
         await test.meetings.send(.idle)
-        try await eventually {
-            try test.count("SELECT count(*) FROM audio_segments WHERE asr_status='done'") >= 3
-        }
         await capture.waitForIndexing()
         let modes = await test.speech.modes
         #expect(modes.prefix(3) == [.auto, .auto, .he])
