@@ -100,7 +100,8 @@ actor ReplaySpeech: MeetingTranscribing {
                 offsetMS: 50, durationMS: 100,
                 transcript: Transcript(
                     "deploy תקין", language: "he", speaker: chunk.channel == "mic" ? "me" : "remote",
-                    wordTimings: words))
+                    wordTimings: words),
+                confidence: mode == .auto ? 0.90 : nil)
         ]
     }
 }
