@@ -154,9 +154,34 @@ struct AudioDeviceTests {
         #expect(detector.observe(quiet, rate: 8000) == nil)
         #expect(detector.observe([0.0002, -0.002], rate: 8000) == false)
         #expect(!detector.warning)
+        #expect(detector.heardSignal)
         // Quiet desk with no app playing audio must never warn, and clears an active warning.
         for _ in 0..<15 { #expect(detector.observe(quiet, rate: 8000, activeOutput: false) == nil) }
         #expect(!detector.warning)
+        // Once real audio has been heard, a muted browser/Electron tab holding an open output stream
+        // (activeOutput: true with digital zeros) must never re-trigger a false permission warning,
+        // even after parking and resuming the tap.
+        detector.resetForPark()
+        for _ in 0..<20 { #expect(detector.observe(quiet, rate: 8000, activeOutput: true) == nil) }
+        #expect(!detector.warning)
+    }
+
+    @Test func mutedSystemOutputNeverTriggersFalseSilencePermissionWarning() {
+        var detector = SilenceDetector()
+        let quiet = [Float](repeating: 0, count: 8000)
+        var muteChecks = 0
+        for _ in 0..<20 {
+            let transition = detector.observe(
+                quiet, rate: 8000, activeOutput: true,
+                isSystemMuted: {
+                    muteChecks += 1
+                    return true
+                })
+            #expect(transition == nil)
+        }
+        #expect(!detector.warning)
+        // Mute state is only queried lazily at the 10-second threshold, never on every audio block.
+        #expect(muteChecks == 2)
     }
 
     @Test func meetingDetectionUsesExternalInputOnly() {
