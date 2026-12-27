@@ -30,7 +30,7 @@
 
 ### 3. Local-Only, Verbatim Capture & Safety Invariants
 - **Zero network egress from `recalld`:** Never import or call `URLSession`, `Network`, or `PrivateCloudComputeLanguageModel` anywhere in `recalld` targets (enforced by CI check).
-- **No automatic redaction:** Preserve all captured screen and audio text verbatim — no secret scrubbing, no default password-manager/Incognito/Secure-Input skipping. Exclude only `Recalld.app` itself plus explicit user rows in `capture_exclusions`.
+- **No automatic redaction (with default private browsing exclusion):** Preserve all captured screen and audio text verbatim — no secret scrubbing, no default password-manager or Secure-Input skipping. Exclude `Recalld.app` itself, explicit user rows in `capture_exclusions`, and (enabled by default, configurable in **Settings › Exclusions**) private/incognito windows of supported browsers via fail-closed Accessibility and window-title checks.
 - **Never log captured content:** Keep screen text, OCR output, and transcript strings out of `OSLog`, stdout, and crash diagnostics.
 - **Dev/prod isolation (strict for coding agents):**
   - Never open or touch `~/Library/Application Support/recalld.noindex/` (production archive).
