@@ -60,6 +60,30 @@ enum HAL {
         try check(AudioObjectGetPropertyData(object, &addr, 0, nil, &size, &value))
         return value.map { $0.takeRetainedValue() as String } ?? ""
     }
+
+    /// Checks whether the macOS default output device is muted so silence while the user muted
+    /// their speakers is never misreported as a missing System Audio Recording permission.
+    static func isDefaultOutputMuted() -> Bool {
+        guard
+            let device = try? read(
+                system, kAudioHardwarePropertyDefaultOutputDevice, initial: AudioObjectID(kAudioObjectUnknown)),
+            device != kAudioObjectUnknown
+        else { return false }
+        for element: AudioObjectPropertyElement in [kAudioObjectPropertyElementMain, 1] {
+            var muteAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: element)
+            if AudioObjectHasProperty(device, &muteAddr) {
+                var muted: UInt32 = 0
+                var size = UInt32(MemoryLayout<UInt32>.size)
+                if AudioObjectGetPropertyData(device, &muteAddr, 0, nil, &size, &muted) == noErr, muted != 0 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
 }
 
 /// Keep the exact block and dispatch queue until the observation is removed.
@@ -92,13 +116,30 @@ protocol AudioDeviceSession: AnyObject {
 struct SilenceDetector {
     private var quietSeconds: Double = 0
     private(set) var warning = false
+    /// Set once any non-zero audio sample flows through the tap. System Audio TCC denial delivers
+    /// permanent digital zeros from byte 0; once real audio has been heard, later silence while
+    /// a browser or Electron app holds an open output stream is normal muted/paused audio.
+    private(set) var heardSignal = false
+
+    /// Clears transient silence counters across tap park/resume or route rebuilds while keeping
+    /// proof that System Audio permission has already delivered real audio in this session.
+    mutating func resetForPark() {
+        quietSeconds = 0
+        warning = false
+    }
 
     /// Returns a value only on a transition. Meeting packets still reach the AAC writer.
-    /// Only accumulates silence toward a permission warning when `activeOutput` is true
-    /// (another process is actually outputting system audio).
-    mutating func observe(_ mono: [Float], rate: Int, activeOutput: Bool = true) -> Bool? {
+    /// Only accumulates silence toward a permission warning when `activeOutput` is true,
+    /// the tap has never observed real audio, and macOS default output is not muted.
+    mutating func observe(
+        _ mono: [Float], rate: Int, activeOutput: Bool = true, isSystemMuted: () -> Bool = { false }
+    ) -> Bool? {
         guard !mono.isEmpty && rate > 0 else { return nil }
-        guard activeOutput else {
+        var energy: Double = 0
+        for sample in mono { energy += Double(sample) * Double(sample) }
+        let rms = sqrt(energy / Double(mono.count))
+        if rms >= 0.00001 {
+            heardSignal = true
             quietSeconds = 0
             if warning {
                 warning = false
@@ -106,10 +147,23 @@ struct SilenceDetector {
             }
             return nil
         }
-        var energy: Double = 0
-        for sample in mono { energy += Double(sample) * Double(sample) }
-        let rms = sqrt(energy / Double(mono.count))
-        quietSeconds = rms < 0.00001 ? quietSeconds + Double(mono.count) / Double(rate) : 0
+        guard activeOutput && !heardSignal else {
+            quietSeconds = 0
+            if warning {
+                warning = false
+                return false
+            }
+            return nil
+        }
+        quietSeconds += Double(mono.count) / Double(rate)
+        if quietSeconds >= 10 && isSystemMuted() {
+            quietSeconds = 0
+            if warning {
+                warning = false
+                return false
+            }
+            return nil
+        }
         let next = quietSeconds >= 10
         guard next != warning else { return nil }
         warning = next
@@ -180,7 +234,7 @@ actor AudioDeviceDriver {
         device = next
         drops = 0
         overflow = false
-        silence = SilenceDetector()
+        silence.resetForPark()
         lastSignal = nil
         observer = makeObserver?()
         startPolling()
@@ -274,7 +328,7 @@ actor AudioDeviceDriver {
         poll = nil
         drain()
         if silence.warning { emit(.silent(false)) }
-        silence = SilenceDetector()
+        silence.resetForPark()
         emit(.systemIdle)
     }
 
@@ -294,7 +348,10 @@ actor AudioDeviceDriver {
                 if outputActive == false, packet.mono.contains(where: { $0 != 0 }) {
                     lastSignal = .now
                 }
-                if let warning = silence.observe(packet.mono, rate: device.rate, activeOutput: outputActive == true) {
+                if let warning = silence.observe(
+                    packet.mono, rate: device.rate, activeOutput: outputActive == true,
+                    isSystemMuted: { HAL.isDefaultOutputMuted() })
+                {
                     emit(.silent(warning))
                 }
             }
@@ -327,6 +384,7 @@ actor AudioDeviceDriver {
 
     func stop() {
         remove()
+        silence = SilenceDetector()
         continuation?.finish()
         continuation = nil
     }
