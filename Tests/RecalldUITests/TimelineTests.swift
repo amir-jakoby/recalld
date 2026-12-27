@@ -48,7 +48,9 @@ struct TimelineTests {
         #expect(layout.secondsPerPoint == TimelineLayout.maxSecondsPerPoint)
         layout.setZoom(secondsPerPoint: .nan)
         #expect(layout.secondsPerPoint == 1.5)
-        #expect(TimelineLayout(centerMS: 0, secondsPerPoint: 1e9, width: 10).secondsPerPoint == 400)
+        #expect(
+            TimelineLayout(centerMS: 0, secondsPerPoint: 1e9, width: 10).secondsPerPoint
+                == TimelineLayout.maxSecondsPerPoint)
         #expect(TimelineLayout(centerMS: 0, secondsPerPoint: 0, width: 10).secondsPerPoint == 0.02)
     }
 
@@ -166,6 +168,46 @@ struct TimelineTests {
         #expect(view.layout.spanLabel == "2m")
         view.smartZoom()
         #expect(view.layout.spanLabel == "2.0h")
+    }
+
+    @Test func calendarMarkersEmitDayWeekAndMonthBoundariesAcrossZoomLevels() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        cal.firstWeekday = 1  // Sunday starts week
+
+        func ms(_ year: Int, _ month: Int, _ day: Int, _ hour: Int = 0) throws -> Int64 {
+            let comps = DateComponents(timeZone: cal.timeZone, year: year, month: month, day: day, hour: hour)
+            let date = try #require(cal.date(from: comps))
+            return Int64((date.timeIntervalSince1970 * 1000).rounded())
+        }
+
+        // 1. Multi-day zoom (~4 days across 1,000pt): shows Day, Week, and relative Today/Yesterday markers.
+        let now = try ms(2026, 12, 27, 11)  // Sun Dec 27 2026 11:00 UTC (week start + Today)
+        let center4d = try ms(2026, 12, 26, 12)
+        let layout4d = TimelineLayout(centerMS: Double(center4d), secondsPerPoint: 360, width: 1000)
+        let markers4d = layout4d.calendarMarkers(calendar: cal, nowMS: now)
+        #expect(markers4d.contains { $0.kind == .day && $0.label == "Yesterday" })
+        #expect(markers4d.contains { $0.kind == .week && $0.label.contains("Today") && $0.label.contains("W") })
+        #expect(markers4d.contains { $0.kind == .day && $0.label.contains("25") })
+
+        // 2. Multi-week zoom (~21 days across 1,000pt): shows Month boundary (Jan 1) + Week + Day markers.
+        let center3w = try ms(2026, 12, 28, 0)
+        let layout3w = TimelineLayout(centerMS: Double(center3w), secondsPerPoint: 1800, width: 1000)
+        let markers3w = layout3w.calendarMarkers(calendar: cal, nowMS: now)
+        #expect(markers3w.contains { $0.kind == .month && $0.label.contains("Jan") })
+        #expect(markers3w.contains { $0.kind == .week && $0.label.contains("W") })
+        #expect(layout3w.spanLabel.hasSuffix("w"))
+
+        // 3. Multi-month zoom (~90 days across 1,000pt): steps directly by Month and Week with compact labels.
+        let center3m = try ms(2026, 12, 15, 0)
+        let layout3m = TimelineLayout(centerMS: Double(center3m), secondsPerPoint: 7800, width: 1000)
+        let markers3m = layout3m.calendarMarkers(calendar: cal, nowMS: now)
+        let monthLabels = markers3m.filter { $0.kind == .month }.map(\.label)
+        #expect(monthLabels.contains("Dec"))
+        #expect(monthLabels.contains { $0.hasPrefix("Jan") })
+        #expect(markers3m.contains { $0.kind == .week && $0.label.hasPrefix("W") })
+        #expect(markers3m.allSatisfy { $0.kind != .day })
+        #expect(layout3m.spanLabel.hasSuffix("mo"))
     }
 
     @Test func consecutiveGapsWithoutInterveningSegmentMergeIntoOneCaptureOffBand() {
