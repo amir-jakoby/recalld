@@ -58,14 +58,14 @@ enum MeetingWatcher {
             return
         }
 
-        let service = try SearchService(store: DatabaseStore(config.paths), scope: config.scope)
+        var service = try SearchService(store: DatabaseStore(config.paths), scope: config.scope)
 
         // Arm the signal watcher BEFORE draining initial events so no event committed between
         // bootstrap/drain and waiting can ever be missed.
         let wakeStream = SignalWakeStream(paths: config.paths)
         defer { wakeStream.stop() }
 
-        var checkpoint = try resolveInitialCheckpoint(service: service, config: config)
+        var checkpoint = try resolveInitialCheckpoint(service: &service, config: config)
 
         let deadline = config.timeoutSeconds.map { Date.now.addingTimeInterval($0) }
         var timerTask: Task<Void, Never>?
@@ -79,14 +79,14 @@ enum MeetingWatcher {
         defer { timerTask?.cancel() }
 
         // Initial drain before suspending on wake events.
-        if try drain(service: service, config: config, checkpoint: &checkpoint) {
+        if try drain(service: &service, config: config, checkpoint: &checkpoint) {
             return
         }
 
         for await reason in wakeStream.stream {
             switch reason {
             case .signal:
-                if try drain(service: service, config: config, checkpoint: &checkpoint) {
+                if try drain(service: &service, config: config, checkpoint: &checkpoint) {
                     return
                 }
             case .timeout:
@@ -100,12 +100,28 @@ enum MeetingWatcher {
         }
     }
 
-    private static func resolveInitialCheckpoint(service: SearchService, config: Config) throws -> String {
+    /// A long-lived macOS SQLite reader can lose its vnode between wakeups. Retry only
+    /// the read of the same page, before any output, with the original scope and checkpoint.
+    static func readEvents(
+        _ service: inout SearchService, _ read: (SearchService) throws -> Object
+    ) throws -> Object {
+        do {
+            return try read(service)
+        } catch let error as DatabaseError where error.extendedResultCode == .SQLITE_IOERR_VNODE {
+            let paths = service.store.paths
+            let scope = service.scope
+            try? service.store.pool.close()
+            service = try SearchService(store: DatabaseStore(paths), scope: scope)
+            return try read(service)
+        }
+    }
+
+    private static func resolveInitialCheckpoint(service: inout SearchService, config: Config) throws -> String {
         if config.after == "now" {
             var args: Object = ["after": .string("now"), "limit": .int(1)]
             if let events = config.events { args["events"] = .array(events.map(JSON.string)) }
             if let minSpeechMS = config.minSpeechMS { args["min_speech_ms"] = .int(minSpeechMS) }
-            let bootstrap = try service.call(.meetingEvents, args)
+            let bootstrap = try readEvents(&service) { try $0.call(.meetingEvents, args) }
             guard let token = bootstrap["checkpoint"]?.string else { throw ArchiveError.unavailable }
             return token
         }
@@ -114,12 +130,12 @@ enum MeetingWatcher {
 
     /// Drains all committed matching events after `checkpoint`, writing one NDJSON line per item.
     /// Returns `true` when `--once` has been satisfied and the watcher should exit cleanly.
-    private static func drain(service: SearchService, config: Config, checkpoint: inout String) throws -> Bool {
+    private static func drain(service: inout SearchService, config: Config, checkpoint: inout String) throws -> Bool {
         while true {
             var args: Object = ["after": .string(checkpoint), "limit": .int(100)]
             if let events = config.events { args["events"] = .array(events.map(JSON.string)) }
             if let minSpeechMS = config.minSpeechMS { args["min_speech_ms"] = .int(minSpeechMS) }
-            let response = try service.call(.meetingEvents, args)
+            let response = try readEvents(&service) { try $0.call(.meetingEvents, args) }
             let items = response["items"]?.array ?? []
             for item in items {
                 guard let obj = item.object else { continue }
@@ -159,7 +175,7 @@ enum MeetingWatcher {
                 try Int64.fetchOne(
                     db, sql: "SELECT count(*) FROM transcript_chunks WHERE meeting_id = ? AND is_final = 1",
                     arguments: [meetingID]) ?? 0
-            let rev: Int64 = hasV10 ? max(1, (m["transcript_revision"] as Int64?) ?? 0) : 1
+            let storedRevision: Int64 = hasV10 ? ((m["transcript_revision"] as Int64?) ?? 0) : 0
             let speechMS: Int64
             if hasV10, let savedSpeech: Int64 = m["speech_ms"], savedSpeech > 0 {
                 speechMS = savedSpeech
@@ -183,7 +199,9 @@ enum MeetingWatcher {
                 "seq": .int(0),
                 "event": .string(MeetingEventKind.transcriptReady.rawValue),
                 "meeting_id": .int(meetingID),
-                "revision": .int(rev),
+                // Preserve positive event keys for consumers. Only positive stored revisions can be pinned.
+                "revision": .int(max(1, storedRevision)),
+                "transcript_revision": .int(storedRevision),
                 "at_iso": .string(Timestamp.iso(endMS ?? Timestamp.now)),
                 "duration_ms": durationMS.map(JSON.int) ?? .null,
                 "speech_ms": .int(speechMS),

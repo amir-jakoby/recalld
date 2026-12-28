@@ -72,6 +72,7 @@ struct MeetingWatchCLITests {
         let synthJSON = try JSONDecoder().decode(Object.self, from: synthData)
         #expect(synthJSON["meeting_id"] == .int(meetingID))
         #expect(synthJSON["synthetic"] == .bool(true))
+        #expect(synthJSON["transcript_revision"] == .int(1))
         #expect(synthJSON["event"] == .string("transcript_ready"))
 
         // 3. Live `recalld watch --after <checkpoint> --events transcript_ready --once --timeout 10s`
@@ -104,6 +105,75 @@ struct MeetingWatchCLITests {
         #expect(watchedJSON["meeting_id"] == .int(meetingID))
         #expect(watchedJSON["revision"] == .int(2))
         #expect(watchedJSON["event"] == .string("transcript_ready"))
+    }
+
+    @Test func staleWatcherReopensOnlyOnceWithTheSameScopeAndCheckpoint() throws {
+        let paths = RecalldPaths(home: RecalldPaths.testScratch("watch-vnode-\(UUID().uuidString)"))
+        let writer = try DatabaseStore(paths, readOnly: false)
+        let scope = Scope(since: 1_760_200_000_000, apps: ["us.zoom.xos"])
+        var service = try SearchService(store: DatabaseStore(paths), scope: scope)
+        let checkpoint = try #require(service.call(.meetingEvents, ["after": .string("now")])["checkpoint"]?.string)
+        try writer.pool.write { db in
+            try db.execute(
+                sql: "INSERT INTO meetings(started_at_ms, source_bundle_id) VALUES (1760200001000, 'us.zoom.xos')")
+            try MeetingEvents.recordStarted(db, paths: paths, meetingID: db.lastInsertedRowID, atMS: 1_760_200_001_000)
+        }
+        let old = service.store.pool
+        var attempts = 0
+        let page = try MeetingWatcher.readEvents(&service) { reader in
+            attempts += 1
+            if reader.store.pool === old { throw DatabaseError(resultCode: .SQLITE_IOERR_VNODE) }
+            return try reader.call(.meetingEvents, ["after": .string(checkpoint)])
+        }
+        #expect(attempts == 2)
+        #expect(page["items"]?.array?.count == 1)
+        let next = try #require(page["checkpoint"]?.string)
+        let empty = try MeetingWatcher.readEvents(&service) { reader in
+            try reader.call(.meetingEvents, ["after": .string(next)])
+        }
+        #expect(empty["items"]?.array?.isEmpty == true)
+
+        attempts = 0
+        #expect(throws: DatabaseError.self) {
+            try MeetingWatcher.readEvents(&service) { _ in
+                attempts += 1
+                throw DatabaseError(resultCode: .SQLITE_IOERR_VNODE)
+            }
+        }
+        #expect(attempts == 2)
+        attempts = 0
+        #expect(throws: ArchiveError.expired) {
+            try MeetingWatcher.readEvents(&service) { _ in
+                attempts += 1
+                throw ArchiveError.expired
+            }
+        }
+        #expect(attempts == 1)
+    }
+
+    @Test func syntheticLegacyReplayReportsZeroStoredRevisionWithoutChangingEventKey() throws {
+        let home = RecalldPaths.testScratch("watch-legacy-\(UUID().uuidString)")
+        let store = try DatabaseStore(RecalldPaths(home: home), readOnly: false)
+        try store.pool.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO meetings(id,started_at_ms,ended_at_ms,transcript_state,transcript_revision)
+                    VALUES (1,1760200000000,1760200045000,'legacy',0)
+                    """)
+        }
+        let proc = Process()
+        proc.executableURL = Self.helperBinary
+        proc.arguments = ["watch", "--meeting", "1", "--json"]
+        proc.environment = ProcessInfo.processInfo.environment.merging(["RECALLD_HOME": home.path]) { _, new in new }
+        let output = Pipe()
+        proc.standardOutput = output
+        try proc.run()
+        proc.waitUntilExit()
+        #expect(proc.terminationStatus == 0)
+        let event = try JSONDecoder().decode(Object.self, from: output.fileHandleForReading.readDataToEndOfFile())
+        #expect(event["synthetic"] == .bool(true))
+        #expect(event["transcript_revision"] == .int(0))
+        #expect(event["revision"] == .int(1))
     }
 
     @Test func mcpLazyServiceReopensAfterArchiveAppears() async throws {
