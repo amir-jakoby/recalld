@@ -150,7 +150,8 @@ struct MeetingLifecycleEventsTests {
         try await capture.start()
 
         await test.meetings.send(.input(77, bundle: "us.zoom.xos"))
-        try await eventually { await capture.status().meetingID == 1 && await test.mic.active }
+        try await eventually { await capture.status().meetingID == 1 }
+        try await eventually { await test.mic.active }
         await test.mic.send(.samples(tone(.mic, start: test.clock.nowMS, ms: 2000)))
         try await eventually {
             try test.count("SELECT count(*) FROM audio_segments WHERE meeting_id=1 AND channel='mic'") == 1
