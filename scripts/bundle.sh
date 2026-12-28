@@ -52,6 +52,12 @@ install -m 755 Vendor/onnxruntime.xcframework/macos-arm64/libonnxruntime.1.dylib
 install -m 755 "$bin/Recalld" "$contents/MacOS/Recalld"
 install -m 755 "$bin/recalld-cli" "$contents/Helpers/recalld"
 install -m 755 scripts/fetch-models.sh "$contents/Resources/fetch-models.sh"
+companions="$contents/Resources/meeting-followup"
+mkdir -p "$companions"
+for file in recalld-followup.py recalld-recap.py; do
+    install -m 644 "examples/meeting-followup/$file" "$companions/$file"
+done
+install -m 644 docs/MEETING_AUTOMATIONS.md "$companions/README.md"
 for doc in LICENSE NOTICE THIRD_PARTY_LICENSES.md; do
     [[ -f "$doc" ]] && install -m 644 "$doc" "$contents/Resources/$doc"
 done

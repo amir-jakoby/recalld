@@ -5,7 +5,7 @@
 <h1 align="center">recalld</h1>
 
 <p align="center">
-  <strong>Local-first macOS visual &amp; audio memory engine in Pure Swift 6.4 — with native English &amp; Hebrew ("Hebrish") OCR, meeting transcription, and a 13-tool stdio MCP server.</strong>
+  <strong>Local-first macOS visual &amp; audio memory engine in Pure Swift 6.4 — with native English &amp; Hebrew ("Hebrish") OCR, meeting transcription, and a 14-tool stdio MCP server.</strong>
 </p>
 
 <p align="center">
@@ -47,7 +47,8 @@ Most screen-memory tools wrap Electron, phone home to cloud APIs, break on code 
 - **First-Class English + Hebrew ("Hebrish"):** 3-tier screen text extraction combining read-only **AX-lite**, Apple **Vision `.accurate`**, and local ONNX **[`Rivok/paddleocr-hebrew`](https://huggingface.co/Rivok/paddleocr-hebrew)** — storing logical Unicode order and packed `RCL1` line geometry.
 - **Bilingual Meetings & Background Call Windows:** Core Audio Process Taps record system audio whenever capture is active, while microphone capture follows meeting detection or manual recording into separate compressed AAC tracks. Dual-checkpoint **`WhisperKit`** (`ivrit-ai` Hebrew/Hebrish + stock `whisper-large-v3-turbo` English on ANE), offline speaker diarization & voiceprint learning, auto-transcribe during calls, and side-by-side / PiP dual-window capture support Zoom, Microsoft Teams, Slack, Google Meet, and FaceTime.
 - **Code-Safe Literal Search:** Dual SQLite FTS5 (`unicode61` + compact case-insensitive trigram) with ripgrep-style smart-case matching and UTF-8 NFC/NFD verification so `error[E0382]`, URLs, `snake_case`, and `ה-deploy` work reliably (index lookups measured at **0.28–1.6 ms** over 150,000 documents on M3 Max).
-- **13-Tool Read-Only MCP Server & CLI:** Give Claude Code, Codex CLI, or Cursor scoped (`--since`, `--apps`), audited access to your screen history, compiler errors, meeting transcripts, extractive briefs, and cross-lingual semantic search over stdio.
+- **[Meeting follow-ups](docs/MEETING_AUTOMATIONS.md)** — Subscribe to start, end, and transcript-ready events locally. Use your own agent or opt into a Claude Code recap with optional delivery to a private Slack DM.
+- **14-Tool Read-Only MCP Server & CLI:** Give Claude Code, Codex CLI, or Cursor scoped (`--since`, `--apps`), audited access to your screen history, compiler errors, meeting transcripts, extractive briefs, and cross-lingual semantic search over stdio.
 - **Formally Checked Core:** Seven **TLA+ (`TLC`)** formal models and five Swift trace-validation checks verify storage maintenance, mutation-generation resurrection guards, capture lifecycle, destructive forget authorization, meeting grace-window reentrancy & indexing gates, stateless search pagination, and HUD scrubbing ([`specs/`](specs/)).
 
 <table>
@@ -77,6 +78,8 @@ open /Applications/Recalld.app
 ```
 
 Upgrade anytime with `brew upgrade --cask recalld`.
+
+To wait for your next transcript locally, run `recalld watch --events transcript_ready --once --json`. The [optional follow-up scripts](docs/MEETING_AUTOMATIONS.md) ship inside the app. They remain off until you run them. The Claude example shares transcript text with your configured provider. Slack delivery requires a separate opt-in.
 
 ### Option 2: Download the Signed & Notarized macOS DMG
 
@@ -145,7 +148,7 @@ Inside the demo HUD, try searching `error[E0382]`, `שלום`, or `ה-deploy`, s
 
 > **Explicit disclosure & scoping:** Configuring a stdio MCP client authorizes that client to read verbatim local history from your archive. Restrict any client at launch with `--since 24h` (or ISO-8601) and `--apps com.apple.Terminal,com.microsoft.VSCode`. App-scoped clients are automatically denied full-display screenshots.
 
-`Contents/Helpers/recalld` (installed at `/Applications/Recalld.app/Contents/Helpers/recalld` after [building & installing](#build--install-from-source)) exposes **13 read-only tools** over strict JSON-RPC `stdio`, opening `recalld.db` strictly `SQLITE_OPEN_READONLY` and logging tool-call metadata to a separate `audit.db`.
+`Contents/Helpers/recalld` (installed at `/Applications/Recalld.app/Contents/Helpers/recalld` after [building & installing](#build--install-from-source)) exposes **14 read-only tools** over strict JSON-RPC `stdio`, opening `recalld.db` strictly `SQLITE_OPEN_READONLY` and logging tool-call metadata to a separate `audit.db`.
 
 ### Claude Code
 ```bash
@@ -174,7 +177,7 @@ enabled = true
 ```
 
 <details>
-<summary><strong>All 13 read-only MCP tools &amp; CLI parity</strong> (click to expand)</summary>
+<summary><strong>All 14 read-only MCP tools &amp; CLI parity</strong> (click to expand)</summary>
 
 | Tool | Purpose |
 | :--- | :--- |
@@ -185,6 +188,7 @@ enabled = true
 | `get_frame_context` | Full verbatim frame text + compact line diffs for neighboring frames |
 | `get_screenshot` | Exact JPEG by `frame_id` or timestamp, with optional normalized `crop` and byte cap |
 | `list_meetings` | Recorded call sessions, detected apps, language mode, and audio availability |
+| `list_meeting_events` | Content-free start, end, and transcript-ready events with a resumable checkpoint |
 | `get_meeting_transcript` | Chronological bilingual transcript chunks with timestamps (`mic` / `system` channels) |
 | `get_recent_context` | Compact memory pack of recent screens, watched windows, and speech |
 | `get_meeting_brief` | Local extractive brief (decisions, action items, open questions, links) |
@@ -240,7 +244,7 @@ flowchart LR
   MEDIA --> HUD
 
   subgraph Helper["Read-Only External Consumer (Zero Network Symbols)"]
-    MCP["Helpers/recalld (CLI &amp; stdio MCP)<br/>13 Tools · --since/--apps · audit.db"]
+    MCP["Helpers/recalld (CLI &amp; stdio MCP)<br/>14 Tools · --since/--apps · audit.db"]
   end
 
   DB -->|SQLITE_OPEN_READONLY| MCP
@@ -299,7 +303,7 @@ Recalld runs immediately with Apple Vision English OCR and AX-lite. To enable lo
 
 ```bash
 # Invariants, schema parity, strict repo-wide Swift format, normal/ASan/TSan tests,
-# unsigned scratch bundle verification, and 13-tool black-box E2E suite
+# unsigned scratch bundle verification, and 14-tool black-box E2E suite
 ./scripts/ci-verify.sh
 
 # Shell script lint
@@ -339,7 +343,7 @@ export RECALLD_HOME="$(mktemp -d)"
 ## Documentation Map
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — End-to-end Pure Swift 6.4 system architecture, capture/media/extraction/search pipelines, and meeting transcription.
-- [docs/MCP_CONTRACT.md](docs/MCP_CONTRACT.md) — Stateless MCP contract, all 13 read-only tools, response envelopes, budgets, and client configs.
+- [docs/MCP_CONTRACT.md](docs/MCP_CONTRACT.md) — Stateless MCP contract, all 14 read-only tools, response envelopes, budgets, and client configs.
 - [docs/UX_AND_DX.md](docs/UX_AND_DX.md) — Native HUD UX spec, scrubbing & latency budgets, Live Text, and `recalld doctor`.
 - [docs/DECISIONS.md](docs/DECISIONS.md) — Binding design decisions (`C1`–`C12`, `Δ1`–`Δ11`) and Apple Silicon hardware benchmarks.
 - [docs/SCHEMA.sql](docs/SCHEMA.sql) — Reference SQLite schema snapshot (GRDB `DatabaseMigrator` in `Sources/RecalldCore/Schema.swift` is the executable source of truth).

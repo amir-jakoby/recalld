@@ -62,6 +62,11 @@ if [[ -n $objects ]]; then
     xargs -0 nm -u < "$work/objects" > "$work/undefined"
     check_symbols "$objects"
 fi
+for file in recalld-followup.py recalld-recap.py; do
+    script="$app/Contents/Resources/meeting-followup/$file"
+    [[ -s $script ]] || fail "Missing $file"
+    /usr/bin/python3 -B "$script" --help >/dev/null || fail "Cannot run $file"
+done
 if ! "$unsigned"; then
     codesign --verify --deep --strict "$app"
 fi

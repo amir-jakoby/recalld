@@ -1,6 +1,8 @@
 # Meeting Notifications & Automations
 
-Recalld stays **100% offline**: it records meetings, finishes bilingual EN/HE transcription and speaker cleanup, and emits tiny local lifecycle signals with zero transcript content. Any agent, script, or tool you choose (Claude, Codex, Antigravity, Obsidian, Slack, Superhuman, Notion, or a local model) can subscribe to those signals and run your own follow-up workflow.
+Recalld runs offline. Use the local CLI or MCP feed to learn that a call ended or a transcript is ready. **Installing Recalld does not start a follow-up job.** The optional Python runner launches the command you choose. That command can access meeting content.
+
+**Privacy** — If you choose the Claude Code example, your configured Claude provider receives the transcript, speaker labels, and timing. A separate Slack option sends only the recap and action items to the DM you configure. For a fully local workflow, use the event feed alone or supply your own offline command.
 
 ## 1. The Offline Primitives Inside Recalld
 
@@ -55,26 +57,68 @@ Exit codes for `events` / `watch`: `0` ok, `2` invalid argument, `3` expired/inc
 - **`get_meeting_brief(meeting_id)`**: Exposes structured `people` (`name`, `email`, `invited`, `in_call`) and `calendar_event_id` alongside `meeting_url`.
 - **Deep links**: `recalld://meeting/<id>`, `recalld://meeting/<id>?t=<offset_ms>`, `recalld://meeting/<id>?chunk=<chunk_id>`, and `recalld://frame/<id>` jump straight into the HUD without autoplaying audio or starting capture (dev builds register `recalld-dev://`).
 
-## 2. Pluggable Open-Source Companion Runner
+## 2. Use the included companions
 
-[`examples/meeting-followup/recalld-followup.py`](../examples/meeting-followup/recalld-followup.py) is a zero-dependency Python 3 reference runner you can pair with any agent or delivery channel:
+Homebrew, DMG and ZIP installs include the scripts in the app. For a source checkout, set `scripts="$PWD/examples/meeting-followup"` instead. Use Python 3.9 or later. No Python packages are required.
 
 ```bash
-# 1. Test your agent script on a past meeting
-python3 examples/meeting-followup/recalld-followup.py retry 57 --agent-cmd ./my-agent.sh
-
-# 2. Run in the foreground
-python3 examples/meeting-followup/recalld-followup.py run \
-  --apps us.zoom.xos \
-  --min-speech-ms 30000 \
-  --agent-cmd ./my-agent.sh
-
-# 3. Generate a macOS LaunchAgent plist for automatic wake-up after login
-python3 examples/meeting-followup/recalld-followup.py print-launchd \
-  --apps us.zoom.xos \
-  --agent-cmd ./my-agent.sh > ~/Library/LaunchAgents/com.recalld.meeting-followup.plist
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.recalld.meeting-followup.plist
+scripts="/Applications/Recalld.app/Contents/Resources/meeting-followup"
+runner="$scripts/recalld-followup.py"
+python3 "$runner" --help
 ```
+
+For a custom agent, run `python3 "$runner" run --agent-cmd /absolute/path/to/your-agent`. The command receives one event on standard input. It can use `RECALLD_BIN`, `RECALLD_MEETING_ID`, `RECALLD_REVISION`, `RECALLD_RECAP_PATH`, and `RECALLD_DRAFT_PATH`. Use `--apps us.zoom.xos` to restrict the listener. By default it waits for at least 30 seconds of **speech** and skips partial or interrupted calls.
+
+### Optional Claude Code recap
+
+First sign in to Claude Code. The command below sends the chosen meeting to your configured Claude provider and saves a private preview. Replace 57 with a completed meeting ID from `recalld meetings --limit 1 --json`.
+
+```bash
+python_bin="$(command -v python3)"
+claude_bin="$(command -v claude)"
+agent="'$python_bin' '$scripts/recalld-recap.py' --claude '$claude_bin'"
+python3 "$runner" retry 57 --agent-cmd "$agent"
+python3 "$runner" preview 57
+```
+
+The included adapter never sends a historical replay to Slack. A custom command can have its own side effects. The event key for a replay is positive even for older meetings with `transcript_revision=0`. Only use `--if-revision` for positive stored revisions. The adapter requires two identical, complete reads for legacy meetings.
+
+### Optional Slack delivery
+
+Use the official Slack plugin in Claude Code and confirm it is connected to your workspace. Open **your own conversation** in Slack. Verify the workspace, the member marked “you”, and the DM ID before enabling delivery. Set `self_dm` to its workspace URL ending at the DM ID, with no message timestamp. The adapter can validate the URL format and the returned receipt. It cannot establish who owns a DM from its ID. Never use someone else's DM or a group conversation.
+
+```bash
+# Replace both example values with your verified self-DM details.
+self_dm="https://your-workspace.slack.com/archives/D1234567890"
+agent="$agent --self-dm $self_dm"
+python3 "$runner" run --agent-cmd "$agent"
+```
+
+Run the foreground listener once and end it with Control-C before using a login agent. Omit the `--self-dm` option for private local output only. The adapter uses a Claude Code permission hook to supply the configured DM and prepared text. Only the specific Slack send tool can receive that approval. A successful delivery requires a matching tool result, workspace, DM, timestamp and permalink. A new transcript revision updates the local recap without sending a second message.
+
+### Start the listener at login
+
+Use the `agent` variable from the chosen example above. Use absolute paths because the login environment can differ from your shell. This example assumes the default state directory. If you already run a listener, update that one instead of loading a second copy.
+
+```bash
+state="$HOME/.local/state/recalld-followup"
+plist="$HOME/Library/LaunchAgents/com.recalld.meeting-followup.plist"
+mkdir -p "$HOME/Library/LaunchAgents" "$state/logs"
+chmod 700 "$state" "$state/logs"
+python3 "$runner" --recalld-bin "$(command -v recalld)" print-launchd --agent-cmd "$agent" > "$plist"
+plutil -lint "$plist"
+launchctl bootstrap "gui/$(id -u)" "$plist"
+```
+
+Use `launchctl bootout "gui/$(id -u)" "$plist"` to stop the example for the current login. To keep it off on future logins, move the plist out of `~/Library/LaunchAgents`.
+
+### Check a delivery
+
+- `python3 "$runner" explain 57` shows the job state. A completed command alone does not prove delivery.
+- `python3 "$runner" preview 57` displays the private output in your terminal. Treat it as meeting content.
+- The runner stores the checkpoint and job status under `~/.local/state/recalld-followup`. The adapter writes `followups/57/recap.md` locally. An opted-in, confirmed DM also has a `slack.json` receipt there. Keep the state private and reuse the same directory across restarts.
+- A `slack.attempt` marker without a receipt means the result is uncertain. Check the self-DM before taking any further action. The adapter will not automatically retry a possibly delivered message.
+- Changing the app filter, speech threshold, or agent command starts a new listener scope. The previous backlog is not sent to a new command.
 
 ## 3. Recommended Security Boundary (Prompt-Injection Hygiene)
 

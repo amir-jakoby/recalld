@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -25,6 +26,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -196,11 +198,17 @@ def run_agent_for_job(
     draft_path = out_dir / "draft.json"
     now = int(time.time())
 
-    with conn:
-        conn.execute(
-            "UPDATE jobs SET status='running', attempts=attempts+1, updated_at=? WHERE meeting_id=? AND revision=?",
-            (now, meeting_id, revision),
-        )
+    # A manual preview has no live feed sequence and must not consume a future revision.
+    synthetic = event.get("synthetic") is True
+    if not synthetic:
+        with conn:
+            updated = conn.execute(
+                """UPDATE jobs SET status='running', attempts=attempts+1, updated_at=?
+                   WHERE meeting_id=? AND revision=? AND status='queued'""",
+                (now, meeting_id, revision),
+            )
+            if not updated.rowcount:
+                return 0
 
     env = os.environ.copy()
     env.update(
@@ -215,25 +223,31 @@ def run_agent_for_job(
         }
     )
 
-    proc = subprocess.run(
-        agent_cmd,
-        input=(json.dumps(event, sort_keys=True) + "\n").encode("utf-8"),
-        env=env,
-        check=False,
-    )
-    if proc.returncode != 0:
-        with conn:
-            conn.execute(
-                "UPDATE jobs SET status='failed', reason=?, updated_at=? WHERE meeting_id=? AND revision=?",
-                (f"agent command exited {proc.returncode}", int(time.time()), meeting_id, revision),
-            )
-        return proc.returncode
+    try:
+        result = subprocess.run(
+            agent_cmd,
+            input=(json.dumps(event, sort_keys=True) + "\n").encode("utf-8"),
+            env=env,
+            check=False,
+        ).returncode
+    except OSError:
+        result = 127
+    if result:
+        if not synthetic:
+            with conn:
+                conn.execute(
+                    "UPDATE jobs SET status='failed', reason=?, updated_at=? WHERE meeting_id=? AND revision=?",
+                    (f"agent command exited {result}", int(time.time()), meeting_id, revision),
+                )
+        return result
 
     suggested_channel = ""
     if draft_path.exists():
         try:
             draft = json.loads(draft_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
+            if synthetic:
+                return 1
             with conn:
                 conn.execute(
                     "UPDATE jobs SET status='failed', reason=?, updated_at=? WHERE meeting_id=? AND revision=?",
@@ -242,6 +256,8 @@ def run_agent_for_job(
             return 1
         lint_errors = lint_attendee_draft(draft)
         if lint_errors:
+            if synthetic:
+                return 1
             with conn:
                 conn.execute(
                     "UPDATE jobs SET status='failed', reason=?, updated_at=? WHERE meeting_id=? AND revision=?",
@@ -257,10 +273,11 @@ def run_agent_for_job(
 
     done_at = int(time.time())
     with conn:
-        conn.execute(
-            "UPDATE jobs SET status='done', reason='completed', updated_at=? WHERE meeting_id=? AND revision=?",
-            (done_at, meeting_id, revision),
-        )
+        if not synthetic:
+            conn.execute(
+                "UPDATE jobs SET status='done', reason='completed', updated_at=? WHERE meeting_id=? AND revision=?",
+                (done_at, meeting_id, revision),
+            )
         conn.execute(
             """
             INSERT INTO recaps(meeting_id, revision, recap_path, draft_path, suggested_channel, status, updated_at)
@@ -306,12 +323,25 @@ def drain_queued_jobs(
 
 def cmd_run(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir).expanduser()
-    conn = open_state_db(state_dir)
+    with closing(open_state_db(state_dir)) as conn:
+        return run_watch(args, state_dir, conn)
+
+
+def run_watch(args: argparse.Namespace, state_dir: Path, conn: sqlite3.Connection) -> int:
     recalld_bin = args.recalld_bin or default_recalld_bin()
     agent_cmd = shlex.split(args.agent_cmd) if args.agent_cmd else None
+    if args.agent_cmd and not agent_cmd:
+        return 2
     filter_key = hashlib.sha256(
         json.dumps(
-            {"apps": args.apps or "", "min_speech_ms": args.min_speech_ms}, sort_keys=True
+            {
+                "apps": args.apps or "",
+                "min_speech_ms": args.min_speech_ms,
+                "allow_partial": args.allow_partial,
+                "allow_interrupted": args.allow_interrupted,
+                "agent": agent_cmd,
+            },
+            sort_keys=True,
         ).encode("utf-8")
     ).hexdigest()[:16]
 
@@ -322,11 +352,36 @@ def cmd_run(args: argparse.Namespace) -> int:
         watch_cmd.extend(["--min-speech-ms", str(args.min_speech_ms)])
 
     saved = conn.execute("SELECT filter_key, checkpoint FROM feed_state WHERE id=1").fetchone()
-    if saved and saved["filter_key"] == filter_key:
+    resume = saved is not None and saved["filter_key"] == filter_key
+    if resume:
         watch_cmd.extend(["--after", saved["checkpoint"]])
     else:
+        # Never deliver the previous listener's backlog to a different command or scope.
+        with conn:
+            conn.execute(
+                "UPDATE jobs SET status='skipped', reason='listener changed', updated_at=? WHERE status='queued'",
+                (int(time.time()),),
+            )
         watch_cmd.extend(["--after", args.bootstrap])
 
+    # Capture a durable starting cursor before the first event. Without it a restart
+    # before the first job would skip meetings that finished while the agent was down.
+    if watch_cmd[-1] == "now":
+        snapshot = subprocess.run(
+            [recalld_bin, "events", *watch_cmd[2:]], capture_output=True, text=True, check=False
+        )
+        if snapshot.returncode:
+            return snapshot.returncode
+        checkpoint = json.loads(snapshot.stdout)["checkpoint"]
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO feed_state(id, filter_key, checkpoint, updated_at) VALUES(1, ?, ?, ?)",
+                (filter_key, checkpoint, int(time.time())),
+            )
+        watch_cmd[-1] = checkpoint
+    if resume and agent_cmd:
+        # A previous process may have committed a job just before it stopped.
+        drain_queued_jobs(conn, state_dir, agent_cmd, recalld_bin)
     proc = subprocess.Popen(watch_cmd, stdout=subprocess.PIPE, text=True)
     assert proc.stdout is not None
     try:
@@ -351,16 +406,18 @@ def cmd_run(args: argparse.Namespace) -> int:
                 drain_queued_jobs(conn, state_dir, agent_cmd, recalld_bin)
     except KeyboardInterrupt:
         proc.terminate()
+        proc.wait()
         return 0
     return proc.wait()
 
 
 def cmd_explain(args: argparse.Namespace) -> int:
-    conn = open_state_db(Path(args.state_dir).expanduser())
-    rows = conn.execute(
-        "SELECT meeting_id, revision, seq, status, reason, attempts, updated_at FROM jobs WHERE meeting_id=? ORDER BY revision ASC",
-        (args.meeting_id,),
-    ).fetchall()
+    with closing(open_state_db(Path(args.state_dir).expanduser())) as conn:
+        rows = conn.execute(
+            "SELECT meeting_id, revision, seq, status, reason, attempts, updated_at "
+            "FROM jobs WHERE meeting_id=? ORDER BY revision ASC",
+            (args.meeting_id,),
+        ).fetchall()
     if not rows:
         print(f"No recorded events for meeting {args.meeting_id}.")
         return 0
@@ -390,16 +447,20 @@ def cmd_preview(args: argparse.Namespace) -> int:
 
 def cmd_retry(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir).expanduser()
-    conn = open_state_db(state_dir)
     recalld_bin = args.recalld_bin or default_recalld_bin()
     agent_cmd = shlex.split(args.agent_cmd)
+    if not agent_cmd:
+        return 2
     out = subprocess.check_output(
         [recalld_bin, "watch", "--meeting", str(args.meeting_id), "--json"], text=True
     ).strip()
     event = json.loads(out)
-    return run_agent_for_job(
-        conn, state_dir, int(event["meeting_id"]), int(event["revision"]), event, agent_cmd, recalld_bin
-    )
+    if event.get("synthetic") is not True or event.get("meeting_id") != args.meeting_id:
+        return 1
+    with closing(open_state_db(state_dir)) as conn:
+        return run_agent_for_job(
+            conn, state_dir, int(event["meeting_id"]), int(event["revision"]), event, agent_cmd, recalld_bin
+        )
 
 
 def cmd_lint_draft(args: argparse.Namespace) -> int:
@@ -424,42 +485,33 @@ def cmd_print_launchd(args: argparse.Namespace) -> int:
     program_args = [
         sys.executable,
         str(script_path),
-        "run",
         "--state-dir",
         str(state_dir),
-        "--min-speech-ms",
-        str(args.min_speech_ms),
     ]
+    if args.recalld_bin:
+        program_args.extend(["--recalld-bin", args.recalld_bin])
+    program_args.extend(
+        [
+            "run",
+            "--min-speech-ms",
+            str(args.min_speech_ms),
+        ]
+    )
     if args.apps:
         program_args.extend(["--apps", args.apps])
     if args.agent_cmd:
         program_args.extend(["--agent-cmd", args.agent_cmd])
-    if args.recalld_bin:
-        program_args.extend(["--recalld-bin", args.recalld_bin])
 
-    items = "\n".join(f"        <string>{arg}</string>" for arg in program_args)
     log_dir = state_dir / "logs"
-    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>{args.label}</string>
-    <key>ProgramArguments</key>
-    <array>
-{items}
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>{log_dir}/stdout.log</string>
-    <key>StandardErrorPath</key>
-    <string>{log_dir}/stderr.log</string>
-</dict>
-</plist>"""
-    print(plist)
+    plist = {
+        "Label": args.label,
+        "ProgramArguments": program_args,
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "StandardOutPath": str(log_dir / "stdout.log"),
+        "StandardErrorPath": str(log_dir / "stderr.log"),
+    }
+    print(plistlib.dumps(plist).decode("utf-8"), end="")
     return 0
 
 
@@ -508,4 +560,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
     raise SystemExit(main())
