@@ -150,11 +150,16 @@ struct MeetingLifecycleEventsTests {
         try await capture.start()
 
         await test.meetings.send(.input(77, bundle: "us.zoom.xos"))
-        try await eventually { await capture.status().meetingID == 1 }
+        try await eventually { await capture.status().meetingID == 1 && await test.mic.active }
         await test.mic.send(.samples(tone(.mic, start: test.clock.nowMS, ms: 2000)))
+        try await eventually {
+            try test.count("SELECT count(*) FROM audio_segments WHERE meeting_id=1 AND channel='mic'") == 1
+        }
         test.clock.advance(5000)
         await test.meetings.send(.idle)
-        try await eventually { await capture.status().meetingID == nil }
+        try await eventually {
+            try test.count("SELECT count(*) FROM meeting_events WHERE meeting_id=1 AND event='transcript_ready'") == 1
+        }
         await capture.waitForIndexing()
 
         try await test.store.pool.read { db in
