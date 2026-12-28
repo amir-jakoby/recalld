@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-28
+
+Recalld can tell your agent when a meeting starts, ends, or has a transcript ready. No transcript text appears in the event feed.
+
+### Added
+
+- Follow meetings locally with `recalld watch`, resume from a checkpoint with `recalld events`, or use the new `list_meeting_events` MCP tool.
+- Jump to a transcript moment or a frame from a local link. Pin transcript reads to one revision, even across pages.
+- Both downloads include optional Python companions for meeting follow-ups. The Claude Code example creates a summary and action items. Slack delivery requires a separate opt-in and checks the DM receipt. Recalld itself stays offline. The optional example sends transcript text to your configured Claude provider.
+
+### Fixed
+
+- Improved English and Hebrew detection, speaker cleanup, and calendar matching for back-to-back calls. Brief locks and sleep can resume the same meeting.
+- Reopen stale event readers at the last checkpoint. Preserve the stored revision during historical replay and save the first checkpoint before waiting.
+- Fixed argument ordering and XML escaping for the example login agent. Replaying a meeting no longer marks live work complete.
+
 ## [0.1.7] - 2026-12-27
 
 Improves MCP agent ergonomics, token efficiency, and bilingual semantic recall across large archives.
