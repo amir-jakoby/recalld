@@ -1631,6 +1631,79 @@ public final class HUDViewModel {
         return await data.thumbnail(frameID: owner).map { ($0, owner != moment.id) }
     }
 
+    // MARK: Deep links
+
+    /// Navigates strictly inside the local HUD without ever autoplaying audio or starting capture.
+    /// Validates the destination before replacing current state so invalid links never jump to
+    /// unrelated history.
+    public func openDeepLink(_ destination: MeetingDeepLink.Destination) {
+        switch destination {
+        case .frame(let frameID):
+            closeMeeting()
+            let ticket = bump()
+            windowTask?.cancel()
+            windowTask = Task { [weak self, data] in
+                guard let window = try? await data.moments(around: .frame(frameID), radius: 1),
+                    window.moments.contains(where: { $0.id == frameID })
+                else {
+                    guard let self, ticket == self.generation else { return }
+                    self.showToast("Frame unavailable")
+                    return
+                }
+                guard let self, ticket == self.generation else { return }
+                self.jump(to: .frame(frameID))
+            }
+        case .meeting(let id, let offsetMS, let chunkID, let isoTimeMS):
+            meetingTicket = bump()
+            let ticket = meetingTicket
+            meetingTask?.cancel()
+            meetingTask = Task { [weak self, data] in
+                let detail = try? await data.meeting(id: id)
+                guard let self, ticket == self.meetingTicket else { return }
+                guard let detail else {
+                    self.showToast("Meeting unavailable")
+                    return
+                }
+                let rawTarget: Int64
+                var clamped = false
+                if let offsetMS {
+                    let candidate = detail.startMS &+ offsetMS
+                    if candidate > detail.endMS {
+                        rawTarget = detail.endMS
+                        clamped = true
+                    } else {
+                        rawTarget = max(detail.startMS, candidate)
+                    }
+                } else if let isoTimeMS {
+                    if isoTimeMS < detail.startMS {
+                        rawTarget = detail.startMS
+                        clamped = true
+                    } else if isoTimeMS > detail.endMS {
+                        rawTarget = detail.endMS
+                        clamped = true
+                    } else {
+                        rawTarget = isoTimeMS
+                    }
+                } else {
+                    rawTarget = detail.startMS
+                }
+                self.meeting = detail
+                self.playback?.stop()
+                let controller = MeetingPlaybackController(meeting: detail, makePlayer: self.makePlayer)
+                controller.onTick = { [weak self] in self?.playbackMoved($0) }
+                controller.onStateChange = { [weak self] in self?.notify(.playback) }
+                self.playback = controller
+                self.focus(chunkID: chunkID, fallbackTimeMS: rawTarget)
+                self.jump(to: .time(self.playheadMS))
+                self.loadCompanion(at: self.playheadMS)
+                self.notify(.meeting)
+                if clamped {
+                    self.showToast("Jumped to available meeting bounds")
+                }
+            }
+        }
+    }
+
     // MARK: Meetings
 
     private func openMeeting(_ id: Int64, chunkID: Int64?, timeMS: Int64, autoPlay: Bool = false) {

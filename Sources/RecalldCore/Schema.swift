@@ -689,4 +689,66 @@ enum Schema {
             DELETE FROM neural_windows WHERE item_kind='brief' AND item_id=OLD.meeting_id;
         END;
         """#
+
+    static let v10 = #"""
+
+        -- recalld Reference SQLite Schema (v10, meeting lifecycle events & participant provenance)
+        ALTER TABLE meetings ADD COLUMN transcript_state TEXT NOT NULL DEFAULT 'processing'
+            CHECK (transcript_state IN ('legacy', 'processing', 'ready', 'partial', 'empty', 'failed', 'expired'));
+        ALTER TABLE meetings ADD COLUMN transcript_revision INTEGER NOT NULL DEFAULT 0
+            CHECK (transcript_revision >= 0);
+        ALTER TABLE meetings ADD COLUMN transcript_digest BLOB;
+        ALTER TABLE meetings ADD COLUMN input_version INTEGER NOT NULL DEFAULT 0
+            CHECK (input_version >= 0);
+        ALTER TABLE meetings ADD COLUMN end_reason TEXT
+            CHECK (end_reason IS NULL OR end_reason IN ('closed', 'interrupted'));
+        ALTER TABLE meetings ADD COLUMN speech_ms INTEGER NOT NULL DEFAULT 0
+            CHECK (speech_ms >= 0);
+
+        UPDATE meetings
+        SET transcript_state = 'legacy', end_reason = 'closed'
+        WHERE ended_at_ms IS NOT NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_meeting_finalize
+            ON meetings(id)
+            WHERE ended_at_ms IS NOT NULL AND transcript_state = 'processing';
+
+        CREATE TABLE IF NOT EXISTS meeting_feed (
+            id          INTEGER PRIMARY KEY CHECK (id = 1),
+            epoch       BLOB NOT NULL,
+            floor_seq   INTEGER NOT NULL DEFAULT 0 CHECK (floor_seq >= 0)
+        );
+        INSERT OR IGNORE INTO meeting_feed(id, epoch) VALUES (1, randomblob(16));
+
+        CREATE TABLE IF NOT EXISTS meeting_events (
+            seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+            meeting_id  INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+            event       TEXT NOT NULL,
+            revision    INTEGER NOT NULL,
+            at_ms       INTEGER NOT NULL,
+            speech_ms   INTEGER,
+            quality     TEXT,
+            UNIQUE(meeting_id, event, revision),
+            CHECK (
+                (
+                    event IN ('meeting_started', 'meeting_ended')
+                    AND revision = 0
+                    AND speech_ms IS NULL
+                    AND quality IS NULL
+                )
+                OR
+                (
+                    event = 'transcript_ready'
+                    AND revision >= 1
+                    AND speech_ms IS NOT NULL
+                    AND speech_ms >= 0
+                    AND quality IN ('complete', 'partial')
+                )
+            )
+        );
+
+        ALTER TABLE meeting_participants ADD COLUMN email TEXT;
+        ALTER TABLE meeting_participants ADD COLUMN invited INTEGER NOT NULL DEFAULT 0 CHECK (invited IN (0, 1));
+        ALTER TABLE meeting_participants ADD COLUMN in_call INTEGER NOT NULL DEFAULT 0 CHECK (in_call IN (0, 1));
+        """#
 }

@@ -26,6 +26,8 @@ actor ArchiveIndexer {
     private let pictureStartDelay: Duration
     private let audioStartDelay: Duration
     private let deduplicatePictures: Bool
+    private let reopenWindowMS: Int64
+    private let clockNowMS: @Sendable () -> Int64
     private struct VisualBaseline {
         var frameID: Int64
         let timeMS: Int64
@@ -83,7 +85,8 @@ actor ArchiveIndexer {
         diarizer: any MeetingDiarizing = NoSpeakerDiarizer(),
         briefer: any MeetingBriefing = LocalMeetingBriefer(),
         picturePace: Duration = .zero, pictureStartDelay: Duration = .zero, audioStartDelay: Duration = .zero,
-        deduplicatePictures: Bool = false, adaptivePacing: Bool = false
+        deduplicatePictures: Bool = false, adaptivePacing: Bool = false, reopenWindowMS: Int64 = 0,
+        clockNowMS: @escaping @Sendable () -> Int64 = { Timestamp.now }
     ) {
         self.store = store
         self.frames = frames
@@ -93,6 +96,8 @@ actor ArchiveIndexer {
         self.briefer = briefer
         self.adaptivePacing = adaptivePacing
         self.dynamicPicturePace = picturePace
+        self.reopenWindowMS = reopenWindowMS
+        self.clockNowMS = clockNowMS
         self.dynamicAudioPace = picturePace
         self.pictureStartDelay = pictureStartDelay
         self.audioStartDelay = audioStartDelay
@@ -1200,6 +1205,7 @@ actor ArchiveIndexer {
                         await speech.releaseMemory()
                         await diarizePendingMeetings(forced: true)
                         await diarizer.releaseMemory()
+                        await finalizeReadyMeetings(forced: true)
                         await generatePendingMeetingBriefs(forced: true)
                         setAudioPriority(false)
                         if enabled { continue }
@@ -1208,11 +1214,12 @@ actor ArchiveIndexer {
                     if version == audioRevision {
                         // Evaluate bounded channel repairs once pending audio finishes draining
                         // (identical for both newest-first normal queues and oldest-first forced queues),
-                        // BEFORE unloading Whisper or running diarization and meeting briefs.
+                        // BEFORE unloading Whisper or running diarization, event publication, and briefs.
                         await repairDirtyMeetingChannelsOnDrain()
                         await speech.releaseMemory()
                         await diarizePendingMeetings()
                         await diarizer.releaseMemory()
+                        await finalizeReadyMeetings()
                         await generatePendingMeetingBriefs()
                         setAudioPriority(false)
                         // A seal or meeting close during any of the awaits above sees a running
@@ -1223,6 +1230,13 @@ actor ArchiveIndexer {
                     continue
                 }
                 guard audioActive && !Task.isCancelled else { break }
+                // Settle any finished meeting before picking up unrelated non-meeting ambient audio
+                // so post-call follow-up events are never delayed behind background audio queues.
+                if job.meeting == nil, await hasUnsettledClosedMeeting() {
+                    await repairDirtyMeetingChannelsOnDrain()
+                    await diarizePendingMeetings()
+                    await finalizeReadyMeetings()
+                }
                 // Prioritize real meeting transcription over OCR so finished calls become searchable
                 // promptly, without letting orphaned background audio starve screen OCR.
                 let prioritize = job.meeting != nil || forcedAudioMeetingID != nil
@@ -1314,6 +1328,9 @@ actor ArchiveIndexer {
                 Self.upsertSemanticVector(
                     in: db, kind: "transcript", itemID: chunkID, capturedAtMS: start, text: text.text)
             }
+            if let meetingID = job.meeting {
+                try MeetingEvents.bumpInputVersion(db, meetingID: meetingID)
+            }
             return true
         }
     }
@@ -1386,7 +1403,30 @@ actor ArchiveIndexer {
     /// Retains any interrupted target and every remaining unprocessed target in
     /// `dirtyAutoMeetingChannels` on cancellation so resuming finishes them cleanly.
     private func repairDirtyMeetingChannelsOnDrain() async {
-        guard audioActive && !Task.isCancelled, !dirtyAutoMeetingChannels.isEmpty else { return }
+        guard audioActive && !Task.isCancelled else { return }
+        // Reconstruct durable repair obligations for closed auto-mode meetings still in
+        // `processing` so a restart between ASR commit and repair never drops EN/HE fixes.
+        if let recovered = try? await store.pool.read({ db -> [MeetingChannel] in
+            guard try db.tableExists("meeting_events") else { return [] }
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT DISTINCT m.id AS meeting_id, a.channel
+                    FROM meetings m
+                    JOIN audio_segments a ON a.meeting_id = m.id
+                    WHERE m.ended_at_ms IS NOT NULL
+                      AND m.language_mode = 'auto'
+                      AND m.transcript_state = 'processing'
+                      AND a.status IN ('finalized', 'recovered')
+                      AND a.asr_status = 'done'
+                    """)
+            return rows.map { MeetingChannel(meetingID: $0["meeting_id"], channel: $0["channel"]) }
+        }) {
+            for target in recovered where !repairedMeetingChannels.contains(target.key) {
+                dirtyAutoMeetingChannels.insert(target)
+            }
+        }
+        guard !dirtyAutoMeetingChannels.isEmpty else { return }
         let pending = dirtyAutoMeetingChannels.sorted {
             ($0.meetingID, $0.channel) < ($1.meetingID, $1.channel)
         }
@@ -1676,6 +1716,17 @@ actor ArchiveIndexer {
                     sql:
                         "UPDATE meetings SET diarization_status = 'pending' WHERE id = ? AND diarization_status = 'done'",
                     arguments: [candidate.meetingID])
+                try MeetingEvents.bumpInputVersion(db, meetingID: candidate.meetingID)
+                // If this meeting already published a revision, republish once repair settles.
+                if try String.fetchOne(
+                    db, sql: "SELECT transcript_state FROM meetings WHERE id = ?", arguments: [candidate.meetingID])
+                    != MeetingTranscriptState.expired.rawValue
+                {
+                    try db.execute(
+                        sql:
+                            "UPDATE meetings SET transcript_state = 'processing' WHERE id = ? AND transcript_revision > 0",
+                        arguments: [candidate.meetingID])
+                }
             }
         }
         if !cancelled && !hasPendingEarliest {
@@ -1860,7 +1911,7 @@ actor ArchiveIndexer {
                     voiceprints: data.voiceprints, chunks: data.chunks)
                 let nowMS = Timestamp.now
                 let nextStatus = modelReady ? "done" : "pending"
-                try await store.pool.write { db in
+                try await store.pool.write { [paths = store.paths] db in
                     try Self.publishLabels(db, plan.chunkLabels)
                     for (label, centroid) in plan.meetingCentroids where !centroid.isEmpty {
                         try db.execute(
@@ -1897,6 +1948,18 @@ actor ArchiveIndexer {
                     try db.execute(
                         sql: "UPDATE meetings SET diarization_status=? WHERE id=?",
                         arguments: [nextStatus, meetingID])
+                    if !plan.chunkLabels.isEmpty {
+                        try MeetingEvents.bumpInputVersion(db, meetingID: meetingID)
+                        // If a previously published meeting received new speaker attribution (e.g.
+                        // after SpeakerKit installation), publish a new transcript_ready revision.
+                        if try Int64.fetchOne(
+                            db, sql: "SELECT transcript_revision FROM meetings WHERE id=?", arguments: [meetingID])
+                            ?? 0 > 0
+                        {
+                            try MeetingEvents.publishReadyIfChanged(
+                                db, paths: paths, meetingID: meetingID, nowMS: nowMS)
+                        }
+                    }
                 }
                 if !modelReady { break }
             } catch is CancellationError {
@@ -1908,6 +1971,103 @@ actor ArchiveIndexer {
                     try db.execute(
                         sql: "UPDATE meetings SET diarization_status='failed' WHERE id=?", arguments: [meetingID])
                 }
+            }
+        }
+    }
+
+    // MARK: - Meeting event finalization (transcript_ready publication)
+
+    private func hasUnsettledClosedMeeting() async -> Bool {
+        let nowMS = clockNowMS()
+        return
+            (try? await store.pool.read { [reopenWindowMS] db -> Bool in
+                guard try db.tableExists("meeting_events") else { return false }
+                let cutoff = nowMS - reopenWindowMS
+                return try Int.fetchOne(
+                    db,
+                    sql: """
+                        SELECT 1 FROM meetings m
+                        WHERE m.ended_at_ms IS NOT NULL
+                          AND m.transcript_state = 'processing'
+                          AND (m.end_reason IS NULL OR m.end_reason != 'interrupted' OR m.ended_at_ms <= ?)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM audio_segments a
+                              WHERE a.meeting_id = m.id
+                                AND (a.status = 'open' OR (a.status IN ('finalized','recovered') AND a.asr_status = 'pending'))
+                          )
+                        LIMIT 1
+                        """, arguments: [cutoff]) != nil
+            }) ?? false
+    }
+
+    func settleExpiredInterruptedMeetings(nowMS: Int64) async {
+        let shouldSchedule =
+            (try? await store.pool.write { [paths = store.paths, reopenWindowMS] db -> Bool in
+                guard try db.tableExists("meeting_events") else { return false }
+                let cutoff = nowMS - reopenWindowMS
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT m.id, m.ended_at_ms FROM meetings m
+                        WHERE m.ended_at_ms IS NOT NULL
+                          AND m.end_reason = 'interrupted'
+                          AND m.ended_at_ms <= ?
+                          AND m.transcript_state = 'processing'
+                        ORDER BY m.id ASC LIMIT 20
+                        """, arguments: [cutoff])
+                guard !rows.isEmpty else { return false }
+                var needsAudioPass = false
+                for row in rows {
+                    let id: Int64 = row["id"]
+                    let endedAtMS: Int64 = row["ended_at_ms"]
+                    try MeetingEvents.emitEndedIfNeeded(db, paths: paths, meetingID: id, atMS: endedAtMS)
+                    let unsettled =
+                        try Int.fetchOne(
+                            db,
+                            sql: """
+                                SELECT count(*) FROM audio_segments
+                                WHERE meeting_id = ?
+                                  AND (status = 'open' OR (status IN ('finalized','recovered') AND asr_status = 'pending'))
+                                """, arguments: [id]) ?? 0
+                    if unsettled == 0 {
+                        try MeetingEvents.publishReadyIfChanged(db, paths: paths, meetingID: id, nowMS: nowMS)
+                    } else {
+                        needsAudioPass = true
+                    }
+                }
+                return needsAudioPass
+            }) ?? false
+        if shouldSchedule && enabled {
+            scheduleAudio()
+        }
+    }
+
+    private func finalizeReadyMeetings(forced: Bool = false) async {
+        let nowMS = clockNowMS()
+        let candidates: [Int64] =
+            (try? await store.pool.read { [reopenWindowMS] db in
+                guard try db.tableExists("meeting_events") else { return [] }
+                let cutoff = forced ? Int64.max : (nowMS - reopenWindowMS)
+                return try Int64.fetchAll(
+                    db,
+                    sql: """
+                        SELECT m.id FROM meetings m
+                        WHERE m.ended_at_ms IS NOT NULL
+                          AND m.transcript_state = 'processing'
+                          AND (m.end_reason IS NULL OR m.end_reason != 'interrupted' OR m.ended_at_ms <= ?)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM audio_segments a
+                              WHERE a.meeting_id = m.id
+                                AND (a.status = 'open' OR (a.status IN ('finalized','recovered') AND a.asr_status = 'pending'))
+                          )
+                        ORDER BY m.id ASC LIMIT 50
+                        """, arguments: [cutoff])
+            }) ?? []
+        for meetingID in candidates {
+            guard !Task.isCancelled else { break }
+            _ = try? await store.pool.write { [paths = store.paths] db in
+                _ = try MeetingEvents.publishReadyIfChanged(
+                    db, paths: paths, meetingID: meetingID, allowLegacyPromotion: forced, nowMS: nowMS)
             }
         }
     }
@@ -1938,13 +2098,18 @@ actor ArchiveIndexer {
             do {
                 let payload = try await store.pool.read {
                     db -> (
-                        title: String?, startMS: Int64, endMS: Int64,
+                        title: String?, startMS: Int64, endMS: Int64, inputVersion: Int64,
                         utterances: [(speaker: String, text: String)], screenTexts: [String]
                     )? in
                     guard let m = try Row.fetchOne(db, sql: "SELECT * FROM meetings WHERE id=?", arguments: [meetingID])
                     else { return nil }
+                    let hasV10 = (try? db.tableExists("meeting_events")) ?? false
+                    if hasV10, (m["transcript_state"] as String?) == MeetingTranscriptState.expired.rawValue {
+                        return nil
+                    }
                     let startMS: Int64 = m["started_at_ms"]
                     let endMS: Int64 = m["ended_at_ms"] ?? startMS
+                    let inputVersion: Int64 = hasV10 ? (m["input_version"] ?? 0) : 0
                     let chunks = try Row.fetchAll(
                         db,
                         sql: """
@@ -1963,7 +2128,7 @@ actor ArchiveIndexer {
                             WHERE r.captured_at_ms BETWEEN ? AND ?
                             ORDER BY (r.capture_kind = 'call_window') DESC, o.captured_at_ms DESC LIMIT 20
                             """, arguments: [startMS, max(startMS + 1000, endMS)])
-                    return (m["title"], startMS, endMS, utterances, screenTexts)
+                    return (m["title"], startMS, endMS, inputVersion, utterances, screenTexts)
                 }
                 guard let payload else { continue }
                 guard !payload.utterances.isEmpty else {
@@ -1976,8 +2141,17 @@ actor ArchiveIndexer {
                 let brief = await briefer.generate(
                     meetingID: meetingID, title: payload.title, utterances: payload.utterances,
                     onScreenTexts: payload.screenTexts, nowMS: Timestamp.now)
-                guard enabled && !Task.isCancelled else { break }
+                guard (enabled || forced) && !Task.isCancelled else { break }
                 try await store.pool.write { db in
+                    if (try? db.tableExists("meeting_events")) == true {
+                        guard
+                            let cur = try Row.fetchOne(
+                                db, sql: "SELECT input_version, transcript_state FROM meetings WHERE id=?",
+                                arguments: [meetingID]),
+                            (cur["input_version"] as Int64?) == payload.inputVersion,
+                            (cur["transcript_state"] as String?) != MeetingTranscriptState.expired.rawValue
+                        else { return }
+                    }
                     try brief.save(to: db)
                     Self.upsertSemanticVector(
                         in: db, kind: "brief", itemID: meetingID, capturedAtMS: payload.startMS,

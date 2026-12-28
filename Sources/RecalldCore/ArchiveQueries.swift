@@ -199,11 +199,21 @@ extension SearchService {
                 FROM totals t ORDER BY duration_ms DESC,bundle_id
                 """
         case .meetings:
+            let hasV10 = (try? db.tableExists("meeting_events")) ?? false
             f = request.filter(time: "m.started_at_ms", app: "m.source_bundle_id")
             f.clauses.append("m.id <= \(f.bind(snap.max_meeting_id))")
+            let v10Columns =
+                hasV10
+                ? """
+                m.transcript_state,m.transcript_revision,m.speech_ms,
+                coalesce(m.end_reason='interrupted',0) AS interrupted,
+                (SELECT count(*) FROM meeting_participants mp WHERE mp.meeting_id=m.id) AS participant_count,
+                """
+                : ""
             sql = """
                 SELECT m.id AS meeting_id,m.title,m.source_bundle_id,m.language_mode,m.started_at_ms AS start,
                 m.ended_at_ms AS end,m.ended_at_ms-m.started_at_ms AS duration_ms,
+                \(v10Columns)
                 (SELECT count(*) FROM transcript_chunks t WHERE t.meeting_id=m.id AND t.is_final=1
                     AND t.published_seq<=\(f.bind(snap.max_published_seq)) AND t.started_at_ms>=\(f.bind(request.start))
                     AND t.started_at_ms<\(f.bind(request.end))) AS chunk_count,
@@ -212,6 +222,7 @@ extension SearchService {
                 FROM meetings m WHERE \(f.sql) ORDER BY start DESC,m.id DESC
                 """
         case .transcript:
+            let hasV10 = (try? db.tableExists("meeting_events")) ?? false
             f = request.filter(time: "t.started_at_ms", app: "m.source_bundle_id")
             if let id = request.args["meeting_id"]?.int {
                 guard let m = try Row.fetchOne(db, sql: "SELECT * FROM meetings WHERE id=?", arguments: [id])
@@ -219,16 +230,26 @@ extension SearchService {
                 let mStart: Int64 = m["started_at_ms"]
                 let mEnd: Int64 = (m["ended_at_ms"] as Int64?) ?? request.frozen.now
                 try request.authorize(time: mStart, app: m["source_bundle_id"])
+                if let expectedRev = request.args["if_revision"]?.int {
+                    guard hasV10 else { throw ArchiveError.revisionChanged }
+                    let currentRev: Int64 = m["transcript_revision"] ?? 0
+                    guard currentRev == expectedRev else { throw ArchiveError.revisionChanged }
+                }
                 f.clauses.append("t.meeting_id=\(f.bind(id))")
                 let covStart = max(request.start, mStart)
                 let covEnd = min(request.end, max(covStart < .max ? covStart + 1 : .max, mEnd))
                 if covStart < covEnd { page.coverageRange = (covStart, covEnd) }
+            } else if request.args["if_revision"] != nil {
+                throw ArchiveError.invalid
             }
             if let channel = request.args["channel"]?.string, channel != "all" { f.allow("t.channel", [channel]) }
             f.clauses.append("t.published_seq<=\(f.bind(snap.max_published_seq)) AND t.is_final=1")
+            let revColumn = hasV10 ? "coalesce(m.transcript_revision, 0) AS transcript_revision," : ""
             sql = """
                 SELECT t.id AS chunk_id,t.meeting_id,t.channel,t.speaker_label,t.language,t.engine,
-                    t.started_at_ms AS start,t.ended_at_ms AS end,t.text
+                    t.started_at_ms AS start,t.ended_at_ms AS end,t.text,
+                    \(revColumn)
+                    m.started_at_ms AS meeting_started_at_ms
                 FROM transcript_chunks t LEFT JOIN meetings m ON m.id=t.meeting_id
                 WHERE \(f.sql) ORDER BY start,t.id
                 """
@@ -243,10 +264,11 @@ extension SearchService {
             var item: Object = [:]
             for (key, value) in row {
                 switch key {
+                case "meeting_started_at_ms": continue
                 case "start", "end":
                     item[key == "start" ? "started_at_iso" : "ended_at_iso"] =
                         (row[key] as Int64?).map { .string(Timestamp.iso($0)) } ?? .null
-                case "audio_available": item[key] = .bool(row[key])
+                case "audio_available", "interrupted": item[key] = .bool(row[key])
                 default:
                     switch value.storage {
                     case .int64(let v): item[key] = .int(v)
@@ -255,8 +277,18 @@ extension SearchService {
                     }
                 }
             }
+            if request.tool == .meetings, let meetingID = item["meeting_id"]?.int {
+                item["meeting_url"] = .string(MeetingDeepLink.meetingURL(id: meetingID))
+            }
             if request.tool == .transcript {
-                item["nearest_frame_id"] = try nearest(db, request, row["start"]).map(JSON.int) ?? .null
+                let startMS: Int64 = row["start"]
+                item["nearest_frame_id"] = try nearest(db, request, startMS).map(JSON.int) ?? .null
+                if let meetingID = item["meeting_id"]?.int {
+                    let meetingStart: Int64 = (row["meeting_started_at_ms"] as Int64?) ?? startMS
+                    let offsetMS = max(0, startMS - meetingStart)
+                    item["offset_ms"] = .int(offsetMS)
+                    item["moment_url"] = .string(MeetingDeepLink.meetingURL(id: meetingID, offsetMS: offsetMS))
+                }
             }
             if try !page.append(
                 item,
@@ -265,6 +297,112 @@ extension SearchService {
                 break
             }
         }
+    }
+
+    func meetingEvents(_ db: Database, _ request: Request, _ page: inout Page) throws {
+        guard try db.tableExists("meeting_events") else {
+            throw ArchiveError.unavailable
+        }
+        let epoch = try MeetingEvents.feedEpochHex(db)
+        let floorSeq = try Int64.fetchOne(db, sql: "SELECT floor_seq FROM meeting_feed WHERE id = 1") ?? 0
+        let headSeq = try Int64.fetchOne(db, sql: "SELECT coalesce(max(seq), 0) FROM meeting_events") ?? 0
+        let scopeFP = try MeetingEvents.scopeFingerprint(request.scope)
+
+        let rawEvents = request.args["events"]?.array?.compactMap(\.string)
+        let normalizedEvents: [String]? = rawEvents.map { Array(Set($0)).sorted() }
+        let minSpeechMS = request.args["min_speech_ms"]?.int
+
+        func makeCheckpoint(_ seq: Int64) throws -> String {
+            try MeetingEventCheckpoint(
+                epoch: epoch, seq: seq, scopeFingerprint: scopeFP,
+                events: normalizedEvents, minSpeechMS: minSpeechMS
+            ).encodeToken()
+        }
+
+        let afterArg = request.args["after"]?.string
+        let startSeq: Int64
+        if let afterArg {
+            switch afterArg {
+            case "now":
+                page.checkpoint = try makeCheckpoint(headSeq)
+                return
+            case "beginning":
+                startSeq = floorSeq
+            default:
+                let decoded = try MeetingEventCheckpoint.decodeToken(afterArg)
+                guard decoded.epoch == epoch,
+                    decoded.scopeFingerprint == scopeFP,
+                    decoded.events == normalizedEvents,
+                    decoded.minSpeechMS == minSpeechMS,
+                    decoded.seq >= floorSeq,
+                    decoded.seq <= headSeq
+                else { throw ArchiveError.expired }
+                startSeq = decoded.seq
+            }
+        } else {
+            startSeq = floorSeq
+        }
+
+        var f = request.filter(time: "m.started_at_ms", app: "m.source_bundle_id")
+        f.clauses.append("e.seq > \(f.bind(startSeq))")
+        f.clauses.append("e.seq <= \(f.bind(headSeq))")
+        if let normalizedEvents {
+            f.allow("e.event", normalizedEvents)
+        }
+        if let minSpeechMS {
+            f.clauses.append("(e.event != 'transcript_ready' OR coalesce(e.speech_ms, 0) >= \(f.bind(minSpeechMS)))")
+        }
+
+        let sql = """
+            SELECT e.seq, e.meeting_id, e.event, e.revision, e.at_ms, e.speech_ms, e.quality,
+                   m.started_at_ms, m.ended_at_ms, coalesce(m.end_reason = 'interrupted', 0) AS interrupted,
+                   (SELECT count(*) FROM transcript_chunks t
+                    WHERE t.meeting_id = m.id AND t.is_final = 1) AS chunk_count
+            FROM meeting_events e
+            JOIN meetings m ON m.id = e.meeting_id
+            WHERE \(f.sql)
+            ORDER BY e.seq ASC
+            LIMIT -1 OFFSET \(request.frozen.position)
+            """
+        let cursor = try Row.fetchCursor(db, sql: sql, arguments: f.arguments)
+        var lastDeliveredSeq = startSeq
+        while let row = try cursor.next() {
+            let seq: Int64 = row["seq"]
+            let meetingID: Int64 = row["meeting_id"]
+            let eventName: String = row["event"]
+            let rev: Int64 = row["revision"]
+            let atMS: Int64 = row["at_ms"]
+            let startMS: Int64 = row["started_at_ms"]
+            let endMS: Int64? = row["ended_at_ms"]
+            let durationMS: Int64? = endMS.map { max(0, $0 - startMS) }
+            let speechMS: Int64? = row["speech_ms"]
+            let quality: String? = row["quality"]
+            let interrupted: Bool = row["interrupted"]
+            let chunkCount: Int64 = row["chunk_count"]
+            let itemCheckpoint = try makeCheckpoint(seq)
+            // Never include titles, participant names, or transcript excerpts in event payloads.
+            let item: Object = [
+                "seq": .int(seq),
+                "event": .string(eventName),
+                "meeting_id": .int(meetingID),
+                "revision": .int(rev),
+                "at_iso": .string(Timestamp.iso(atMS)),
+                "duration_ms": durationMS.map(JSON.int) ?? .null,
+                "speech_ms": speechMS.map(JSON.int) ?? .null,
+                "chunk_count": .int(chunkCount),
+                "quality": quality.map(JSON.string) ?? .null,
+                "interrupted": .bool(interrupted),
+                "meeting_url": .string(MeetingDeepLink.meetingURL(id: meetingID)),
+                "checkpoint": .string(itemCheckpoint),
+            ]
+            if try !page.append(item, fields: []) {
+                break
+            }
+            lastDeliveredSeq = seq
+        }
+        // Only advance past unobserved non-matching tail rows when the listing is NOT truncated.
+        let finalSeq = page.more ? lastDeliveredSeq : headSeq
+        page.checkpoint = try makeCheckpoint(finalSeq)
     }
 
     private func frame(_ db: Database, _ request: Request, _ id: Int64) throws -> Row {

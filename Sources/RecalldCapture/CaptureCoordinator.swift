@@ -28,6 +28,7 @@ public actor CaptureCoordinator {
     private let indexer: ArchiveIndexer
     private let neuralIndexer: NeuralIndexer?
     private let neuralIdleThreshold: TimeInterval
+    private let meetingReopenWindowMS: Int64
     private let neuralAllowState = NeuralAllowBox()
     private let gaps: CaptureGaps
     private let gate = OperationGate()
@@ -90,6 +91,7 @@ public actor CaptureCoordinator {
             callWindow: MacCallWindowCapturer(),
             callWindowInterval: .seconds(6),
             meetingGraceWindow: .seconds(20),
+            meetingReopenWindow: .seconds(600),
             picturePace: .milliseconds(40), pictureStartDelay: .milliseconds(800), audioStartDelay: .seconds(4),
             deduplicatePictures: true, adaptivePacing: true, neuralBackend: neuralBackend)
     }
@@ -103,6 +105,7 @@ public actor CaptureCoordinator {
         callWindow: any CallWindowCapturing = NoCallWindowCapturer(),
         callWindowInterval: Duration = .zero,
         meetingGraceWindow: Duration = .zero,
+        meetingReopenWindow: Duration = .zero,
         videoWriter: HEVCChunkWriter? = nil, audioWriter: AudioChunkWriter? = nil,
         picturePace: Duration = .zero, pictureStartDelay: Duration = .zero, audioStartDelay: Duration = .zero,
         deduplicatePictures: Bool = false, adaptivePacing: Bool = false,
@@ -121,10 +124,17 @@ public actor CaptureCoordinator {
         self.transcriber = transcriber
         self.video = videoWriter ?? HEVCChunkWriter(store: store)
         self.gaps = CaptureGaps(store: store)
+        let reopenMS: Int64 =
+            meetingReopenWindow > .zero
+            ? Int64(meetingReopenWindow.components.seconds) * 1000
+                + Int64(meetingReopenWindow.components.attoseconds / 1_000_000_000_000_000)
+            : 0
+        self.meetingReopenWindowMS = reopenMS
         let indexer = ArchiveIndexer(
             store: store, frames: liveFrames, ocr: ocr, speech: transcriber, diarizer: diarizer,
             picturePace: picturePace, pictureStartDelay: pictureStartDelay, audioStartDelay: audioStartDelay,
-            deduplicatePictures: deduplicatePictures, adaptivePacing: adaptivePacing)
+            deduplicatePictures: deduplicatePictures, adaptivePacing: adaptivePacing,
+            reopenWindowMS: reopenMS, clockNowMS: { [environment] in environment.nowMS })
         self.indexer = indexer
         self.neuralIdleThreshold = neuralPolicy.idleThresholdSeconds
         if let neuralBackend {
@@ -143,7 +153,7 @@ public actor CaptureCoordinator {
         self.audio = MeetingRecorder(
             store: store, clock: environment,
             writer: audioWriter ?? AudioChunkWriter(store: store), indexer: indexer, system: system, microphone: mic,
-            contextObserver: meetingContext, graceWindow: meetingGraceWindow)
+            contextObserver: meetingContext, graceWindow: meetingGraceWindow, reopenWindow: meetingReopenWindow)
     }
 
     /// Recover and start health reporting. No live capture or permission request.
@@ -392,7 +402,9 @@ public actor CaptureCoordinator {
         }
         profile = reason == nil ? conditions.profile : .paused
         // Stop the live sources even if the disk is too full to persist the gap.
-        if reason != nil { await suspendSources() }
+        let isInterruption = isLocked || sleeping || displayAsleep
+        if reason != nil { await suspendSources(interrupted: isInterruption) }
+        await indexer.settleExpiredInterruptedMeetings(nowMS: now)
         if reason != pauseReason {
             if let previous = pauseReason { try gaps.end("all", previous, at: now) }
             if let reason { try gaps.start("all", reason, at: now) }
@@ -567,7 +579,7 @@ public actor CaptureCoordinator {
         lastError = "screen_unavailable"
     }
 
-    private func suspendSources() async {
+    private func suspendSources(interrupted: Bool = false) async {
         guard active else { return }
         active = false
         generation &+= 1
@@ -587,7 +599,7 @@ public actor CaptureCoordinator {
         do { try await video.seal() } catch { lastError = "video_seal_failed" }
         await visual.stop()
         await meetings.stop()
-        do { try await audio.stop() } catch { lastError = "audio_stop_failed" }
+        do { try await audio.stop(interrupted: interrupted) } catch { lastError = "audio_stop_failed" }
         try? gaps.end("visual", "screen_unavailable", at: environment.nowMS)
         try? gaps.end("visual", "frame_write_failed", at: environment.nowMS)
     }

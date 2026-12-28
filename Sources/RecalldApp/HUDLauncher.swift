@@ -18,6 +18,7 @@ final class HUDLauncher: ObservableObject {
     private var rewindHotKey: GlobalHotKey?
     private let rewindPanel = InstantRewindPanelController()
     private var controller: HUDPanelController?
+    private var pendingDeepLink: MeetingDeepLink.Destination?
     private var demo: (controller: HUDPanelController, paths: RecalldPaths)?
     private var observers: [any NSObjectProtocol] = []
     private weak var menu: CaptureMenu?
@@ -83,6 +84,10 @@ final class HUDLauncher: ObservableObject {
             rk.register()
             rewindHotKey = rk
         }
+        if let pending = pendingDeepLink {
+            pendingDeepLink = nil
+            open(destination: pending)
+        }
     }
 
     /// The invented archive from Setup, in a second panel. The hotkey keeps opening real history.
@@ -118,5 +123,23 @@ final class HUDLauncher: ObservableObject {
         if let menu { controller.model.meetingLanguage = menu.mode }
         controller.show()
         controller.model.setSource(source)
+    }
+
+    /// Routes `recalld://` / `recalld-dev://` URLs into the HUD, queuing cold-start URLs until
+    /// `start(...)` constructs the panel controller.
+    func open(url: URL) {
+        guard let destination = MeetingDeepLink.parse(url) else { return }
+        guard controller != nil else {
+            pendingDeepLink = destination
+            return
+        }
+        open(destination: destination)
+    }
+
+    private func open(destination: MeetingDeepLink.Destination) {
+        guard let controller else { return }
+        if let menu { controller.model.meetingLanguage = menu.mode }
+        controller.show()
+        controller.model.openDeepLink(destination)
     }
 }

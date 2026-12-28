@@ -174,6 +174,7 @@ public struct RetentionWorker: Sendable {
                             WHERE id IN (\(placeholders)) AND meeting_id IS NOT NULL
                             """, arguments: StatementArguments(victimIDs))
                     try Self.invalidateMeetingBriefs(db, meetingIDs: affectedMeetings)
+                    try MeetingEvents.markExpired(db, meetingIDs: affectedMeetings)
                     try db.execute(
                         sql: "DELETE FROM \(table) WHERE id IN (\(placeholders))",
                         arguments: StatementArguments(victimIDs))
@@ -181,6 +182,8 @@ public struct RetentionWorker: Sendable {
                 }) == 2000 {}
             }
         }
+        // Prune aged meeting lifecycle events in <= 2,000-row batches while advancing floor_seq.
+        while try store.pool.write({ try MeetingEvents.pruneOldEvents($0, nowMS: now) }) == 2000 {}
         // Resumable defense-in-depth cleanup for any orphaned semantic_vectors or neural_windows rows.
         while try store.pool.write({ try Self.sweepOrphanSemanticVectorsBatch($0) }) == 2000 {}
         while try store.pool.write({ try Self.sweepOrphanNeuralWindowsBatch($0) }) == 2000 {}

@@ -59,6 +59,10 @@ swift scripts/make-icon.swift "$contents/Resources/AppIcon.icns"
 for bundle in "$bin"/*.bundle; do
     [[ -d $bundle ]] && ditto "$bundle" "$contents/Resources/$(basename "$bundle")"
 done
+url_scheme="recalld-dev"
+if [[ "$id" == "com.amirjakoby.recalld" ]]; then
+    url_scheme="recalld"
+fi
 cat >"$contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -69,12 +73,16 @@ cat >"$contents/Info.plist" <<EOF
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>$build_number</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
+<key>CFBundleURLTypes</key><array><dict>
+<key>CFBundleURLName</key><string>$id.deeplink</string>
+<key>CFBundleURLSchemes</key><array><string>$url_scheme</string></array>
+</dict></array>
 <key>LSMinimumSystemVersion</key><string>27.0</string>
 <key>LSUIElement</key><true/>
 <key>NSAudioCaptureUsageDescription</key><string>Save system audio to your local archive while capture is running.</string>
 <key>NSMicrophoneUsageDescription</key><string>Save your voice locally during meetings or when you turn on microphone recording.</string>
-<key>NSCalendarsUsageDescription</key><string>Read local calendar event titles and attendee names to label your recorded meetings automatically. Recalld never edits or sends calendar data.</string>
-<key>NSCalendarsFullAccessUsageDescription</key><string>Read local calendar event titles and attendee names to label your recorded meetings automatically. Recalld never edits or sends calendar data.</string>
+<key>NSCalendarsUsageDescription</key><string>Read local calendar event titles, attendee names, and attendee email addresses to label recorded meetings offline. Recalld never edits or sends calendar data.</string>
+<key>NSCalendarsFullAccessUsageDescription</key><string>Read local calendar event titles, attendee names, and attendee email addresses to label recorded meetings offline. Recalld never edits or sends calendar data.</string>
 </dict></plist>
 EOF
 plutil -lint "$contents/Info.plist"

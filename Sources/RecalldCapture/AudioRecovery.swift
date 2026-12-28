@@ -80,10 +80,12 @@ struct AudioRecovery {
                 sql: """
                     UPDATE meetings SET ended_at_ms=max(started_at_ms,coalesce(
                         (SELECT max(ended_at_ms) FROM audio_segments WHERE meeting_id=meetings.id),
-                        (SELECT heartbeat_at_ms FROM runtime_status WHERE singleton_id=1),?))
+                        (SELECT heartbeat_at_ms FROM runtime_status WHERE singleton_id=1),?)),
+                        end_reason='interrupted'
                     WHERE ended_at_ms IS NULL
                     """, arguments: [now])
         }
+        MeetingEventSignal.announceLatest(store)
         if let deferred { throw deferred }
     }
 }

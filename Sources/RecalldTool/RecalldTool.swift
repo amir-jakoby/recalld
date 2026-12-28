@@ -10,6 +10,7 @@ struct Options {
     var verify = false
     var json = false
     var logQueries = false
+    var once = false
     var scope = Scope()
     var client = "local"
     /// nil follows the app's setting.
@@ -28,6 +29,9 @@ struct Options {
                 verify = true
             case "--json": json = true
             case "--log-queries": logQueries = true
+            case "--once":
+                guard !once else { throw ArchiveError.invalid }
+                once = true
             case "--today":
                 values["start_iso"] = Calendar.current.startOfDay(for: .now).ISO8601Format()
                 values["end_iso"] = Timestamp.iso(Timestamp.now)
@@ -102,17 +106,29 @@ enum RecalldTool {
         "status": .status, "activity": .activity, "search": .search, "timeline": .timeline,
         "frame": .frame, "screenshot": .screenshot, "meetings": .meetings, "transcript": .transcript,
         "recent": .recentContext, "brief": .meetingBrief, "errors": .errorsSeen,
-        "person": .personTimeline, "semantic": .semanticSearch,
+        "person": .personTimeline, "semantic": .semanticSearch, "events": .meetingEvents,
     ]
 
     static func main() async {
+        let rawCommand = CommandLine.arguments.dropFirst().first
         do {
-            try MediaRuntime.prepare()
             let args = Array(CommandLine.arguments.dropFirst())
             guard let command = args.first else { throw ArchiveError.invalid }
             var options = try Options(Array(args.dropFirst()))
             guard !options.verify || command == "doctor" else { throw ArchiveError.invalid }
+            guard !options.once || command == "watch" else { throw ArchiveError.invalid }
             let paths = try RecalldPaths.resolve()
+            if command == "watch" {
+                try await runWatch(paths: paths, options: options)
+                return
+            }
+            if command == "events" {
+                let service = try SearchService(store: DatabaseStore(paths), scope: options.scope)
+                let result = try service.call(.meetingEvents, options.arguments(.meetingEvents))
+                try emit(result, json: options.json)
+                return
+            }
+            try MediaRuntime.prepare()
             if command == "replay" || command == "bench" {
                 try runWriter(command, options)
                 return
@@ -120,8 +136,7 @@ enum RecalldTool {
             if command == "mcp" {
                 guard options.values.isEmpty && options.positional.isEmpty else { throw ArchiveError.invalid }
                 let neural = loadOptionalNeuralEmbedder(paths: paths)
-                let service = try? SearchService(
-                    store: DatabaseStore(paths), scope: options.scope, media: MediaArchiveReader(), neural: neural)
+                let scope = options.scope
                 let audit = try AuditStore(paths) { [options] in
                     let saved = HelperSettings.load(paths).audit
                     return AuditPolicy(
@@ -129,7 +144,11 @@ enum RecalldTool {
                         retentionDays: options.retention ?? saved.retentionDays)
                 }
                 let server = try await MemoryServer(
-                    service: service, audit: audit, client: options.client, scope: options.scope
+                    serviceProvider: {
+                        try? SearchService(
+                            store: DatabaseStore(paths), scope: scope, media: MediaArchiveReader(), neural: neural)
+                    },
+                    audit: audit, client: options.client, scope: scope
                 ).server()
                 try await server.start(transport: StdioTransport())
                 try await server.waitUntilFinished()
@@ -157,6 +176,19 @@ enum RecalldTool {
             }
             try emit(result, json: options.json)
         } catch {
+            if rawCommand == "watch" || rawCommand == "events" {
+                let status = MeetingWatcher.exitCode(for: error)
+                if status == 0 { exit(0) }
+                let code =
+                    if (error as? WatchExit) == .timedOut {
+                        "WATCH_TIMEOUT"
+                    } else {
+                        (error as? ArchiveError ?? .unavailable).rawValue
+                    }
+                let message = Data("{\"error\":\"\(code)\"}\n".utf8)
+                FileHandle.standardError.write(message)
+                exit(status)
+            }
             let code = (error as? ArchiveError ?? .unavailable).rawValue
             let message = Data("{\"error\":\"\(code)\"}\n".utf8)
             if CommandLine.arguments.dropFirst().first != "mcp" && CommandLine.arguments.contains("--json") {
@@ -166,6 +198,34 @@ enum RecalldTool {
             }
             exit(1)
         }
+    }
+
+    private static func runWatch(paths: RecalldPaths, options: Options) async throws {
+        guard options.positional.isEmpty else { throw ArchiveError.invalid }
+        let allowedKeys: Set<String> = ["after", "events", "min_speech_ms", "timeout", "meeting_id"]
+        guard options.values.keys.allSatisfy({ allowedKeys.contains($0) }) else { throw ArchiveError.invalid }
+        let after = options.values["after"] ?? "now"
+        let events: [String]? = try options.values["events"].map { raw in
+            let list = raw.components(separatedBy: ",")
+            guard !list.isEmpty, list.allSatisfy({ ToolName.meetingEventKinds.contains($0) }) else {
+                throw ArchiveError.invalid
+            }
+            return list
+        }
+        let minSpeechMS: Int64? = try options.values["min_speech_ms"].map { raw in
+            guard let n = Int64(raw), n >= 0 else { throw ArchiveError.invalid }
+            return n
+        }
+        let timeoutSeconds: TimeInterval? = try options.values["timeout"].map(MeetingWatcher.parseDurationSeconds)
+        let syntheticMeetingID: Int64? = try options.values["meeting_id"].map { raw in
+            guard let n = Int64(raw), n > 0 else { throw ArchiveError.invalid }
+            return n
+        }
+        try await MeetingWatcher.run(
+            MeetingWatcher.Config(
+                paths: paths, scope: options.scope, after: after, events: events,
+                minSpeechMS: minSpeechMS, once: options.once, timeoutSeconds: timeoutSeconds,
+                syntheticMeetingID: syntheticMeetingID))
     }
 
     static func emit(_ result: Object, json: Bool) throws {

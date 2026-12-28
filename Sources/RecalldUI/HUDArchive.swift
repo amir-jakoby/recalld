@@ -936,12 +936,13 @@ public struct HUDArchive: HUDDataSource {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != oldLabel else { return false }
         let nowMS = Timestamp.now
-        return try await store.pool.write { db in
+        return try await store.pool.write { [paths = store.paths] db in
             try db.execute(
                 sql: """
                     UPDATE transcript_chunks SET speaker_label=?
                     WHERE meeting_id=? AND channel='system' AND speaker_label=?
                     """, arguments: [trimmed, meetingID, oldLabel])
+            var changedRows = db.changesCount
             // Also handle legacy unlabeled rows where speaker_label was empty or 'remote'.
             if oldLabel == "System" || oldLabel == "remote" {
                 try db.execute(
@@ -949,6 +950,18 @@ public struct HUDArchive: HUDDataSource {
                         UPDATE transcript_chunks SET speaker_label=?
                         WHERE meeting_id=? AND channel='system' AND (speaker_label='' OR speaker_label='remote')
                         """, arguments: [trimmed, meetingID])
+                changedRows += db.changesCount
+            }
+            if changedRows > 0 {
+                // Always invalidate stale cached briefs and publish a new transcript revision inside
+                // the rename transaction, even when no per-meeting diarization centroid exists.
+                try db.execute(sql: "DELETE FROM meeting_briefs WHERE meeting_id=?", arguments: [meetingID])
+                try db.execute(
+                    sql: "UPDATE meetings SET brief_status='pending' WHERE id=? AND brief_status='done'",
+                    arguments: [meetingID])
+                try MeetingEvents.bumpInputVersion(db, meetingID: meetingID)
+                try MeetingEvents.publishReadyIfChanged(
+                    db, paths: paths, meetingID: meetingID, allowLegacyPromotion: true, nowMS: nowMS)
             }
             guard
                 let blob = try Data.fetchOne(

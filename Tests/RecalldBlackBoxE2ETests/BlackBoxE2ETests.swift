@@ -216,6 +216,7 @@ struct BlackBoxE2ETests {
             ("find_errors_seen", [:]),
             ("person_timeline", ["person": .string("Alex")]),
             ("semantic_search", ["query": .string("postgres migration lock timeout")]),
+            ("list_meeting_events", ["after": .string("beginning")]),
         ]
         var requests = [initReq, listReq]
         for (idx, call) in toolCalls.enumerated() {
@@ -262,7 +263,7 @@ struct BlackBoxE2ETests {
         let leakedQueries = try auditDB.read { db in
             try Int.fetchOne(db, sql: "SELECT count(*) FROM mcp_audit WHERE query_text IS NOT NULL")
         }
-        #expect(count == 13)
+        #expect(count == ToolName.allCases.count)
         #expect(leakedQueries == 0)
     }
 
