@@ -126,6 +126,7 @@ public enum ToolName: String, CaseIterable, Sendable {
     case errorsSeen = "find_errors_seen"
     case personTimeline = "person_timeline"
     case semanticSearch = "semantic_search"
+    case meetingEvents = "list_meeting_events"
 
     public var summary: String {
         switch self {
@@ -143,10 +144,13 @@ public enum ToolName: String, CaseIterable, Sendable {
         case .errorsSeen: "Find recent compiler errors, stack traces, exceptions, and HTTP 5xx alerts seen on screen."
         case .personTimeline: "Return a unified timeline of meetings, utterances, and screens mentioning a person."
         case .semanticSearch: "Search screens, transcripts, and briefs by cross-language Hebrew/English meaning."
+        case .meetingEvents:
+            "Read durable meeting lifecycle events (meeting_started, meeting_ended, transcript_ready) with a resumable checkpoint."
         }
     }
 
     public static let sources = TextSource.allCases.map(\.name) + ["audio"]
+    public static let meetingEventKinds = MeetingEventKind.allCases.map(\.rawValue)
 
     public var schema: Object {
         func integer(_ min: Int64, _ max: Int64 = .max, _ value: Int64? = nil) -> JSON {
@@ -206,6 +210,7 @@ public enum ToolName: String, CaseIterable, Sendable {
         case .transcript:
             p["meeting_id"] = integer(1)
             p["channel"] = choice(["all", "mic", "system"])
+            p["if_revision"] = integer(1)
         case .recentContext:
             p["minutes"] = integer(1, 1440, 10)
             p["limit"] = integer(1, 50, 15)
@@ -222,6 +227,17 @@ public enum ToolName: String, CaseIterable, Sendable {
             required = ["query"]
             p["query"] = string
             p["limit"] = integer(1, 50, 15)
+        case .meetingEvents:
+            p["after"] = string
+            p["events"] = .object([
+                "type": .string("array"),
+                "items": .object([
+                    "type": .string("string"), "enum": .array(Self.meetingEventKinds.map(JSON.string)),
+                ]),
+                "minItems": .int(1),
+            ])
+            p["min_speech_ms"] = integer(0)
+            p["limit"] = integer(1, 200, 50)
         }
         var schema: Object = [
             "type": .string("object"), "properties": .object(p), "additionalProperties": .bool(false),
@@ -255,6 +271,10 @@ public enum ToolName: String, CaseIterable, Sendable {
                 guard let list = value.array, !list.isEmpty else { throw ArchiveError.invalid }
                 if key == "sources" {
                     guard list.allSatisfy({ Self.sources.contains($0.string ?? "") }) else {
+                        throw ArchiveError.invalid
+                    }
+                } else if key == "events" {
+                    guard list.allSatisfy({ Self.meetingEventKinds.contains($0.string ?? "") }) else {
                         throw ArchiveError.invalid
                     }
                 } else {

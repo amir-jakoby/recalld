@@ -55,6 +55,8 @@ struct Page {
     /// Optional tighter `[start, end)` window for `coverage.gaps` on point/item queries
     /// (e.g. `get_screenshot`, `get_frame_context`, `get_recent_context`, `get_meeting_brief`).
     var coverageRange: (start: Int64, end: Int64)?
+    /// Durable resumable checkpoint returned by `list_meeting_events`.
+    var checkpoint: String?
 
     // The budget is shared by all verbatim fields. Continuation offsets are UTF-8 bytes,
     // while the public budget counts Unicode scalars, including combining marks.
@@ -235,6 +237,7 @@ public struct SearchService: Sendable {
             case .errorsSeen: try errorsSeen(db, request, &page)
             case .personTimeline: try personTimeline(db, request, &page)
             case .semanticSearch: try semanticSearch(db, request, &page)
+            case .meetingEvents: try meetingEvents(db, request, &page)
             }
             let covStart = page.coverageRange?.start ?? request.start
             let covEnd = page.coverageRange?.end ?? request.end
@@ -260,6 +263,9 @@ public struct SearchService: Sendable {
             result["items"] = .array(page.items)
             result["truncated"] = .bool(page.more)
             result["next_cursor"] = page.more ? .string(try encoded(page.snapshot).base64EncodedString()) : .null
+            if let checkpoint = page.checkpoint {
+                result["checkpoint"] = .string(checkpoint)
+            }
             return result
         }
         if image != nil && media == nil { throw ArchiveError.damaged }

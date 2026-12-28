@@ -27,6 +27,11 @@ final class RecalldAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         CaptureMenu.shared.applicationShouldTerminate(sender)
     }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.last else { return }
+        HUDLauncher.shared.open(url: url)
+    }
 }
 
 /// Capture controls and health for the menu bar. Startup performs recovery only. Explicit

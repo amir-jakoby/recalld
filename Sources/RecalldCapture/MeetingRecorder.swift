@@ -26,6 +26,7 @@ actor MeetingRecorder {
     private let microphone: any AudioCapturing
     private let contextObserver: any MeetingContextObserving
     private let graceWindow: Duration
+    private let reopenWindow: Duration
     private let pollInterval: Duration
     private let gaps: CaptureGaps
     private var exclusions = CaptureExclusions()
@@ -37,6 +38,7 @@ actor MeetingRecorder {
     private var signal: MeetingSignal = .idle
     private var activeBundle: String?
     private var activePID: pid_t = 0
+    private var pinnedCalendarUID: String?
     private var graceClose: Task<Void, Never>?
     private var contextPoller: Task<Void, Never>?
     private var recordedCalendarAttendees: Set<String> = []
@@ -54,7 +56,8 @@ actor MeetingRecorder {
         store: DatabaseStore, clock: any CaptureEnvironment, writer: AudioChunkWriter,
         indexer: ArchiveIndexer, system: any AudioCapturing, microphone: any AudioCapturing,
         contextObserver: any MeetingContextObserving = NoMeetingContextObserver(),
-        graceWindow: Duration = .zero, pollInterval: Duration = .milliseconds(1500)
+        graceWindow: Duration = .zero, reopenWindow: Duration = .zero,
+        pollInterval: Duration = .milliseconds(1500)
     ) {
         self.store = store
         self.clock = clock
@@ -64,6 +67,7 @@ actor MeetingRecorder {
         self.microphone = microphone
         self.contextObserver = contextObserver
         self.graceWindow = graceWindow
+        self.reopenWindow = reopenWindow
         self.pollInterval = pollInterval
         self.gaps = CaptureGaps(store: store)
     }
@@ -143,24 +147,74 @@ actor MeetingRecorder {
             let source: String? = if case .input(_, let bundle) = signal { bundle } else { activeBundle }
             let now = clock.nowMS
             let mode = self.mode
-            let id = try await store.pool.write { db in
-                try db.execute(
-                    sql: """
-                        INSERT INTO meetings(started_at_ms,source_bundle_id,language_mode) VALUES(?,?,?)
-                        """, arguments: [now, source, mode.rawValue])
-                return db.lastInsertedRowID
-            }
-            health.meetingID = id
+            let reopenMS: Int64 =
+                reopenWindow > .zero
+                ? Int64(reopenWindow.components.seconds) * 1000
+                    + Int64(reopenWindow.components.attoseconds / 1_000_000_000_000_000)
+                : 0
+            let opened: (id: Int64, startedAtMS: Int64, title: String?, calendarUID: String?) =
+                try await store.pool.write { [paths = store.paths] db in
+                    // Reopen an interrupted call (e.g. after screen lock, sleep, or crash) if the
+                    // same call app resumes within the reopen window instead of splitting into two.
+                    if reopenMS > 0, let source, !source.isEmpty,
+                        let candidate = try Row.fetchOne(
+                            db,
+                            sql: """
+                                SELECT id, started_at_ms, ended_at_ms, title, calendar_uid
+                                FROM meetings
+                                WHERE ended_at_ms IS NOT NULL
+                                  AND end_reason = 'interrupted'
+                                  AND source_bundle_id = ?
+                                  AND ended_at_ms >= ?
+                                  AND transcript_state = 'processing'
+                                ORDER BY ended_at_ms DESC, id DESC LIMIT 1
+                                """, arguments: [source, now - reopenMS])
+                    {
+                        let existingID: Int64 = candidate["id"]
+                        try db.execute(
+                            sql: "UPDATE meetings SET ended_at_ms = NULL, end_reason = NULL WHERE id = ?",
+                            arguments: [existingID])
+                        let rawTitle: String = candidate["title"] ?? ""
+                        return (
+                            existingID, candidate["started_at_ms"],
+                            rawTitle.isEmpty ? nil : rawTitle, candidate["calendar_uid"]
+                        )
+                    }
+                    // Finalize any older interrupted meeting superseded by a genuinely new call.
+                    if let superseded = try Row.fetchAll(
+                        db,
+                        sql: """
+                            SELECT id, ended_at_ms FROM meetings
+                            WHERE ended_at_ms IS NOT NULL AND end_reason = 'interrupted'
+                              AND transcript_state = 'processing'
+                            """) as [Row]?
+                    {
+                        for row in superseded {
+                            if let oldID: Int64 = row["id"], let oldEnd: Int64 = row["ended_at_ms"] {
+                                try MeetingEvents.emitEndedIfNeeded(db, paths: paths, meetingID: oldID, atMS: oldEnd)
+                            }
+                        }
+                    }
+                    try db.execute(
+                        sql: """
+                            INSERT INTO meetings(started_at_ms,source_bundle_id,language_mode) VALUES(?,?,?)
+                            """, arguments: [now, source, mode.rawValue])
+                    let newID = db.lastInsertedRowID
+                    try MeetingEvents.recordStarted(db, paths: paths, meetingID: newID, atMS: now)
+                    return (newID, now, nil, nil)
+                }
+            health.meetingID = opened.id
             await (system as? any MeetingAwareAudio)?.setMeetingActive(true)
             health.meetingBundle = source
-            health.meetingStartedAtMS = now
-            health.meetingTitle = nil
+            health.meetingStartedAtMS = opened.startedAtMS
+            health.meetingTitle = opened.title
             health.activeSpeaker = nil
+            pinnedCalendarUID = opened.calendarUID
             recordedCalendarAttendees.removeAll()
             recordedParticipants.removeAll()
             lastAXSpeaker = nil
             await seal(.system)
-            startContextPolling(meetingID: id)
+            startContextPolling(meetingID: opened.id)
         }
         if listeners[.mic] == nil { listen(.mic) }
     }
@@ -211,16 +265,43 @@ actor MeetingRecorder {
         let bundle = activeBundle ?? health.meetingBundle ?? ""
         let pid = activePID
         let now = clock.nowMS
-        guard let snap = await contextObserver.observe(pid: pid, bundle: bundle, at: now) else { return }
+        let currentPinnedUID = pinnedCalendarUID
+        guard
+            let snap = await contextObserver.observe(
+                pid: pid, bundle: bundle, at: now, pinnedCalendarUID: currentPinnedUID)
+        else { return }
         guard active, health.meetingID == meetingID else { return }
 
-        if let title = snap.title, !title.isEmpty, title != health.meetingTitle {
-            health.meetingTitle = title
-            let uid = snap.calendarUID
-            try? await store.pool.write { db in
-                try db.execute(
-                    sql: "UPDATE meetings SET title=?,calendar_uid=coalesce(?,calendar_uid) WHERE id=?",
-                    arguments: [title, uid, meetingID])
+        // Pin the first matched calendar event per meeting so a back-to-back event starting in
+        // the final 5 minutes never overwrites the current call's title, UID, or attendees.
+        let incomingUID = snap.calendarUID?.isEmpty == false ? snap.calendarUID : nil
+        let isForeignCalendarEvent: Bool
+        if let pinned = pinnedCalendarUID, let incomingUID, pinned != incomingUID {
+            isForeignCalendarEvent = true
+        } else {
+            isForeignCalendarEvent = false
+            if pinnedCalendarUID == nil, let incomingUID {
+                pinnedCalendarUID = incomingUID
+            }
+        }
+
+        if !isForeignCalendarEvent {
+            let titleChanged = snap.title?.isEmpty == false && snap.title != health.meetingTitle
+            let uidToPersist = (currentPinnedUID == nil) ? incomingUID : nil
+            if titleChanged, let title = snap.title {
+                health.meetingTitle = title
+                try? await store.pool.write { db in
+                    try db.execute(
+                        sql: "UPDATE meetings SET title=?,calendar_uid=coalesce(calendar_uid,?) WHERE id=?",
+                        arguments: [title, uidToPersist, meetingID])
+                }
+            } else if let uidToPersist {
+                // Persist calendar_uid independently even when title already matched.
+                try? await store.pool.write { db in
+                    try db.execute(
+                        sql: "UPDATE meetings SET calendar_uid=coalesce(calendar_uid,?) WHERE id=?",
+                        arguments: [uidToPersist, meetingID])
+                }
             }
         }
         if let speaker = snap.activeSpeaker {
@@ -241,19 +322,25 @@ actor MeetingRecorder {
             health.activeSpeaker = nil
         }
 
-        let newAttendees = snap.calendarAttendees.filter { !recordedCalendarAttendees.contains($0) }
-        if !newAttendees.isEmpty {
-            recordedCalendarAttendees.formUnion(newAttendees)
-            try? await store.pool.write { db in
+        if !isForeignCalendarEvent {
+            let newAttendees = snap.calendarAttendeeDetails.filter {
+                !recordedCalendarAttendees.contains("\($0.name)|\($0.email ?? "")")
+            }
+            if !newAttendees.isEmpty {
                 for attendee in newAttendees {
-                    try db.execute(
-                        sql: """
-                            INSERT INTO meeting_speaker_hints(meeting_id,observed_at_ms,speaker_name,source)
-                            VALUES(?,?,?,'calendar')
-                            """, arguments: [meetingID, now, attendee])
-                    try db.execute(
-                        sql: "INSERT OR IGNORE INTO meeting_participants(meeting_id,display_name) VALUES(?,?)",
-                        arguments: [meetingID, attendee])
+                    recordedCalendarAttendees.insert("\(attendee.name)|\(attendee.email ?? "")")
+                }
+                try? await store.pool.write { db in
+                    for attendee in newAttendees {
+                        try db.execute(
+                            sql: """
+                                INSERT INTO meeting_speaker_hints(meeting_id,observed_at_ms,speaker_name,source)
+                                VALUES(?,?,?,'calendar')
+                                """, arguments: [meetingID, now, attendee.name])
+                        try MeetingEvents.upsertParticipant(
+                            db, meetingID: meetingID, displayName: attendee.name,
+                            email: attendee.email, invited: true, inCall: false)
+                    }
                 }
             }
         }
@@ -263,15 +350,15 @@ actor MeetingRecorder {
             recordedParticipants.formUnion(newParticipants)
             try? await store.pool.write { db in
                 for participant in newParticipants {
-                    try db.execute(
-                        sql: "INSERT OR IGNORE INTO meeting_participants(meeting_id,display_name) VALUES(?,?)",
-                        arguments: [meetingID, participant])
+                    try MeetingEvents.upsertParticipant(
+                        db, meetingID: meetingID, displayName: participant,
+                        email: nil, invited: false, inCall: true)
                 }
             }
         }
     }
 
-    private func closeMeeting() async throws {
+    private func closeMeeting(interrupted: Bool = false) async throws {
         graceClose?.cancel()
         graceClose = nil
         contextPoller?.cancel()
@@ -286,18 +373,22 @@ actor MeetingRecorder {
         health.activeSpeaker = nil
         activeBundle = nil
         activePID = 0
+        pinnedCalendarUID = nil
         recordedCalendarAttendees.removeAll()
         recordedParticipants.removeAll()
         lastAXSpeaker = nil
         let now = clock.nowMS
         await seal(.system)
-        try await store.pool.write { db in
+        try await store.pool.write { [paths = store.paths] db in
             try db.execute(
                 sql: """
                     UPDATE meetings SET ended_at_ms=max(started_at_ms,?,coalesce(
                         (SELECT max(ended_at_ms) FROM audio_segments WHERE meeting_id=?),0))
                     WHERE id=?
                     """, arguments: [now, id, id])
+            let endedAtMS =
+                try Int64.fetchOne(db, sql: "SELECT ended_at_ms FROM meetings WHERE id=?", arguments: [id]) ?? now
+            try MeetingEvents.recordEnded(db, paths: paths, meetingID: id, atMS: endedAtMS, interrupted: interrupted)
         }
         await indexer.scheduleAudio()
     }
@@ -449,13 +540,13 @@ actor MeetingRecorder {
         return (rewindBuffer.snapshot(lastSeconds: seconds), mode, health.activeSpeaker)
     }
 
-    func stop() async throws {
+    func stop(interrupted: Bool = false) async throws {
         active = false
         signal = .idle
         await finish(.system)
         idleSinceNS = nil
         rewindBuffer.clear()
-        try await closeMeeting()
+        try await closeMeeting(interrupted: interrupted)
         try gaps.end("audio", "audio_write_failed", at: clock.nowMS)
     }
 }

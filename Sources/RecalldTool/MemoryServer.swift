@@ -2,12 +2,55 @@ import Foundation
 import MCP
 import RecalldCore
 import RecalldMedia
+import Synchronization
+
+final class LazyServiceBox: Sendable {
+    private let state: Mutex<SearchService?>
+    private let factory: @Sendable () -> SearchService?
+
+    init(service: SearchService?) {
+        self.state = Mutex(service)
+        self.factory = { nil }
+    }
+
+    init(factory: @escaping @Sendable () -> SearchService?) {
+        self.state = Mutex(nil)
+        self.factory = factory
+    }
+
+    func resolve() -> SearchService? {
+        if let existing = state.withLock({ $0 }) { return existing }
+        guard let created = factory() else { return nil }
+        return state.withLock { slot in
+            if let existing = slot { return existing }
+            slot = created
+            return created
+        }
+    }
+}
 
 struct MemoryServer: Sendable {
-    let service: SearchService?
+    private let serviceBox: LazyServiceBox
     let audit: AuditStore
     let client: String
     let scope: Scope
+
+    init(service: SearchService?, audit: AuditStore, client: String, scope: Scope) {
+        self.serviceBox = LazyServiceBox(service: service)
+        self.audit = audit
+        self.client = client
+        self.scope = scope
+    }
+
+    init(
+        serviceProvider: @escaping @Sendable () -> SearchService?,
+        audit: AuditStore, client: String, scope: Scope
+    ) {
+        self.serviceBox = LazyServiceBox(factory: serviceProvider)
+        self.audit = audit
+        self.client = client
+        self.scope = scope
+    }
 
     static let output: Value = [
         "type": "object",
@@ -16,6 +59,7 @@ struct MemoryServer: Sendable {
             "schema_version": ["const": 1], "untrusted_evidence": ["const": true],
             "items": ["type": "array", "items": ["type": "object"]], "truncated": ["type": "boolean"],
             "next_cursor": ["type": ["string", "null"]],
+            "checkpoint": ["type": ["string", "null"]],
             "coverage": [
                 "type": "object", "required": ["complete", "gaps", "permissions"],
                 "properties": [
@@ -56,7 +100,7 @@ struct MemoryServer: Sendable {
             var outcome = "ok"
             do {
                 guard let tool else { throw ArchiveError.invalid }
-                guard let service else { throw ArchiveError.unavailable }
+                guard let service = serviceBox.resolve() else { throw ArchiveError.unavailable }
                 response = try await service.callAsync(tool, try JSONDecoder().decode(Object.self, from: encoded(args)))
             } catch {
                 outcome = (error as? ArchiveError ?? .unavailable).rawValue

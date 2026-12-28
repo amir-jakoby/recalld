@@ -161,8 +161,11 @@ struct MCPContractSchemaTests {
             .recentContext: ["minutes": 30], .meetingBrief: ["meeting_id": 1],
             .errorsSeen: range, .personTimeline: ["person": "System"],
             .semanticSearch: ["query": "deploy"],
+            .meetingEvents: ["after": "beginning"],
         ]
-        let optionalExampleTools: Set<ToolName> = [.activity, .recentContext, .meetingBrief, .errorsSeen]
+        let optionalExampleTools: Set<ToolName> = [
+            .activity, .recentContext, .meetingBrief, .errorsSeen, .meetingEvents,
+        ]
         try await fixture.connected { client in
             let tools = try await client.listTools().tools
             try #require(

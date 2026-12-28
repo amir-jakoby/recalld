@@ -129,7 +129,7 @@ struct BacklogParityTests {
             #expect(try await writer.backlog() == before)
             #expect(try await reader.backlog() == before)
             #expect(
-                try await reader.pool.read { try Int.fetchOne($0, sql: "SELECT count(*) FROM grdb_migrations") } == 10)
+                try await reader.pool.read { try Int.fetchOne($0, sql: "SELECT count(*) FROM grdb_migrations") } == 11)
             #expect(try reader.verifyIntegrity().isOK)
         }
     }

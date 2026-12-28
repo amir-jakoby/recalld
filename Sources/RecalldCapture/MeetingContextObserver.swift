@@ -4,6 +4,16 @@ import EventKit
 import Foundation
 import RecalldCore
 
+public struct CalendarAttendee: Sendable, Equatable {
+    public let name: String
+    public let email: String?
+
+    public init(name: String, email: String? = nil) {
+        self.name = name
+        self.email = email
+    }
+}
+
 /// Live metadata observed from an active meeting app (even while it sits in the background on
 /// another display or Space) and/or macOS's local Calendar store.
 public struct MeetingContextSnapshot: Sendable, Equatable {
@@ -11,6 +21,8 @@ public struct MeetingContextSnapshot: Sendable, Equatable {
     public let activeSpeaker: String?
     public let calendarUID: String?
     public let calendarAttendees: [String]
+    /// Structured calendar attendees including local EventKit `mailto:` email addresses when present.
+    public let calendarAttendeeDetails: [CalendarAttendee]
     /// Remote participant names observed directly in the meeting app UI (e.g. Zoom gallery tiles).
     public let participants: [String]
     /// True when the meeting app's live call window is still open even if mic input briefly paused.
@@ -18,12 +30,16 @@ public struct MeetingContextSnapshot: Sendable, Equatable {
 
     public init(
         title: String? = nil, activeSpeaker: String? = nil, calendarUID: String? = nil,
-        calendarAttendees: [String] = [], participants: [String] = [], callWindowOpen: Bool = false
+        calendarAttendees: [String] = [], calendarAttendeeDetails: [CalendarAttendee] = [],
+        participants: [String] = [], callWindowOpen: Bool = false
     ) {
         self.title = title
         self.activeSpeaker = activeSpeaker
         self.calendarUID = calendarUID
-        self.calendarAttendees = calendarAttendees
+        self.calendarAttendees = calendarAttendees.isEmpty ? calendarAttendeeDetails.map(\.name) : calendarAttendees
+        self.calendarAttendeeDetails =
+            calendarAttendeeDetails.isEmpty
+            ? calendarAttendees.map { CalendarAttendee(name: $0, email: nil) } : calendarAttendeeDetails
         self.participants = participants
         self.callWindowOpen = callWindowOpen
     }
@@ -31,6 +47,16 @@ public struct MeetingContextSnapshot: Sendable, Equatable {
 
 public protocol MeetingContextObserving: Sendable {
     func observe(pid: pid_t, bundle: String, at nowMS: Int64) async -> MeetingContextSnapshot?
+    func observe(pid: pid_t, bundle: String, at nowMS: Int64, pinnedCalendarUID: String?) async
+        -> MeetingContextSnapshot?
+}
+
+extension MeetingContextObserving {
+    public func observe(pid: pid_t, bundle: String, at nowMS: Int64, pinnedCalendarUID: String?) async
+        -> MeetingContextSnapshot?
+    {
+        await observe(pid: pid, bundle: bundle, at: nowMS)
+    }
 }
 
 public struct NoMeetingContextObserver: MeetingContextObserving {
@@ -47,10 +73,16 @@ public final class MacMeetingContextObserver: MeetingContextObserving, Sendable 
     public init() {}
 
     public func observe(pid: pid_t, bundle: String, at nowMS: Int64) async -> MeetingContextSnapshot? {
+        await observe(pid: pid, bundle: bundle, at: nowMS, pinnedCalendarUID: nil)
+    }
+
+    public func observe(pid: pid_t, bundle: String, at nowMS: Int64, pinnedCalendarUID: String?) async
+        -> MeetingContextSnapshot?
+    {
         guard !Task.isCancelled else { return nil }
         return await withCheckedContinuation { continuation in
             queue.async {
-                let calendar = Self.readLocalCalendar(at: nowMS)
+                let calendar = Self.readLocalCalendar(at: nowMS, pinnedUID: pinnedCalendarUID)
                 let ax: (title: String?, speaker: String?, participants: [String], inCall: Bool) =
                     if pid > 0, AXIsProcessTrusted(), Self.isSupportedCallApp(bundle) {
                         Self.readCallAppAX(pid: pid, bundle: bundle)
@@ -61,11 +93,12 @@ public final class MacMeetingContextObserver: MeetingContextObserving, Sendable 
                 if title == nil, ax.speaker == nil, ax.participants.isEmpty, calendar == nil, !ax.inCall {
                     continuation.resume(returning: nil)
                 } else {
+                    let details = calendar?.attendees ?? []
                     continuation.resume(
                         returning: MeetingContextSnapshot(
                             title: title, activeSpeaker: ax.speaker, calendarUID: calendar?.uid,
-                            calendarAttendees: calendar?.attendees ?? [], participants: ax.participants,
-                            callWindowOpen: ax.inCall))
+                            calendarAttendees: details.map(\.name), calendarAttendeeDetails: details,
+                            participants: ax.participants, callWindowOpen: ax.inCall))
                 }
             }
         }
@@ -470,25 +503,51 @@ public final class MacMeetingContextObserver: MeetingContextObserving, Sendable 
     private struct CalendarMatch {
         let uid: String
         let title: String
-        let attendees: [String]
+        let attendees: [CalendarAttendee]
     }
 
-    private static func readLocalCalendar(at nowMS: Int64) -> CalendarMatch? {
+    static func email(from participantURL: URL) -> String? {
+        guard participantURL.scheme?.lowercased() == "mailto" else { return nil }
+        let raw =
+            participantURL.absoluteString.dropFirst("mailto:".count)
+            .split(separator: "?", maxSplits: 1).first.map(String.init) ?? ""
+        let trimmed = (raw.removingPercentEncoding ?? raw)
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard trimmed.contains("@"), !trimmed.contains(where: \.isWhitespace) else { return nil }
+        return trimmed
+    }
+
+    private static func readLocalCalendar(at nowMS: Int64, pinnedUID: String? = nil) -> CalendarMatch? {
         guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return nil }
         let store = EKEventStore()
-        let now = Date(timeIntervalSince1970: Double(nowMS) / 1000.0)
-        let predicate = store.predicateForEvents(
-            withStart: now.addingTimeInterval(-300), end: now.addingTimeInterval(300), calendars: nil)
-        let events = store.events(matching: predicate)
-            .filter {
+        let event: EKEvent?
+        if let pinnedUID, !pinnedUID.isEmpty, let pinned = store.event(withIdentifier: pinnedUID), !pinned.isAllDay {
+            event = pinned
+        } else {
+            let now = Date(timeIntervalSince1970: Double(nowMS) / 1000.0)
+            let predicate = store.predicateForEvents(
+                withStart: now.addingTimeInterval(-300), end: now.addingTimeInterval(300), calendars: nil)
+            let candidates = store.events(matching: predicate).filter {
                 !$0.isAllDay && $0.startDate <= now.addingTimeInterval(300)
                     && $0.endDate >= now.addingTimeInterval(-300)
             }
-            .sorted { abs($0.startDate.timeIntervalSince(now)) < abs($1.startDate.timeIntervalSince(now)) }
-        guard let event = events.first, let title = cleaned(event.title) else { return nil }
-        let attendees = (event.attendees ?? []).compactMap { participant -> String? in
+            // Prefer events already in progress so a back-to-back call starting in <5 min
+            // never hijacks the current meeting's title or attendees.
+            let sorted = candidates.sorted { a, b in
+                let aActive = a.startDate <= now && a.endDate >= now
+                let bActive = b.startDate <= now && b.endDate >= now
+                if aActive != bActive { return aActive }
+                return abs(a.startDate.timeIntervalSince(now)) < abs(b.startDate.timeIntervalSince(now))
+            }
+            event = sorted.first
+        }
+        guard let event, let title = cleaned(event.title) else { return nil }
+        let attendees = (event.attendees ?? []).compactMap { participant -> CalendarAttendee? in
             if participant.isCurrentUser { return nil }
-            return normalizeSpeakerName(participant.name ?? "")
+            let email = Self.email(from: participant.url)
+            let name = normalizeSpeakerName(participant.name ?? "") ?? email
+            guard let name else { return nil }
+            return CalendarAttendee(name: name, email: email)
         }
         return CalendarMatch(uid: event.eventIdentifier ?? "", title: title, attendees: attendees)
     }

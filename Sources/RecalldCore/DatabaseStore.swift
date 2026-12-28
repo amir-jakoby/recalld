@@ -11,6 +11,7 @@ public enum ArchiveError: String, Error, Sendable, CaseIterable {
     case pruned = "MEDIA_PRUNED"
     case damaged = "MEDIA_DAMAGED"
     case expired = "CURSOR_EXPIRED"
+    case revisionChanged = "REVISION_CHANGED"
 }
 
 public struct RecalldPaths: Sendable {
@@ -24,6 +25,8 @@ public struct RecalldPaths: Sendable {
     /// Written by the app only. Lives in the archive folder, so every home has its own.
     public var settings: URL { home.appending(path: "settings.json") }
     public var spotlightSentinel: URL { home.appending(path: "recalld-spotlight-sentinel.txt") }
+    /// In-place wake hint written by `Recalld.app` after meeting event commits (scoped per home).
+    public var meetingSignal: URL { home.appending(path: "meetings.signal") }
     /// Optional neural embedding packs live strictly outside `LocalModels.folders` so
     /// `recalld doctor` and core OCR/ASR provisioning remain healthy without them.
     public var neuralModels: URL {
@@ -145,6 +148,7 @@ public struct DatabaseStore: Sendable {
         migrator.registerMigration("v8") { try $0.execute(sql: Schema.v8) }
         migrator.registerMigration("v8_semantic_retention") { try $0.execute(sql: Schema.v8SemanticRetention) }
         migrator.registerMigration("v9") { try $0.execute(sql: Schema.v9) }
+        migrator.registerMigration("v10") { try $0.execute(sql: Schema.v10) }
         return migrator
     }
 }

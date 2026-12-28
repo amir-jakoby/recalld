@@ -229,6 +229,7 @@ extension SearchService {
         let covEnd = max(startMS < .max ? startMS + 1 : .max, endMS)
         page.coverageRange = (startMS, covEnd)
 
+        let hasV10 = (try? db.tableExists("meeting_events")) ?? false
         let participants = try String.fetchAll(
             db,
             sql: """
@@ -241,6 +242,39 @@ extension SearchService {
                     WHERE meeting_id = ? AND speaker_label IS NOT NULL AND speaker_label != ''
                 ) ORDER BY name
                 """, arguments: [meetingID, meetingID, meetingID])
+
+        let peopleRows: [JSON]
+        if hasV10 {
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT display_name, email, invited, in_call
+                    FROM meeting_participants
+                    WHERE meeting_id = ?
+                    ORDER BY invited DESC, in_call DESC, display_name ASC
+                    """, arguments: [meetingID])
+            peopleRows = rows.map { row in
+                let email: String? = row["email"]
+                let invited: Int = row["invited"] ?? 0
+                let inCall: Int = row["in_call"] ?? 0
+                return .object([
+                    "name": .string(row["display_name"]),
+                    "email": email.map(JSON.string) ?? .null,
+                    "invited": .bool(invited != 0),
+                    "in_call": .bool(inCall != 0),
+                ])
+            }
+        } else {
+            let rows = try String.fetchAll(
+                db,
+                sql: "SELECT display_name FROM meeting_participants WHERE meeting_id = ? ORDER BY display_name ASC",
+                arguments: [meetingID])
+            peopleRows = rows.map {
+                .object([
+                    "name": .string($0), "email": .null, "invited": .bool(false), "in_call": .bool(false),
+                ])
+            }
+        }
 
         let slidesCount =
             try Int64.fetchOne(
@@ -283,11 +317,16 @@ extension SearchService {
                 onScreenTexts: screenTexts, nowMS: request.frozen.now)
         }
 
-        let item: Object = [
+        let calendarEventID: String? = meeting["calendar_uid"]
+        var item: Object = [
             "meeting_id": .int(meetingID),
             "title": .string(title ?? ""),
             "started_at_iso": .string(Timestamp.iso(startMS)),
             "ended_at_iso": (meeting["ended_at_ms"] as Int64?).map { .string(Timestamp.iso($0)) } ?? .null,
+            "calendar_event_id": calendarEventID.map(JSON.string) ?? .null,
+            "brief_status": .string(briefStatus),
+            "source_chunk_count": .int(Int64(brief.sourceChunkCount)),
+            "meeting_url": .string(MeetingDeepLink.meetingURL(id: meetingID)),
             "engine": .string(brief.engine),
             "summary": .string(brief.summary),
             "decisions": .array(brief.decisions.map(JSON.string)),
@@ -295,8 +334,14 @@ extension SearchService {
             "open_questions": .array(brief.openQuestions.map(JSON.string)),
             "links_and_refs": .array(brief.linksAndRefs.map(JSON.string)),
             "participants": .array(participants.map(JSON.string)),
+            "people": .array(peopleRows),
             "slides_count": .int(slidesCount),
         ]
+        if hasV10 {
+            item["transcript_state"] = .string(meeting["transcript_state"] ?? "processing")
+            item["transcript_revision"] = .int(meeting["transcript_revision"] ?? 0)
+            item["speech_ms"] = .int(meeting["speech_ms"] ?? 0)
+        }
         _ = try page.append(item, fields: ["summary", "title"])
     }
 

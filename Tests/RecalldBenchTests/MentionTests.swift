@@ -74,7 +74,7 @@ struct MentionParityTests {
                 sql: """
                     INSERT INTO meetings(id,started_at_ms,ended_at_ms,title,source_bundle_id)
                     VALUES(1,123,180,'Meeting','app.1');
-                    INSERT INTO meeting_participants VALUES(1,'יונתן');
+                    INSERT INTO meeting_participants(meeting_id,display_name) VALUES(1,'יונתן');
                     INSERT INTO transcript_chunks(meeting_id,started_at_ms,ended_at_ms,published_seq,channel,
                         speaker_label,language,engine,text) VALUES(1,124,125,1,'system','יונתן','he','fixture','תקציר');
                     """)
@@ -181,7 +181,7 @@ struct MentionParityTests {
             try db.execute(
                 sql: """
                     INSERT INTO meetings(id,started_at_ms,title,source_bundle_id) VALUES(1,123,'Meeting','app.1');
-                    INSERT INTO meeting_participants VALUES(1,'Maya');
+                    INSERT INTO meeting_participants(meeting_id,display_name) VALUES(1,'Maya');
                     INSERT INTO transcript_chunks(meeting_id,started_at_ms,ended_at_ms,published_seq,channel,speaker_label,
                         language,engine,text) VALUES(1,124,125,1,'system','Maya','he','fixture','מאיה');
                     """)
