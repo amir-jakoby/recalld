@@ -118,6 +118,12 @@ public struct TranscriptLayout {
 
     func isMic(_ chunk: Int) -> Bool { chunks[chunk].channel == "mic" }
 
+    /// Returns the stable SQLite `transcript_chunks.id` for `chunk`.
+    public func chunkID(at chunk: Int) -> Int64? {
+        guard chunks.indices.contains(chunk) else { return nil }
+        return chunks[chunk].id
+    }
+
     /// Returns the renameable remote speaker label for `chunk`, or nil for the user's own mic track.
     public func remoteSpeakerLabel(at chunk: Int) -> String? {
         guard chunks.indices.contains(chunk), chunks[chunk].channel == "system" else { return nil }
@@ -154,8 +160,8 @@ public struct TranscriptLayout {
 private final class TranscriptTextView: NSTextView {
     /// The character under a click, and whether the click landed on its glyph.
     var onClick: ((Int, Bool) -> Void)?
-    /// Fired when the user clicks a remote speaker label: `(currentLabel, rectInView)`.
-    var onSpeakerClick: ((String, CGRect) -> Void)?
+    /// Fired when the user clicks a remote speaker label: `(chunkID, currentLabel, rectInView)`.
+    var onSpeakerClick: ((Int64, String, CGRect) -> Void)?
     var transcript = TranscriptLayout([]) {
         didSet {
             hoveredSpeakerChunk = nil
@@ -223,8 +229,8 @@ private final class TranscriptTextView: NSTextView {
     override func mouseDown(with event: NSEvent) {
         guard let layoutManager, let textContainer, layoutManager.numberOfGlyphs > 0 else { return }
         let point = convert(event.locationInWindow, from: nil)
-        if let hit = speakerHit(at: point) {
-            onSpeakerClick?(hit.label, hit.rect)
+        if let hit = speakerHit(at: point), let chunkID = transcript.chunkID(at: hit.chunk) {
+            onSpeakerClick?(chunkID, hit.label, hit.rect)
             return
         }
         let origin = textContainerOrigin
@@ -493,6 +499,8 @@ final class MeetingBarView: NSView {
         languagePopup.target = self
         languagePopup.action = #selector(languagePicked)
         languagePopup.toolTip = "Transcription language for meetings"
+        clock.setAccessibilityIdentifier("recalld.hud.meeting.elapsed")
+        length.setAccessibilityIdentifier("recalld.hud.meeting.duration")
 
         copyBtn.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "Copy transcript")?
             .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
@@ -608,6 +616,7 @@ final class MeetingBarView: NSView {
         guard let meeting else { return }
         self.rate = rate
         play.setSymbol(playing ? "pause.fill" : "play.fill")
+        play.setAccessibilityLabel(playing ? "Pause meeting" : "Play meeting")
         play.dimmed = !hasAudio
         let label = rate == rate.rounded() ? String(format: "%.0f×", rate) : "\(rate)×"
         if speed.attributedTitle.string != label { speed.setTitle(label) }
@@ -684,8 +693,12 @@ public final class MeetingPlayerView: NSView {
     public var onChunk: ((Int) -> Void)?
     public var onLanguage: ((MeetingLanguageMode) -> Void)?
     public var onRenameSpeaker: ((String, String) -> Void)?
+    public var onRenameSpeakerWithOptions: ((String, String, Bool) -> Void)?
+    public var onRenameSpeakerSegment: ((Int64, String, String) -> Void)?
+    public var onPlaySample: ((Int) -> Void)?
     public var onTranscribeNow: (() -> Void)?
     public var loadKnownSpeakers: (() async -> [String])?
+    public var loadSpeakerSuggestions: ((String, Int64) async -> SpeakerSuggestionSheet)?
     public private(set) var transcript = TranscriptLayout([])
     private var renamePopover: NSPopover?
 
@@ -723,6 +736,7 @@ public final class MeetingPlayerView: NSView {
         text.autoresizingMask = [.width]
         text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         text.setAccessibilityLabel("Meeting transcript")
+        text.setAccessibilityIdentifier("recalld.hud.meeting.transcript")
 
         scroll.documentView = text
         scroll.drawsBackground = false
@@ -751,23 +765,53 @@ public final class MeetingPlayerView: NSView {
             guard let self, let hit = self.transcript.hit(utf16: index) else { return }
             if exact, let word = hit.word { self.onWord?(hit.chunk, word) } else { self.onChunk?(hit.chunk) }
         }
-        text.onSpeakerClick = { [weak self] label, rect in
-            self?.presentRenamePopover(for: label, at: rect)
+        text.onSpeakerClick = { [weak self] chunkID, label, rect in
+            self?.presentRenamePopover(for: label, chunkID: chunkID, at: rect)
         }
         viewDidChangeEffectiveAppearance()
     }
 
-    private func presentRenamePopover(for label: String, at rect: CGRect) {
+    private func presentRenamePopover(for label: String, chunkID: Int64, at rect: CGRect) {
         renamePopover?.close()
         let popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
+        let loader: () async -> SpeakerSuggestionSheet
+        if let loadSpeakerSuggestions {
+            loader = { await loadSpeakerSuggestions(label, chunkID) }
+        } else if let loadKnownSpeakers {
+            loader = {
+                let names = await loadKnownSpeakers()
+                return SpeakerSuggestionSheet(
+                    selectedLabel: label,
+                    knownVoices: names.map {
+                        SpeakerSuggestionItem(name: $0, source: .knownVoice, detail: "Saved voice")
+                    })
+            }
+        } else {
+            loader = { SpeakerSuggestionSheet(selectedLabel: label) }
+        }
+        guard let turnIndex = meeting?.chunks.firstIndex(where: { $0.id == chunkID }) else { return }
         let view = RenameSpeakerPopoverView(
             currentLabel: label,
-            loadSuggestions: loadKnownSpeakers ?? { [] },
-            onSave: { [weak self, weak popover] newName in
+            chunkID: chunkID,
+            turnIndex: turnIndex,
+            supportsSingleSegment: onRenameSpeakerSegment != nil,
+            loadSheet: loader,
+            onPlaySample: { [weak self] chunkIndex in
+                self?.onPlaySample?(chunkIndex)
+            },
+            onSaveSegment: { [weak self, weak popover] newName in
                 popover?.close()
-                self?.onRenameSpeaker?(label, newName)
+                self?.onRenameSpeakerSegment?(chunkID, label, newName)
+            },
+            onSaveAll: { [weak self, weak popover] newName, learnVoice in
+                popover?.close()
+                if let onRenameSpeakerWithOptions = self?.onRenameSpeakerWithOptions {
+                    onRenameSpeakerWithOptions(label, newName, learnVoice)
+                } else {
+                    self?.onRenameSpeaker?(label, newName)
+                }
             },
             onCancel: { [weak popover] in popover?.close() }
         )
@@ -825,6 +869,7 @@ public final class MeetingPlayerView: NSView {
         self.transcribing = transcribing
         shownChunk = nil
         text.active = nil
+        text.setAccessibilityHelp(nil)
         text.word = nil
         transcript = TranscriptLayout([])
         text.transcript = transcript
@@ -873,84 +918,285 @@ public final class MeetingPlayerView: NSView {
     public func update(
         positionMS: Int64, playing: Bool, rate: Float, hasAudio: Bool, activeWord: WordRef?, selectedChunk: Int?
     ) {
-        guard meeting != nil else { return }
+        guard let meeting else { return }
         let chunk = activeWord?.chunk ?? selectedChunk
         text.word = activeWord.flatMap(transcript.range(of:))
         text.active = chunk
-        if chunk != shownChunk, let chunk {
-            shownChunk = chunk
-            layoutSubtreeIfNeeded()
-            if let card = text.card(chunk) { text.scrollToVisible(card.insetBy(dx: 0, dy: -16)) }
+        guard chunk != shownChunk else { return }
+        shownChunk = chunk
+        guard let chunk, meeting.chunks.indices.contains(chunk) else {
+            text.setAccessibilityHelp(nil)
+            return
         }
+        let turn = meeting.chunks[chunk]
+        let time = HUDTheme.duration(max(0, turn.startMS - meeting.startMS))
+        text.setAccessibilityHelp("Highlighted turn at \(time), \(turn.channelBadge)")
+        layoutSubtreeIfNeeded()
+        if let card = text.card(chunk) { text.scrollToVisible(card.insetBy(dx: 0, dy: -16)) }
     }
 }
 
-/// 1-click popover anchored to any remote speaker label in the HUD transcript.
-/// Renaming teaches the local `speakers` voiceprint library for future calls.
+/// Determines whether the popover should default to updating only the clicked segment rather than
+/// every segment sharing `label`. Favors single-segment scope whenever a label is ambiguous, mixed,
+/// fragmented, tiny, unclustered, or outnumbered by detected labels.
+enum RenameSpeakerScope: String, CaseIterable, Sendable, Equatable {
+    case thisSegment
+    case allWithLabel
+
+    func playbackIndex(turnIndex: Int, representative: Int?) -> Int {
+        self == .thisSegment ? turnIndex : representative ?? turnIndex
+    }
+
+    static func recommended(for sheet: SpeakerSuggestionSheet, currentLabel: String) -> Self {
+        if currentLabel == "System" || currentLabel == "remote" || currentLabel.isEmpty {
+            return .thisSegment
+        }
+        if !sheet.defaultLearnVoice { return .thisSegment }
+        if sheet.metrics?.isTinyCluster == true { return .thisSegment }
+        if sheet.namedHumanCount > 0 && sheet.remoteLabelCount > sheet.namedHumanCount {
+            return .thisSegment
+        }
+        return .allWithLabel
+    }
+}
+
+/// Click-to-confirm popover anchored to any remote speaker label in the HUD transcript.
+/// Separates grounded suggestions, in-call participants, invited-only rows, and genuine saved
+/// voices, lets the user choose between updating just this segment vs. all segments with this
+/// label, audition a representative sample (never autoplaying), and control voice learning.
 private struct RenameSpeakerPopoverView: View {
     let currentLabel: String
-    let loadSuggestions: () async -> [String]
-    let onSave: (String) -> Void
+    let chunkID: Int64
+    let turnIndex: Int
+    let supportsSingleSegment: Bool
+    let loadSheet: () async -> SpeakerSuggestionSheet
+    let onPlaySample: (Int) -> Void
+    let onSaveSegment: (String) -> Void
+    let onSaveAll: (String, Bool) -> Void
     let onCancel: () -> Void
 
     @State private var name: String
-    @State private var suggestions: [String] = []
+    @State private var sheet: SpeakerSuggestionSheet?
+    @State private var selectedItem: SpeakerSuggestionItem?
+    @State private var scope: RenameSpeakerScope
+    @State private var scopeAutoDefaultedToSegment = false
+    @State private var learnVoice = false
     @FocusState private var focused: Bool
 
     init(
-        currentLabel: String, loadSuggestions: @escaping () async -> [String],
-        onSave: @escaping (String) -> Void, onCancel: @escaping () -> Void
+        currentLabel: String,
+        chunkID: Int64,
+        turnIndex: Int,
+        supportsSingleSegment: Bool,
+        loadSheet: @escaping () async -> SpeakerSuggestionSheet,
+        onPlaySample: @escaping (Int) -> Void,
+        onSaveSegment: @escaping (String) -> Void,
+        onSaveAll: @escaping (String, Bool) -> Void,
+        onCancel: @escaping () -> Void
     ) {
         self.currentLabel = currentLabel
-        self.loadSuggestions = loadSuggestions
-        self.onSave = onSave
+        self.chunkID = chunkID
+        self.turnIndex = turnIndex
+        self.supportsSingleSegment = supportsSingleSegment
+        self.loadSheet = loadSheet
+        self.onPlaySample = onPlaySample
+        self.onSaveSegment = onSaveSegment
+        self.onSaveAll = onSaveAll
         self.onCancel = onCancel
-        let isGeneric = currentLabel.hasPrefix("Speaker ") || currentLabel == "System" || currentLabel == "remote"
+        let isGeneric = SpeakerIdentitySanitizer.isGenericSpeakerLabel(currentLabel)
         _name = State(initialValue: isGeneric ? "" : currentLabel)
+        _scope = State(initialValue: supportsSingleSegment ? .thisSegment : .allWithLabel)
     }
 
     private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var canSave: Bool { !trimmed.isEmpty && trimmed != currentLabel }
+    private var isGeneric: Bool { SpeakerIdentitySanitizer.isGenericSpeakerLabel(currentLabel) }
+    private var hasCentroid: Bool { sheet?.hasCentroid ?? false }
+
+    private func commit() {
+        guard canSave else { return }
+        if supportsSingleSegment && scope == .thisSegment {
+            onSaveSegment(trimmed)
+        } else {
+            onSaveAll(trimmed, hasCentroid && learnVoice)
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Rename \(currentLabel)")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Ink.primary)
-                Text("Updates every turn in this meeting and remembers their voice locally.")
-                    .font(.system(size: 11))
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isGeneric ? "Identify \(currentLabel)" : "Rename \(currentLabel)")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Ink.primary)
+                    if let metrics = sheet?.metrics {
+                        let spanText = HUDTheme.duration(metrics.spanMS)
+                        Text("\(metrics.chunkCount) turns · ~\(spanText) chunk span")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Ink.secondary)
+                    } else {
+                        Text("Confirm who spoke before updating the transcript.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Ink.secondary)
+                    }
+                }
+                Spacer(minLength: 4)
+                Button {
+                    onPlaySample(
+                        scope.playbackIndex(
+                            turnIndex: turnIndex, representative: sheet?.metrics?.representativeChunkIndex))
+                } label: {
+                    Label(scope == .thisSegment ? "Play segment" : "Play sample", systemImage: "play.fill")
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(scope == .thisSegment ? "Play the selected turn" : "Play a longer turn with this label")
+                .accessibilityIdentifier("recalld.hud.rename-speaker.play-sample")
+            }
+
+            if supportsSingleSegment {
+                VStack(alignment: .leading, spacing: 4) {
+                    let allTitle: String =
+                        if let count = sheet?.metrics?.chunkCount, count > 1 {
+                            "All \(count) with label"
+                        } else {
+                            "All with label"
+                        }
+                    Picker("Apply to", selection: $scope) {
+                        Text("This segment").tag(RenameSpeakerScope.thisSegment)
+                        Text(allTitle).tag(RenameSpeakerScope.allWithLabel)
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(sheet == nil)
+                    .labelsHidden()
+                    .accessibilityLabel("Rename scope")
+                    .accessibilityIdentifier("recalld.hud.rename-speaker.scope")
+
+                    if scope == .thisSegment && scopeAutoDefaultedToSegment {
+                        Text("Defaulted to this segment because this label may include mixed or uncertain turns.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Ink.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            if let note = sheet?.guidanceNote {
+                Text(note)
+                    .font(.system(size: 10.5))
                     .foregroundStyle(Ink.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Ink.elevated, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay { RoundedRectangle(cornerRadius: 6).stroke(Ink.hairline, lineWidth: 1) }
             }
-            TextField("Speaker name", text: $name)
-                .textFieldStyle(.roundedBorder)
-                .focused($focused)
-                .onSubmit { if canSave { onSave(trimmed) } }
-                .accessibilityIdentifier("recalld.hud.rename-speaker.field")
 
-            if !suggestions.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Known voices")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Ink.secondary)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(suggestions, id: \.self) { person in
-                                Button {
-                                    onSave(person)
-                                } label: {
-                                    Text(verbatim: person)
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(Ink.primary)
-                                        .padding(.horizontal, 9).padding(.vertical, 4)
-                                        .background(Ink.elevated, in: Capsule())
-                                        .overlay { Capsule().stroke(Ink.hairline, lineWidth: 1) }
-                                }
-                                .buttonStyle(.plain)
-                            }
+            VStack(alignment: .leading, spacing: 4) {
+                TextField("Type or pick a speaker name", text: $name)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focused)
+                    .onChange(of: name) { _, updated in
+                        if let picked = selectedItem,
+                            picked.name != updated.trimmingCharacters(in: .whitespacesAndNewlines)
+                        {
+                            selectedItem = nil
                         }
                     }
+                    .onSubmit { commit() }
+                    .accessibilityIdentifier("recalld.hud.rename-speaker.field")
+
+                if let picked = selectedItem {
+                    Text("Selected suggestion (\(picked.detail)) — press Confirm to apply.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Ink.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if let sheet, !sheet.isEmpty {
+                let turnID = scope == .thisSegment ? chunkID : nil
+                let items = sheet.suggestions(forTurn: turnID)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if scope == .thisSegment, sheet.zoomTurns[chunkID] == .conflicting {
+                            Text("Zoom highlighted different people during this segment. Listen before naming it.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Ink.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else if scope == .thisSegment, sheet.zoomTurns[chunkID] == .incomplete {
+                            Text(
+                                "Some Zoom nameplates were unreadable. Listen for a speaker change before naming this segment."
+                            )
+                            .font(.system(size: 11))
+                            .foregroundStyle(Ink.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        } else if !items.isEmpty {
+                            suggestionSection(
+                                title: scope == .thisSegment && sheet.zoomTurns[chunkID] != nil
+                                    ? "During this segment" : "Across this label",
+                                items: items,
+                                showDetail: true)
+                        }
+                        if !sheet.seenInCall.isEmpty {
+                            suggestionSection(
+                                title: "Seen in call",
+                                items: sheet.seenInCall,
+                                showDetail: false)
+                        }
+                        if !sheet.invitedOnly.isEmpty {
+                            suggestionSection(
+                                title: "Invited only",
+                                items: sheet.invitedOnly,
+                                showDetail: false)
+                        }
+                        if !sheet.knownVoices.isEmpty {
+                            suggestionSection(
+                                title: "Known voices",
+                                items: sheet.knownVoices,
+                                showDetail: false)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(height: 164)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                if supportsSingleSegment && scope == .thisSegment {
+                    Text(
+                        "Updates only this segment in the current revision. Never learns a voice or changes other turns."
+                    )
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Ink.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                } else if hasCentroid {
+                    Toggle("Remember voice locally for future calls", isOn: $learnVoice)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Ink.primary)
+                        .accessibilityIdentifier("recalld.hud.rename-speaker.learn-voice")
+                    Text(
+                        learnVoice
+                            ? "Applies to all turns with this label after you confirm and saves their local voiceprint."
+                            : "Applies to all turns with this label in this meeting; will not save or reuse this voice."
+                    )
+                    .font(.system(size: 10))
+                    .foregroundStyle(Ink.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Applies to all turns with this label in this meeting (no voice sample to learn yet).")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Ink.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let filtered = sheet?.filteredNonHumanCount, filtered > 0 {
+                    Text("\(filtered) non-human roster \(filtered == 1 ? "entry" : "entries") (bots/rooms) hidden.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Ink.secondary)
                 }
             }
 
@@ -958,7 +1204,7 @@ private struct RenameSpeakerPopoverView: View {
                 Spacer()
                 Button("Cancel", action: onCancel)
                     .keyboardShortcut(.cancelAction)
-                Button("Save") { if canSave { onSave(trimmed) } }
+                Button(isGeneric ? "Confirm" : "Save") { commit() }
                     .buttonStyle(.borderedProminent)
                     .disabled(!canSave)
                     .keyboardShortcut(.defaultAction)
@@ -966,11 +1212,101 @@ private struct RenameSpeakerPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 280)
+        .frame(width: 344)
         .task {
             focused = true
-            let loaded = await loadSuggestions()
-            suggestions = loaded.filter { $0 != currentLabel }
+            let loaded = await loadSheet()
+            sheet = loaded
+            learnVoice = loaded.defaultLearnVoice
+            let original = isGeneric ? "" : currentLabel
+            if supportsSingleSegment && name == original {
+                let rec = RenameSpeakerScope.recommended(for: loaded, currentLabel: currentLabel)
+                scope = rec
+                scopeAutoDefaultedToSegment = (rec == .thisSegment)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func suggestionSection(
+        title: String, items: [SpeakerSuggestionItem], showDetail: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(Ink.secondary)
+            if showDetail {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(items) { item in
+                        Button {
+                            name = item.name
+                            selectedItem = item
+                            focused = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(verbatim: item.name)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(Ink.primary)
+                                    Text(verbatim: item.detail)
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(Ink.secondary)
+                                }
+                                Spacer(minLength: 4)
+                                Text(selectedItem?.id == item.id ? "Selected" : "Use")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(Ink.secondary)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Ink.elevated, in: RoundedRectangle(cornerRadius: 7))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 7)
+                                    .stroke(selectedItem?.id == item.id ? Ink.primary : Ink.hairline, lineWidth: 1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(items) { item in
+                            Button {
+                                name = item.name
+                                selectedItem = item
+                                focused = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(verbatim: item.name)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(item.alreadyAssignedInMeeting ? Ink.secondary : Ink.primary)
+                                    if item.isEmailOnly {
+                                        Text("email")
+                                            .font(.system(size: 9.5))
+                                            .foregroundStyle(Ink.secondary)
+                                    } else if item.alreadyAssignedInMeeting {
+                                        Text("used")
+                                            .font(.system(size: 9.5))
+                                            .foregroundStyle(Ink.secondary)
+                                    }
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Ink.elevated, in: Capsule())
+                                .overlay {
+                                    Capsule()
+                                        .stroke(
+                                            selectedItem?.id == item.id ? Ink.primary : Ink.hairline, lineWidth: 1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .help(item.detail)
+                        }
+                    }
+                }
+            }
         }
     }
 }

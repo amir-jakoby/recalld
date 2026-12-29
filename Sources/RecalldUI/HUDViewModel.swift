@@ -183,6 +183,7 @@ public final class HUDViewModel {
     public private(set) var generation: UInt64 = 0
     private var searchTicket: UInt64 = 0
     private var navigationTicket: UInt64 = 0
+    private var linkNavigationTicket: UInt64?
     private var frameTicket: UInt64 = 0
     private var companionTicket: UInt64 = 0
     private var meetingTicket: UInt64 = 0
@@ -302,6 +303,11 @@ public final class HUDViewModel {
     }
 
     // MARK: Query and filters
+
+    var isLinkQuery: Bool {
+        let prefix = query.trimmingCharacters(in: .whitespacesAndNewlines).prefix(14).lowercased()
+        return prefix.hasPrefix("recalld://") || prefix.hasPrefix("recalld-dev://")
+    }
 
     public func setQuery(_ text: String) {
         guard text != query else { return }
@@ -710,6 +716,13 @@ public final class HUDViewModel {
         searchTicket = ticket
         searchTask?.cancel()
         moreTask?.cancel()
+        if isLinkQuery {
+            // A pasted local link is an explicit navigation command on Return. Never let a
+            // substring search move the player before the user accepts it.
+            navigationTicket = ticket
+            finishSearch(.success(SearchPage()), ticket: ticket)
+            return
+        }
         let request = SearchRequest(
             query: query, mode: mode, source: source, language: language, timeRange: resolvedTimeRange)
         matcher = QueryMatcher(query, mode: mode)
@@ -757,7 +770,7 @@ public final class HUDViewModel {
         } else if !results.isEmpty {
             selectedResult = matchingResultIndex(
                 for: playheadMS, momentID: currentMoment?.id, meetingID: meeting?.id)
-            if source == .meetings, meeting == nil, let idx = selectedResult,
+            if source == .meetings, navigationTicket != linkNavigationTicket, meeting == nil, let idx = selectedResult,
                 case .meeting(let id, _) = results[idx].kind
             {
                 openMeeting(id, chunkID: nil, timeMS: playheadMS)
@@ -1637,67 +1650,65 @@ public final class HUDViewModel {
     /// Validates the destination before replacing current state so invalid links never jump to
     /// unrelated history.
     public func openDeepLink(_ destination: MeetingDeepLink.Destination) {
+        // show() starts a recent-items query. Even if it completes after this read, it may
+        // populate the rail but must never navigate away from an explicit link.
+        let ticket = bump()
+        navigationTicket = ticket
+        linkNavigationTicket = ticket
+        meetingTicket = ticket
+        meetingTask?.cancel()
+        stopScreenPlayback()
+        if actions != nil { toggleActions() }
+        if timePanelMode != nil { closeTimePanel() }
         switch destination {
         case .frame(let frameID):
-            closeMeeting()
-            let ticket = bump()
-            windowTask?.cancel()
-            windowTask = Task { [weak self, data] in
-                guard let window = try? await data.moments(around: .frame(frameID), radius: 1),
-                    window.moments.contains(where: { $0.id == frameID })
-                else {
-                    guard let self, ticket == self.generation else { return }
-                    self.showToast("Frame unavailable")
-                    return
+            // Keep validation separate from the window loader. Its task slot must be free
+            // for jump() to load a frame outside the current moment window.
+            meetingTask = Task { [weak self, data] in
+                let window = try? await data.moments(around: .frame(frameID), radius: 1)
+                guard let self, ticket == self.navigationTicket, ticket == self.meetingTicket else { return }
+                guard window?.moments.contains(where: { $0.id == frameID }) == true else {
+                    return self.showToast("Frame unavailable")
                 }
-                guard let self, ticket == self.generation else { return }
+                self.meetingTask = nil
+                self.closeMeeting()
+                self.browsing = true
                 self.jump(to: .frame(frameID))
             }
         case .meeting(let id, let offsetMS, let chunkID, let isoTimeMS):
-            meetingTicket = bump()
-            let ticket = meetingTicket
-            meetingTask?.cancel()
             meetingTask = Task { [weak self, data] in
                 let detail = try? await data.meeting(id: id)
-                guard let self, ticket == self.meetingTicket else { return }
-                guard let detail else {
-                    self.showToast("Meeting unavailable")
-                    return
+                guard let self, ticket == self.navigationTicket, ticket == self.meetingTicket else { return }
+                guard let detail, detail.startMS <= detail.endMS else {
+                    return self.showToast("Meeting unavailable")
                 }
-                let rawTarget: Int64
-                var clamped = false
-                if let offsetMS {
-                    let candidate = detail.startMS &+ offsetMS
-                    if candidate > detail.endMS {
-                        rawTarget = detail.endMS
-                        clamped = true
-                    } else {
-                        rawTarget = max(detail.startMS, candidate)
-                    }
-                } else if let isoTimeMS {
-                    if isoTimeMS < detail.startMS {
-                        rawTarget = detail.startMS
-                        clamped = true
-                    } else if isoTimeMS > detail.endMS {
-                        rawTarget = detail.endMS
-                        clamped = true
-                    } else {
-                        rawTarget = isoTimeMS
-                    }
-                } else {
-                    rawTarget = detail.startMS
+                guard let target = detail.linkTarget(offsetMS: offsetMS, chunkID: chunkID, isoTimeMS: isoTimeMS) else {
+                    return self.showToast("Transcript segment unavailable")
                 }
-                self.meeting = detail
                 self.playback?.stop()
+                self.meeting = detail
+                self.browsing = true
+                self.lastSync = nil
+                self.meetingVisualSource = .both
+                if self.layoutMode == .screen, target.chunk != nil { self.layoutMode = .split }
+                self.selectedResult = self.visibleResultIndices.first {
+                    if case .meeting(let meetingID, _) = self.results[$0].kind { return meetingID == id }
+                    return false
+                }
                 let controller = MeetingPlaybackController(meeting: detail, makePlayer: self.makePlayer)
+                // Set the initial paused position before installing tick callbacks. An earlier
+                // overlapping microphone word must not take focus from the linked utterance.
+                controller.seek(toWallMS: target.timeMS)
                 controller.onTick = { [weak self] in self?.playbackMoved($0) }
                 controller.onStateChange = { [weak self] in self?.notify(.playback) }
                 self.playback = controller
-                self.focus(chunkID: chunkID, fallbackTimeMS: rawTarget)
-                self.jump(to: .time(self.playheadMS))
-                self.loadCompanion(at: self.playheadMS)
-                self.notify(.meeting)
-                if clamped {
+                self.selectedChunk = target.chunk
+                self.activeWord = target.word
+                self.playheadMS = target.timeMS
+                self.jump(to: .time(target.timeMS))
+                self.loadCompanion(at: target.timeMS)
+                self.notify([.meeting, .playhead, .selection, .layout])
+                if target.clamped {
                     self.showToast("Jumped to available meeting bounds")
                 }
             }
@@ -1986,25 +1997,90 @@ public final class HUDViewModel {
         await data.knownSpeakers(forMeeting: meeting?.id)
     }
 
-    /// Renames a remote speaker across the open meeting, teaches their local voiceprint when
-    /// available, and refreshes the transcript in place without losing playback position.
-    public func renameSpeaker(from oldLabel: String, to newName: String) {
+    public func speakerSuggestions(for label: String, chunkID: Int64? = nil) async -> SpeakerSuggestionSheet {
+        guard let meeting else { return SpeakerSuggestionSheet(selectedLabel: label) }
+        let turn = meeting.chunks.first { $0.id == chunkID && $0.channel == "system" }
+        let instant = turn.map { chunk -> Int64 in
+            if playheadMS >= chunk.startMS && playheadMS < chunk.endMS { return playheadMS }
+            return chunk.startMS + (chunk.endMS - chunk.startMS) / 2
+        }
+        return await data.speakerSuggestions(forMeeting: meeting.id, label: label, near: instant)
+    }
+
+    /// Jumps to a representative utterance for an unnamed speaker and starts local playback so
+    /// the user can confirm their voice before saving a name.
+    public func playSpeakerSample(chunkIndex: Int) {
+        guard let meeting, meeting.chunks.indices.contains(chunkIndex) else { return }
+        seekChunk(chunkIndex)
+        if let playback, playback.hasAudio, !playback.isPlaying {
+            playback.play()
+            notify(.playback)
+        }
+    }
+
+    /// Renames a remote speaker across the open meeting, optionally teaches their local voiceprint
+    /// when available, and refreshes the transcript in place without losing playback position.
+    public func renameSpeaker(from oldLabel: String, to newName: String, learnVoice: Bool = true) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let current = meeting, !trimmed.isEmpty, trimmed != oldLabel else { return }
         let id = current.id
         let ticket = meetingTicket
         Task { [weak self, data] in
             do {
-                let learned = try await data.renameSpeaker(meetingID: id, from: oldLabel, to: trimmed)
+                let learned = try await data.renameSpeaker(
+                    meetingID: id, from: oldLabel, to: trimmed, learnVoice: learnVoice)
                 let refreshed = try await data.meeting(id: id)
                 guard let self, ticket == self.meetingTicket, self.meeting?.id == id else { return }
                 if let refreshed { self.meeting = refreshed }
+                let originalTurns = Set(
+                    current.chunks.filter {
+                        $0.channel == "system" && ($0.speaker == oldLabel || $0.channelBadge == oldLabel)
+                    }.map(\.id))
+                guard
+                    refreshed?.chunks.contains(where: {
+                        $0.channel == "system" && originalTurns.contains($0.id) && $0.speaker == trimmed
+                    }) == true
+                else {
+                    self.showToast("Speaker changed. Please retry.")
+                    self.notify(.meeting)
+                    return
+                }
                 self.showToast(
                     learned ? "Renamed to \(trimmed) · Voice saved" : "Renamed to \(trimmed)",
                     succeeded: true)
                 self.notify(.meeting)
             } catch {
                 self?.showToast("Could not rename speaker")
+            }
+        }
+    }
+
+    /// Renames ONLY a single remote transcript segment (guarded by stable chunk ID and expected
+    /// label). Never enrolls a voice or modifies other utterances sharing the same cluster label.
+    public func renameSpeakerChunk(chunkID: Int64, from oldLabel: String, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let current = meeting, !trimmed.isEmpty, trimmed != oldLabel else { return }
+        guard current.chunks.contains(where: { $0.id == chunkID && $0.channel == "system" }) else {
+            showToast("Segment no longer available")
+            return
+        }
+        let id = current.id
+        let ticket = meetingTicket
+        Task { [weak self, data] in
+            do {
+                let updated = try await data.renameSpeakerChunk(
+                    meetingID: id, chunkID: chunkID, expectedLabel: oldLabel, to: trimmed)
+                let refreshed = try await data.meeting(id: id)
+                guard let self, ticket == self.meetingTicket, self.meeting?.id == id else { return }
+                if let refreshed { self.meeting = refreshed }
+                if updated {
+                    self.showToast("Updated this segment to \(trimmed)", succeeded: true)
+                } else {
+                    self.showToast("Segment changed — please retry")
+                }
+                self.notify(.meeting)
+            } catch {
+                self?.showToast("Could not update segment speaker")
             }
         }
     }
@@ -2089,6 +2165,19 @@ public final class HUDViewModel {
             case .escape, .actions: toggleActions()
             default: break
             }
+            return true
+        }
+        if (key == .enter || key == .open), isLinkQuery {
+            let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let url = URL(string: text, encodingInvalidCharacters: false),
+                url.scheme?.lowercased() == MeetingDeepLink.scheme(),
+                let destination = MeetingDeepLink.parse(url)
+            else {
+                showToast("Invalid link for this Recalld app")
+                return true
+            }
+            setQuery("")
+            openDeepLink(destination)
             return true
         }
         let viewer = query.isEmpty || browsing

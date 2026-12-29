@@ -58,6 +58,7 @@ for file in recalld-followup.py recalld-recap.py; do
     install -m 644 "examples/meeting-followup/$file" "$companions/$file"
 done
 install -m 644 docs/MEETING_AUTOMATIONS.md "$companions/README.md"
+install -m 644 docs/ZOOM_SPEAKER_CUES.md "$companions/ZOOM_SPEAKER_CUES.md"
 for doc in LICENSE NOTICE THIRD_PARTY_LICENSES.md; do
     [[ -f "$doc" ]] && install -m 644 "$doc" "$contents/Resources/$doc"
 done

@@ -1854,19 +1854,11 @@ actor ArchiveIndexer {
                         db,
                         sql: """
                             SELECT observed_at_ms, speaker_name, source FROM meeting_speaker_hints
-                            WHERE meeting_id = ? ORDER BY observed_at_ms ASC
+                            WHERE meeting_id = ? ORDER BY observed_at_ms ASC, id ASC
                             """, arguments: [meetingID])
-                    var hints = hintRows.map {
+                    let hints = hintRows.map {
                         SpeakerHint(
                             observedAtMS: $0["observed_at_ms"], speakerName: $0["speaker_name"], source: $0["source"])
-                    }
-                    // Include Zoom/call roster participants as roster-level hints (used for 1:1 auto-naming).
-                    let participantNames = try String.fetchAll(
-                        db,
-                        sql: "SELECT display_name FROM meeting_participants WHERE meeting_id = ? ORDER BY display_name",
-                        arguments: [meetingID])
-                    for name in participantNames {
-                        hints.append(SpeakerHint(observedAtMS: 0, speakerName: name, source: "calendar"))
                     }
                     let vpRows = try Row.fetchAll(
                         db, sql: "SELECT id, display_name, embedding_blob, sample_count FROM speakers")
@@ -1906,9 +1898,11 @@ actor ArchiveIndexer {
                 }
                 guard enabled && !Task.isCancelled else { break }
 
+                let ownerName = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
                 let plan = SpeakerAttribution.resolve(
                     turns: diarization.turns, centroids: diarization.centroids, hints: data.hints,
-                    voiceprints: data.voiceprints, chunks: data.chunks)
+                    voiceprints: data.voiceprints, chunks: data.chunks,
+                    ownerNames: ownerName.isEmpty ? [] : [ownerName])
                 let nowMS = Timestamp.now
                 let nextStatus = modelReady ? "done" : "pending"
                 try await store.pool.write { [paths = store.paths] db in
@@ -1923,7 +1917,9 @@ actor ArchiveIndexer {
                     }
                     for update in plan.voiceprintUpdates where !update.embedding.isEmpty {
                         if let row = try Row.fetchOne(
-                            db, sql: "SELECT id, embedding_blob, sample_count FROM speakers WHERE display_name=?",
+                            db,
+                            sql:
+                                "SELECT id, embedding_blob, sample_count FROM speakers WHERE display_name=? COLLATE NOCASE ORDER BY id LIMIT 1",
                             arguments: [update.name])
                         {
                             let existingID: Int64 = row["id"]
@@ -2117,7 +2113,15 @@ actor ArchiveIndexer {
                             WHERE meeting_id = ? AND is_final = 1 ORDER BY started_at_ms ASC, id ASC LIMIT 400
                             """, arguments: [meetingID])
                     let utterances = chunks.map { row -> (speaker: String, text: String) in
-                        let label: String = row["speaker_label"] ?? (row["channel"] == "mic" ? "Me" : "System")
+                        let raw: String = (row["speaker_label"] as String? ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let channel: String = row["channel"] ?? ""
+                        let label: String
+                        if channel == "mic" {
+                            label = (raw.isEmpty || raw == "me") ? "Me" : raw
+                        } else {
+                            label = (raw.isEmpty || raw == "remote") ? "System" : raw
+                        }
                         return (label, row["text"] ?? "")
                     }
                     let screenTexts = try String.fetchAll(

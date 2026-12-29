@@ -155,27 +155,60 @@ public enum VoiceprintCodec {
 }
 
 /// Fuses neural speaker diarization (`SpeakerKit`), background Zoom AX active-speaker observations,
-/// saved local voiceprints, and local Calendar attendee lists into clean speaker names per utterance.
+/// and saved local voiceprints into clean speaker names per utterance.
+/// Roster-only metadata (`calendar` / `meeting_participants`) is intentionally NEVER used to
+/// auto-rename transcripts or write persistent voiceprints; ambiguous or roster-only candidates
+/// surface as click-to-confirm suggestions in the HUD via `SpeakerSuggestionEngine`.
 public enum SpeakerAttribution {
-    public static let defaultVoiceprintThreshold: Float = 0.38
+    public static let defaultVoiceprintThreshold: Float = 0.32
+    public static let defaultVoiceprintMargin: Float = 0.06
+    public static let voiceprintAutoLearnThreshold: Float = 0.28
+    public static let voiceprintAutoLearnMargin: Float = 0.08
+    public static let minZoomAXVotes: Int = 2
+    public static let minZoomAXShare: Double = 0.75
 
     public static func resolve(
         turns: [SpeakerTurn], centroids: [Int: [Float]], hints: [SpeakerHint],
         voiceprints: [SavedVoiceprint], chunks: [TranscriptSpan],
-        voiceprintThreshold: Float = defaultVoiceprintThreshold
+        voiceprintThreshold: Float = defaultVoiceprintThreshold,
+        ownerNames: [String] = []
     ) -> AttributionPlan {
-        let zoomHints = hints.filter { $0.source == "zoom_ax" }
-        let calendarNames = Array(Set(hints.filter { $0.source == "calendar" }.map(\.speakerName))).sorted()
+        let zoomHints = hints.filter {
+            $0.source == "zoom_ax"
+                && SpeakerIdentitySanitizer.classify($0.speakerName, ownerNames: ownerNames) == .human
+        }
+        let manualHints = hints.filter {
+            $0.source == "manual"
+                && SpeakerIdentitySanitizer.classify($0.speakerName, ownerNames: ownerNames) == .human
+        }
 
-        // Graceful path when diarization turns are unavailable: still attribute directly from Zoom AX / Calendar.
+        // Graceful path when diarization turns are unavailable: attribute ONLY from grounded manual
+        // hints or non-conflicting multi-chunk Zoom AX hints — never from unverified roster guesses.
+        let chunkIndex = ChunkIndex(chunks)
+        let substantial = Set(chunks.lazy.filter { $0.endMS - $0.startMS >= 1500 }.map(\.id))
         guard !turns.isEmpty else {
             var labels: [Int64: String] = [:]
-            for chunk in chunks {
-                if let name = dominantZoomName(in: (chunk.startMS - 2500)...(chunk.endMS + 1500), hints: zoomHints) {
-                    labels[chunk.id] = name
-                } else if calendarNames.count == 1 {
-                    labels[chunk.id] = calendarNames[0]
-                }
+            // An observation belongs to one interval. A shared boundary or two short
+            // adjacent utterances must not turn one poll into independent votes.
+            for hint in manualHints {
+                if let id = chunkIndex.nearestChunkID(at: hint.observedAtMS) { labels[id] = hint.speakerName }
+            }
+            var namesByChunk = [Int64: Set<String>]()
+            var display = [String: String]()
+            for hint in zoomHints {
+                guard let id = chunkIndex.nearestChunkID(at: hint.observedAtMS), labels[id] == nil,
+                    substantial.contains(id)
+                else { continue }
+                let key = hint.speakerName.lowercased()
+                namesByChunk[id, default: []].insert(key)
+                display[key] = hint.speakerName
+            }
+            var votes = [String: [Int64]]()
+            for (id, names) in namesByChunk where names.count == 1 {
+                if let name = names.first { votes[name, default: []].append(id) }
+            }
+            for (name, ids) in votes where ids.count >= minZoomAXVotes {
+                for id in ids { labels[id] = display[name] }
             }
             return AttributionPlan(chunkLabels: labels, voiceprintUpdates: [])
         }
@@ -194,85 +227,154 @@ public enum SpeakerAttribution {
         var usedNames: Set<String> = []
         var updates: [VoiceprintUpdate] = []
 
-        // 1. Zoom AX temporal overlap: even a short window where Zoom was readable names the whole cluster.
         let index = TurnIndex(turns)
-        var votesBySpeaker: [Int: [String: Int]] = [:]
+
+        // 0. Explicit manual overrides (preserved across EN/HE repair re-runs).
+        //    Hints arrive in ascending (observed_at_ms, id) order; the latest correction wins so
+        //    changing a manual rename never ties with or reverts to a stale earlier name.
+        if !manualHints.isEmpty {
+            var latestManualBySpeaker: [Int: String] = [:]
+            for hint in manualHints {
+                let nearby = index.candidates(
+                    from: hint.observedAtMS, through: hint.observedAtMS, before: 2500, after: 1500)
+                if let speakerID = activeSpeakerID(at: hint.observedAtMS, turns: nearby) {
+                    latestManualBySpeaker[speakerID] = hint.speakerName
+                }
+            }
+            for speakerID in orderedSpeakers {
+                guard let name = latestManualBySpeaker[speakerID] else { continue }
+                assignedNames[speakerID] = name
+                usedNames.insert(name.lowercased())
+            }
+        }
+
+        // 1. Zoom AX temporal overlap deduplicated by distinct remote chunk.
+        //    Multiple polls inside a single chunk count as 1 unit, never >= 2
+        //    independent votes. Any conflicting AX speaker within a chunk or across a cluster marks
+        //    the cluster as conflicted so it is never auto-renamed or enrolled into `speakers`.
+        let manuallyAssigned = Set(assignedNames.keys)
+        var axNamesByChunk: [Int64: Set<String>] = [:]
+        var axEntries: [(speakerID: Int, name: String, chunkID: Int64?)] = []
+        axEntries.reserveCapacity(zoomHints.count)
         for hint in zoomHints {
             let nearby = index.candidates(
                 from: hint.observedAtMS, through: hint.observedAtMS, before: 2500, after: 1500)
-            if let speakerID = activeSpeakerID(at: hint.observedAtMS, turns: nearby) {
-                votesBySpeaker[speakerID, default: [:]][hint.speakerName, default: 0] += 1
+            guard let turn = activeTurn(at: hint.observedAtMS, turns: nearby) else { continue }
+            if let cid = chunkIndex.nearestChunkID(at: hint.observedAtMS) {
+                axNamesByChunk[cid, default: []].insert(hint.speakerName.lowercased())
+                axEntries.append((turn.speakerID, hint.speakerName, cid))
+            } else {
+                axEntries.append((turn.speakerID, hint.speakerName, nil))
             }
         }
-        var axCandidates: [(speakerID: Int, name: String, votes: Int, share: Double)] = []
-        for (speakerID, counts) in votesBySpeaker {
-            let total = counts.values.reduce(0, +)
-            guard total > 0, let best = counts.max(by: { $0.value < $1.value }) else { continue }
-            let share = Double(best.value) / Double(total)
-            if share >= 0.60 {
-                axCandidates.append((speakerID, best.key, best.value, share))
+
+        var unitsBySpeakerAndKey: [Int: [String: Set<Int64>]] = [:]
+        var displayBySpeakerAndKey: [Int: [String: String]] = [:]
+        var allAXKeysBySpeaker: [Int: Set<String>] = [:]
+        var conflictedAXSpeakers: Set<Int> = []
+        for entry in axEntries {
+            let key = entry.name.lowercased()
+            allAXKeysBySpeaker[entry.speakerID, default: []].insert(key)
+            // A conflicting name still vetoes learning. A poll over silence or a tiny
+            // fragment cannot itself supply positive evidence for a speaker.
+            if let id = entry.chunkID, substantial.contains(id) {
+                unitsBySpeakerAndKey[entry.speakerID, default: [:]][key, default: []].insert(id)
             }
+            displayBySpeakerAndKey[entry.speakerID, default: [:]][key] = entry.name
+            if let cid = entry.chunkID, (axNamesByChunk[cid]?.count ?? 0) > 1 {
+                conflictedAXSpeakers.insert(entry.speakerID)
+            }
+        }
+        for (speakerID, keys) in allAXKeysBySpeaker where keys.count > 1 {
+            conflictedAXSpeakers.insert(speakerID)
+        }
+
+        var axCandidates: [(speakerID: Int, name: String, votes: Int)] = []
+        for (speakerID, unitMap) in unitsBySpeakerAndKey
+        where assignedNames[speakerID] == nil && !conflictedAXSpeakers.contains(speakerID) {
+            guard unitMap.count == 1, let (key, units) = unitMap.first, units.count >= minZoomAXVotes,
+                let name = displayBySpeakerAndKey[speakerID]?[key]
+            else { continue }
+            axCandidates.append((speakerID, name, units.count))
         }
         axCandidates.sort {
             if $0.votes != $1.votes { return $0.votes > $1.votes }
-            return $0.share > $1.share
+            return $0.speakerID < $1.speakerID
         }
         for candidate in axCandidates {
-            guard assignedNames[candidate.speakerID] == nil, !usedNames.contains(candidate.name) else { continue }
+            guard assignedNames[candidate.speakerID] == nil, !usedNames.contains(candidate.name.lowercased()) else {
+                continue
+            }
             assignedNames[candidate.speakerID] = candidate.name
-            usedNames.insert(candidate.name)
+            usedNames.insert(candidate.name.lowercased())
             if let emb = centroids[candidate.speakerID], !emb.isEmpty {
                 updates.append(VoiceprintUpdate(name: candidate.name, embedding: VoiceprintCodec.normalize(emb)))
             }
         }
 
-        // 2. Saved local voiceprints: recognize repeat speakers even if Zoom stayed hidden all call.
-        var vpCandidates: [(speakerID: Int, name: String, distance: Float)] = []
-        for speakerID in orderedSpeakers where assignedNames[speakerID] == nil {
+        // 2. Saved local voiceprints: require BOTH a strict distance threshold AND a clear margin
+        //    over the second-closest saved speaker, AND zero conflicting AX hints on this cluster.
+        let cleanVoiceprints = voiceprints.filter {
+            SpeakerIdentitySanitizer.classify($0.displayName, ownerNames: ownerNames) == .human
+        }
+        var vpCandidates: [(speakerID: Int, name: String, distance: Float, margin: Float)] = []
+        for speakerID in orderedSpeakers
+        where assignedNames[speakerID] == nil && !conflictedAXSpeakers.contains(speakerID) {
             guard let centroid = centroids[speakerID], !centroid.isEmpty else { continue }
-            for vp in voiceprints where !usedNames.contains(vp.displayName) {
-                let distance = VoiceprintCodec.cosineDistance(centroid, vp.embedding)
-                if distance < voiceprintThreshold {
-                    vpCandidates.append((speakerID, vp.displayName, distance))
-                }
+            let scored =
+                cleanVoiceprints
+                .map { (name: $0.displayName, distance: VoiceprintCodec.cosineDistance(centroid, $0.embedding)) }
+                .sorted { $0.distance < $1.distance }
+            guard let best = scored.first, best.distance < voiceprintThreshold,
+                !usedNames.contains(best.name.lowercased())
+            else {
+                continue
+            }
+            // If AX observed a different human name on this cluster, treat as conflict: do not
+            // auto-rename or reinforce the saved voiceprint.
+            if let axKeys = allAXKeysBySpeaker[speakerID], !axKeys.isEmpty,
+                !axKeys.contains(best.name.lowercased())
+            {
+                continue
+            }
+            let secondDist: Float = scored.dropFirst().first?.distance ?? 2.0
+            let margin = secondDist - best.distance
+            if margin >= defaultVoiceprintMargin {
+                vpCandidates.append((speakerID, best.name, best.distance, margin))
             }
         }
         vpCandidates.sort { $0.distance < $1.distance }
         for candidate in vpCandidates {
-            guard assignedNames[candidate.speakerID] == nil, !usedNames.contains(candidate.name) else { continue }
+            guard assignedNames[candidate.speakerID] == nil, !usedNames.contains(candidate.name.lowercased()) else {
+                continue
+            }
             assignedNames[candidate.speakerID] = candidate.name
-            usedNames.insert(candidate.name)
-            if let emb = centroids[candidate.speakerID], !emb.isEmpty {
+            usedNames.insert(candidate.name.lowercased())
+            // Only reinforce an existing voiceprint when the match is very strong and unambiguous,
+            // preventing gradual unsupervised centroid drift.
+            if candidate.distance < voiceprintAutoLearnThreshold && candidate.margin >= voiceprintAutoLearnMargin,
+                let emb = centroids[candidate.speakerID], !emb.isEmpty
+            {
                 updates.append(VoiceprintUpdate(name: candidate.name, embedding: VoiceprintCodec.normalize(emb)))
             }
         }
 
-        // 3. 1:1 Calendar attendee fallback: single remote cluster + single non-self attendee.
-        if orderedSpeakers.count == 1, let lone = orderedSpeakers.first, assignedNames[lone] == nil,
-            calendarNames.count == 1
-        {
-            let name = calendarNames[0]
-            assignedNames[lone] = name
-            usedNames.insert(name)
-            if let emb = centroids[lone], !emb.isEmpty {
-                updates.append(VoiceprintUpdate(name: name, embedding: VoiceprintCodec.normalize(emb)))
-            }
-        }
-
-        // 4. Clean numbered labels for remaining unnamed clusters.
+        // 3. Clean numbered labels for remaining unnamed clusters.
+        //    Roster-only evidence (`calendar` / `in_call`) never auto-renames transcripts or learns
+        //    voiceprints here; it surfaces cleanly in the HUD for explicit user confirmation.
         var nextIndex = 1
         for speakerID in orderedSpeakers where assignedNames[speakerID] == nil {
             var label = "Speaker \(nextIndex)"
-            while usedNames.contains(label) {
+            while usedNames.contains(label.lowercased()) {
                 nextIndex += 1
                 label = "Speaker \(nextIndex)"
             }
             assignedNames[speakerID] = label
-            usedNames.insert(label)
+            usedNames.insert(label.lowercased())
             nextIndex += 1
         }
 
-        // 5. Align each remote transcript chunk to its dominant speaker turn.
+        // 4. Align each remote transcript chunk to its dominant speaker turn.
         var chunkLabels: [Int64: String] = [:]
         for chunk in chunks {
             let nearby = index.candidates(from: chunk.startMS, through: chunk.endMS, before: 3000, after: 3000)
@@ -281,7 +383,9 @@ public enum SpeakerAttribution {
             }
         }
         var meetingCentroids: [String: [Float]] = [:]
-        for (speakerID, label) in assignedNames {
+        // Repair may restore a manual name. It cannot infer consent to rebuild a
+        // cross-meeting identity from that name after the user disabled learning.
+        for (speakerID, label) in assignedNames where !manuallyAssigned.contains(speakerID) {
             if let emb = centroids[speakerID], !emb.isEmpty {
                 let unit = VoiceprintCodec.normalize(emb)
                 if !unit.isEmpty { meetingCentroids[label] = unit }
@@ -332,12 +436,73 @@ public enum SpeakerAttribution {
         }
     }
 
-    private static func activeSpeakerID(at timeMS: Int64, turns: ArraySlice<SpeakerTurn>) -> Int? {
-        // Prefer exact containment first, then within [-2500, +1500] ms to absorb AX polling latency.
-        if let exact = turns.first(where: { $0.startMS <= timeMS && timeMS <= $0.endMS }) {
-            return exact.speakerID
+    /// Prefix-maximum index over remote chunks so AX observations deduplicate by distinct chunk in O(log N).
+    struct ChunkIndex {
+        let chunks: [TranscriptSpan]
+        let ends: [Int64]
+
+        init(_ raw: [TranscriptSpan]) {
+            let sorted = raw.sorted { $0.startMS != $1.startMS ? $0.startMS < $1.startMS : $0.id < $1.id }
+            self.chunks = sorted
+            var ends = [Int64]()
+            ends.reserveCapacity(sorted.count)
+            var latest = Int64.min
+            for chunk in sorted {
+                latest = max(latest, chunk.endMS)
+                ends.append(latest)
+            }
+            self.ends = ends
         }
-        var bestID: Int?
+
+        func nearestChunkID(at timeMS: Int64) -> Int64? {
+            guard !chunks.isEmpty else { return nil }
+            let lower = max(timeMS, Int64.min + 750) - 750
+            let upper = min(timeMS, Int64.max - 750) + 750
+            var low = 0
+            var high = chunks.count
+            while low < high {
+                let mid = low + (high - low) / 2
+                if ends[mid] < lower { low = mid + 1 } else { high = mid }
+            }
+            var bestID: Int64?
+            var bestGap: Int64 = Int64.max
+            var i = low
+            while i < chunks.count && chunks[i].startMS <= upper {
+                let c = chunks[i]
+                if c.startMS <= timeMS && timeMS < c.endMS {
+                    return c.id
+                }
+                let gap: Int64
+                if timeMS < c.startMS {
+                    gap = c.startMS - timeMS
+                    if gap > 750 {
+                        i += 1
+                        continue
+                    }
+                } else {
+                    gap = timeMS - c.endMS
+                    if gap > 750 {
+                        i += 1
+                        continue
+                    }
+                }
+                if gap < bestGap {
+                    bestGap = gap
+                    bestID = c.id
+                }
+                i += 1
+            }
+            return bestID
+        }
+    }
+
+    private static func activeTurn(at timeMS: Int64, turns: ArraySlice<SpeakerTurn>) -> SpeakerTurn? {
+        // Use the same half-open intervals as ChunkIndex. A handoff belongs to the
+        // next turn. Allow [-2500, +1500] ms for AX polling latency in gaps.
+        if let exact = turns.first(where: { $0.startMS <= timeMS && timeMS < $0.endMS }) {
+            return exact
+        }
+        var bestTurn: SpeakerTurn?
         var bestGap: Int64 = Int64.max
         for turn in turns {
             let gap: Int64
@@ -350,10 +515,14 @@ public enum SpeakerAttribution {
             }
             if gap < bestGap {
                 bestGap = gap
-                bestID = turn.speakerID
+                bestTurn = turn
             }
         }
-        return bestID
+        return bestTurn
+    }
+
+    private static func activeSpeakerID(at timeMS: Int64, turns: ArraySlice<SpeakerTurn>) -> Int? {
+        activeTurn(at: timeMS, turns: turns)?.speakerID
     }
 
     private static func dominantSpeakerID(for chunk: TranscriptSpan, turns: ArraySlice<SpeakerTurn>) -> Int? {
@@ -385,11 +554,4 @@ public enum SpeakerAttribution {
         return nearestID
     }
 
-    private static func dominantZoomName(in range: ClosedRange<Int64>, hints: [SpeakerHint]) -> String? {
-        var counts: [String: Int] = [:]
-        for hint in hints where range.contains(hint.observedAtMS) {
-            counts[hint.speakerName, default: 0] += 1
-        }
-        return counts.max(by: { $0.value < $1.value })?.key
-    }
 }
