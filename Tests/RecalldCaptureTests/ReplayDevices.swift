@@ -88,6 +88,8 @@ actor ReplayOCR: ScreenTextExtracting {
 
 actor ReplaySpeech: MeetingTranscribing {
     private(set) var modes: [MeetingLanguageMode] = []
+    private var durationMS: Int64 = 100
+    func setUtteranceDuration(_ ms: Int64) { durationMS = ms }
     var unavailable = false
     func setUnavailable(_ value: Bool) { unavailable = value }
 
@@ -97,7 +99,7 @@ actor ReplaySpeech: MeetingTranscribing {
         let words = Data([0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0])
         return [
             TranscribedUtterance(
-                offsetMS: 50, durationMS: 100,
+                offsetMS: 50, durationMS: durationMS,
                 transcript: Transcript(
                     "deploy תקין", language: "he", speaker: chunk.channel == "mic" ? "me" : "remote",
                     wordTimings: words),

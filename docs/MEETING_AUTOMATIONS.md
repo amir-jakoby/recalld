@@ -56,6 +56,16 @@ Exit codes for `events` / `watch`: `0` ok, `2` invalid argument, `3` expired/inc
 - **`get_meeting_transcript(meeting_id, if_revision=N)`**: Pins pagination to revision `N` (returning `REVISION_CHANGED` if a repair or speaker rename lands mid-read) and returns ready-made `moment_url` (`recalld://meeting/<id>?t=<offset_ms>`) on every utterance so agents never do timestamp math.
 - **`get_meeting_brief(meeting_id)`**: Exposes structured `people` (`name`, `email`, `invited`, `in_call`) and `calendar_event_id` alongside `meeting_url`.
 - **Deep links**: `recalld://meeting/<id>`, `recalld://meeting/<id>?t=<offset_ms>`, `recalld://meeting/<id>?chunk=<chunk_id>`, and `recalld://frame/<id>` jump straight into the HUD without autoplaying audio or starting capture (dev builds register `recalld-dev://`).
+  If a client blocks local links, paste the URL into Recalld search and press Return. The player stays paused. A time link keeps the exact offset from meeting start. Use `?t=<offset_ms>&chunk=<chunk_id>` to highlight a particular turn when two tracks overlap. The selected turn must contain that time. Missing or inconsistent segments show an error and leave the previous position intact.
+
+### Check a speaker
+
+Click a remote speaker label. Suggestions appear separately from **Seen in call**, **Invited only** and **Known voices**. A calendar invite or a roster entry alone never confirms who spoke.
+
+- Choose **This segment** and **Play segment** to hear the selected turn. Confirming a correction changes only that turn, invalidates the brief and publishes a new transcript revision. Recalld discards the split group’s cached voice sample for this meeting. A later full analysis can recompute the label.
+- Choose **All with label** and **Play sample** to hear a longer example. Use this scope only if every turn belongs to the same speaker. Uncheck **Remember voice locally for future calls** to keep the correction within this meeting.
+
+Recalld checks for a speaker change before suggesting a name for the selected turn. It defaults to a single segment when a label may contain multiple voices. Consult the [Zoom speaker guide](ZOOM_SPEAKER_CUES.md) for examples, limits and the local `speaker-cues` command.
 
 ## 2. Use the included companions
 

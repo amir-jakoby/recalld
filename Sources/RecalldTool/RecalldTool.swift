@@ -133,6 +133,27 @@ enum RecalldTool {
                 try runWriter(command, options)
                 return
             }
+            if command == "speaker-cues" {
+                guard options.positional.count == 1,
+                    let id = Int64(options.positional[0]), id > 0,
+                    options.values.count == 1,
+                    let raw = options.values["if_revision"], let rev = Int64(raw), rev > 0
+                else { throw ArchiveError.invalid }
+                let cues = try await ZoomSpeakerCues.collect(
+                    store: DatabaseStore(paths), meetingID: id, revision: rev, scope: options.scope)
+                try emit(
+                    [
+                        "meeting_id": .int(id), "transcript_revision": .int(rev),
+                        "items": .array(
+                            cues.map {
+                                .object([
+                                    "observed_at_ms": .int($0.observedAtMS),
+                                    "name": .string($0.speakerName), "source": .string($0.source),
+                                ])
+                            }),
+                    ], json: options.json)
+                return
+            }
             if command == "mcp" {
                 guard options.values.isEmpty && options.positional.isEmpty else { throw ArchiveError.invalid }
                 let neural = loadOptionalNeuralEmbedder(paths: paths)

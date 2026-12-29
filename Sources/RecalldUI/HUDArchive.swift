@@ -45,9 +45,19 @@ public protocol HUDDataSource: Sendable {
     func thumbnail(frameID: Int64) async -> CGImage?
     func adjacentSync(chunkID: Int64, syncIndex: Int, forward: Bool) async -> SyncRef?
     func knownSpeakers(forMeeting meetingID: Int64?) async -> [String]
+    /// Computes separated, high-precision, click-to-confirm speaker suggestions for one remote label.
+    func speakerSuggestions(forMeeting meetingID: Int64, label: String) async -> SpeakerSuggestionSheet
+    func speakerSuggestions(forMeeting meetingID: Int64, label: String, near timeMS: Int64?) async
+        -> SpeakerSuggestionSheet
     /// Renames a remote speaker across a meeting and learns their saved voiceprint when available.
     /// Returns true if a local voiceprint centroid was saved or updated.
     func renameSpeaker(meetingID: Int64, from oldLabel: String, to newName: String) async throws -> Bool
+    func renameSpeaker(meetingID: Int64, from oldLabel: String, to newName: String, learnVoice: Bool) async throws
+        -> Bool
+    /// Renames ONLY a single remote transcript chunk after verifying the chunk ID and expected
+    /// label are still current. Never learns a voiceprint, relabels a cluster, or writes manual hints.
+    func renameSpeakerChunk(meetingID: Int64, chunkID: Int64, expectedLabel: String, to newName: String) async throws
+        -> Bool
     /// Runs on-demand bilingual OCR on a displayed or cropped image using a cached local pipeline.
     func recognizeLiveImage(_ image: CGImage) async -> [FrameText]
     /// Releases any cached on-demand OCR pipeline resources when the HUD hides.
@@ -63,7 +73,25 @@ public extension HUDDataSource {
     func rangeSummary(_ range: ClosedRange<Int64>) async throws -> TimeRangeSummary { TimeRangeSummary() }
     func companionBackgroundMoment(at timeMS: Int64, maxAgeMS: Int64) async throws -> Moment? { nil }
     func knownSpeakers(forMeeting meetingID: Int64?) async -> [String] { [] }
+    func speakerSuggestions(forMeeting meetingID: Int64, label: String) async -> SpeakerSuggestionSheet {
+        SpeakerSuggestionSheet(selectedLabel: label)
+    }
+    func speakerSuggestions(forMeeting meetingID: Int64, label: String, near timeMS: Int64?) async
+        -> SpeakerSuggestionSheet
+    {
+        await speakerSuggestions(forMeeting: meetingID, label: label)
+    }
     func renameSpeaker(meetingID: Int64, from oldLabel: String, to newName: String) async throws -> Bool { false }
+    func renameSpeaker(meetingID: Int64, from oldLabel: String, to newName: String, learnVoice: Bool) async throws
+        -> Bool
+    {
+        try await renameSpeaker(meetingID: meetingID, from: oldLabel, to: newName)
+    }
+    func renameSpeakerChunk(meetingID: Int64, chunkID: Int64, expectedLabel: String, to newName: String) async throws
+        -> Bool
+    {
+        false
+    }
     func recognizeLiveImage(_ image: CGImage) async -> [FrameText] { [] }
     func releaseLiveOCR() async {}
 }
@@ -829,10 +857,12 @@ public struct HUDArchive: HUDDataSource {
             let start: Int64 = row["started_at_ms"]
             let ends = [row["ended_at_ms"] as Int64?, tracks.map(\.endMS).max(), chunks.map(\.endMS).max()]
             let end = max(start, ends.compactMap { $0 }.max() ?? start)
-            let participants = try String.fetchAll(
-                db,
-                sql: "SELECT display_name FROM meeting_participants WHERE meeting_id=? ORDER BY display_name",
-                arguments: [id])
+            let rawParticipants = try Self.fetchParticipants(db, meetingID: id)
+            let ownerName = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+            let owners = ownerName.isEmpty ? [] : [ownerName]
+            let (canonicalParticipants, _) = SpeakerIdentitySanitizer.canonicalizeRoster(
+                rawParticipants, ownerNames: owners)
+            let participants = canonicalParticipants.map(\.displayName)
             // Representative visual moments across the meeting: one frame per distinct segment /
             // window transition, plus evenly distributed checkpoints when a single window stayed up.
             let frameRows = try Row.fetchAll(
@@ -907,36 +937,273 @@ public struct HUDArchive: HUDDataSource {
         }
     }
 
+    private static func fetchParticipants(_ db: Database, meetingID: Int64) throws -> [RosterParticipantInput] {
+        let hasV10 = (try? db.tableExists("meeting_events")) ?? false
+        if hasV10 {
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT display_name, email, invited, in_call
+                    FROM meeting_participants WHERE meeting_id=?
+                    ORDER BY in_call DESC, invited DESC, display_name ASC
+                    """, arguments: [meetingID])
+            return rows.map {
+                RosterParticipantInput(
+                    displayName: $0["display_name"],
+                    email: $0["email"],
+                    invited: ($0["invited"] as Int? ?? 0) != 0,
+                    inCall: ($0["in_call"] as Int? ?? 0) != 0)
+            }
+        }
+        let names = try String.fetchAll(
+            db,
+            sql: "SELECT display_name FROM meeting_participants WHERE meeting_id=? ORDER BY display_name",
+            arguments: [meetingID])
+        return names.map { RosterParticipantInput(displayName: $0, email: nil, invited: false, inCall: false) }
+    }
+
     public func knownSpeakers(forMeeting meetingID: Int64? = nil) async -> [String] {
-        (try? await store.pool.read { db in
-            var result: [String] = []
-            var seen: Set<String> = []
-            if let meetingID {
-                let roster = try String.fetchAll(
-                    db,
-                    sql: "SELECT display_name FROM meeting_participants WHERE meeting_id=? ORDER BY display_name",
-                    arguments: [meetingID])
-                for name in roster where seen.insert(name.lowercased()).inserted {
+        let ownerName = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+        let owners = ownerName.isEmpty ? [] : [ownerName]
+        return
+            (try? await store.pool.read { db in
+                var result: [String] = []
+                var seen: Set<String> = []
+                if let meetingID {
+                    let rawRoster = try Self.fetchParticipants(db, meetingID: meetingID)
+                    let (canonical, _) = SpeakerIdentitySanitizer.canonicalizeRoster(rawRoster, ownerNames: owners)
+                    for person in canonical where person.kind == .human {
+                        if seen.insert(person.displayName.lowercased()).inserted {
+                            result.append(person.displayName)
+                        }
+                    }
+                }
+                let saved = try String.fetchAll(
+                    db, sql: "SELECT display_name FROM speakers ORDER BY updated_at_ms DESC LIMIT 20")
+                for name in saved
+                where SpeakerIdentitySanitizer.classify(name, ownerNames: owners) == .human
+                    && seen.insert(name.lowercased()).inserted
+                {
                     result.append(name)
                 }
-            }
-            let saved = try String.fetchAll(
-                db, sql: "SELECT display_name FROM speakers ORDER BY updated_at_ms DESC LIMIT 20")
-            for name in saved where seen.insert(name.lowercased()).inserted {
-                result.append(name)
-            }
-            return result
-        }) ?? []
+                return result
+            }) ?? []
+    }
+
+    public func speakerSuggestions(forMeeting meetingID: Int64, label: String) async -> SpeakerSuggestionSheet {
+        await speakerSuggestions(forMeeting: meetingID, label: label, near: nil)
+    }
+
+    public func speakerSuggestions(forMeeting meetingID: Int64, label: String, near timeMS: Int64?) async
+        -> SpeakerSuggestionSheet
+    {
+        let ownerName = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+        let owners = ownerName.isEmpty ? [] : [ownerName]
+        // Read just the isolated Zoom stills for this label, outside the HUD database read.
+        // An unavailable archive, missing cached OCR, or a revision change leaves manual entry intact.
+        let rev = try? await store.pool.read { db in
+            try Int64.fetchOne(db, sql: "SELECT transcript_revision FROM meetings WHERE id=?", arguments: [meetingID])
+        }
+        let review: ZoomSpeakerCues.Review?
+        if let rev, rev > 0 {
+            review = try? await ZoomSpeakerCues.review(
+                store: store, meetingID: meetingID, revision: rev,
+                scope: Scope(), label: label, near: timeMS)
+        } else {
+            review = nil
+        }
+        return
+            (try? await store.pool.read { db in
+                let chunkRows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT id, started_at_ms, ended_at_ms, channel, speaker_label, text
+                        FROM transcript_chunks
+                        WHERE meeting_id=? AND is_final=1
+                        ORDER BY started_at_ms ASC, id ASC
+                        """, arguments: [meetingID])
+                let chunks = chunkRows.enumerated().map { idx, row in
+                    SpeakerChunkInput(
+                        index: idx, id: row["id"], startMS: row["started_at_ms"], endMS: row["ended_at_ms"],
+                        channel: row["channel"], speakerLabel: row["speaker_label"], text: row["text"])
+                }
+
+                let centroidRows = try Row.fetchAll(
+                    db,
+                    sql: "SELECT speaker_label, embedding_blob FROM meeting_speakers WHERE meeting_id=?",
+                    arguments: [meetingID])
+                var meetingCentroids: [String: [Float]] = [:]
+                for row in centroidRows {
+                    guard let spLabel: String = row["speaker_label"], let blob: Data = row["embedding_blob"] else {
+                        continue
+                    }
+                    let emb = VoiceprintCodec.unpack(blob)
+                    if !emb.isEmpty { meetingCentroids[spLabel] = emb }
+                }
+
+                let participants = try Self.fetchParticipants(db, meetingID: meetingID)
+                let hintRows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT observed_at_ms, speaker_name, source FROM meeting_speaker_hints
+                        WHERE meeting_id=? ORDER BY observed_at_ms ASC
+                        """, arguments: [meetingID])
+                let sameRevision =
+                    review != nil
+                    && (try? Int64.fetchOne(
+                        db, sql: "SELECT transcript_revision FROM meetings WHERE id=?", arguments: [meetingID])) == rev
+                let hints = hintRows.map {
+                    SpeakerHint(
+                        observedAtMS: $0["observed_at_ms"], speakerName: $0["speaker_name"], source: $0["source"])
+                }
+
+                let vpRows = try Row.fetchAll(
+                    db,
+                    sql:
+                        "SELECT id, display_name, embedding_blob, sample_count FROM speakers ORDER BY updated_at_ms DESC"
+                )
+                let voiceprints = vpRows.compactMap { row -> SavedVoiceprint? in
+                    guard let blob: Data = row["embedding_blob"] else { return nil }
+                    let emb = VoiceprintCodec.unpack(blob)
+                    guard !emb.isEmpty else { return nil }
+                    return SavedVoiceprint(
+                        id: row["id"], displayName: row["display_name"], embedding: emb,
+                        sampleCount: row["sample_count"])
+                }
+
+                // Load up to 20 most recent prior meetings' centroids in two bounded O(1) queries
+                // (never scaling with full archive history and avoiding per-meeting N+1 queries).
+                let priorMeetingIDs = try Int64.fetchAll(
+                    db,
+                    sql: """
+                        SELECT DISTINCT m.id
+                        FROM meetings m
+                        JOIN meeting_speakers ms ON ms.meeting_id = m.id
+                        WHERE m.id != ?
+                        ORDER BY m.started_at_ms DESC, m.id DESC
+                        LIMIT 20
+                        """, arguments: [meetingID])
+                var priorCentroids: [PriorMeetingSpeakerCentroid] = []
+                if !priorMeetingIDs.isEmpty {
+                    let placeholders = priorMeetingIDs.map { _ in "?" }.joined(separator: ",")
+                    let priorArgs = StatementArguments(priorMeetingIDs)
+                    let priorRows = try Row.fetchAll(
+                        db,
+                        sql: """
+                            SELECT meeting_id, speaker_label, embedding_blob
+                            FROM meeting_speakers
+                            WHERE meeting_id IN (\(placeholders))
+                            """, arguments: priorArgs)
+                    var priorByMeeting: [Int64: [(label: String, emb: [Float])]] = [:]
+                    for row in priorRows {
+                        guard let mid: Int64 = row["meeting_id"],
+                            let spLabel: String = row["speaker_label"],
+                            let blob: Data = row["embedding_blob"]
+                        else { continue }
+                        let emb = VoiceprintCodec.unpack(blob)
+                        if !emb.isEmpty {
+                            priorByMeeting[mid, default: []].append((spLabel, emb))
+                        }
+                    }
+                    let enrolledNamesLower = Set(voiceprints.map { $0.displayName.lowercased() })
+                    var rosterByPriorMeeting: [Int64: [RosterParticipantInput]] = [:]
+                    let hasV10 = (try? db.tableExists("meeting_events")) ?? false
+                    let rSQL =
+                        hasV10
+                        ? "SELECT meeting_id, display_name, email, invited, in_call FROM meeting_participants WHERE meeting_id IN (\(placeholders))"
+                        : "SELECT meeting_id, display_name, NULL AS email, 0 AS invited, 0 AS in_call FROM meeting_participants WHERE meeting_id IN (\(placeholders))"
+                    for row in try Row.fetchAll(db, sql: rSQL, arguments: priorArgs) {
+                        guard let mid: Int64 = row["meeting_id"] else { continue }
+                        rosterByPriorMeeting[mid, default: []].append(
+                            RosterParticipantInput(
+                                displayName: row["display_name"],
+                                email: row["email"],
+                                invited: (row["invited"] as Int? ?? 0) != 0,
+                                inCall: (row["in_call"] as Int? ?? 0) != 0))
+                    }
+                    for (priorID, entries) in priorByMeeting {
+                        let priorRoster = rosterByPriorMeeting[priorID] ?? []
+                        let (canonical, _) = SpeakerIdentitySanitizer.canonicalizeRoster(
+                            priorRoster, ownerNames: owners)
+                        let inCallHumans = canonical.filter { $0.inCall && $0.kind == .human }
+                        let inCallNamesLower = Set(inCallHumans.map { $0.displayName.lowercased() })
+                        let soleInCallHuman: String? =
+                            (entries.count == 1 && inCallHumans.count == 1) ? inCallHumans[0].displayName : nil
+                        for entry in entries {
+                            let isHumanLabel =
+                                !SpeakerIdentitySanitizer.isGenericSpeakerLabel(entry.label)
+                                && SpeakerIdentitySanitizer.classify(entry.label, ownerNames: owners) == .human
+                            let labelKey = entry.label.lowercased()
+                            if isHumanLabel
+                                && (enrolledNamesLower.contains(labelKey) || inCallNamesLower.contains(labelKey))
+                            {
+                                // Require either an enrolled voiceprint OR independent in-call roster
+                                // corroboration so opted-out/unverified prior manual labels never leak.
+                                priorCentroids.append(
+                                    PriorMeetingSpeakerCentroid(
+                                        meetingID: priorID, speakerLabel: entry.label, embedding: entry.emb,
+                                        corroboratedName: entry.label,
+                                        explicitlyNamedInPriorMeeting: enrolledNamesLower.contains(labelKey)))
+                            } else if let soleInCallHuman {
+                                priorCentroids.append(
+                                    PriorMeetingSpeakerCentroid(
+                                        meetingID: priorID, speakerLabel: entry.label, embedding: entry.emb,
+                                        corroboratedName: soleInCallHuman, explicitlyNamedInPriorMeeting: false))
+                            }
+                        }
+                    }
+                }
+
+                return SpeakerSuggestionEngine.build(
+                    selectedLabel: label,
+                    chunks: chunks,
+                    meetingCentroids: meetingCentroids,
+                    participants: participants,
+                    hints: hints + (sameRevision ? review?.hints ?? [] : []),
+                    savedVoiceprints: voiceprints,
+                    priorMeetingCentroids: priorCentroids,
+                    ownerNames: owners,
+                    incompleteZoomTurn: sameRevision ? review?.incompleteTurnID : nil)
+            }) ?? SpeakerSuggestionSheet(selectedLabel: label)
     }
 
     /// Renames a speaker across all remote utterances of a meeting (triggers FTS5 update automatically)
-    /// and learns/updates their local voiceprint when a per-meeting centroid was stored during diarization.
+    /// and optionally learns/updates their local voiceprint when a per-meeting centroid exists.
     @discardableResult
     public func renameSpeaker(meetingID: Int64, from oldLabel: String, to newName: String) async throws -> Bool {
+        try await renameSpeaker(meetingID: meetingID, from: oldLabel, to: newName, learnVoice: true)
+    }
+
+    @discardableResult
+    public func renameSpeaker(
+        meetingID: Int64, from oldLabel: String, to newName: String, learnVoice: Bool
+    ) async throws -> Bool {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != oldLabel else { return false }
         let nowMS = Timestamp.now
         return try await store.pool.write { [paths = store.paths] db in
+            // Capture timestamps of matching remote chunks before rewriting so we can persist
+            // durable `'manual'` hints (preserving manual renames across EN/HE repair re-runs).
+            let anchorTimes: [Int64]
+            if oldLabel == "System" || oldLabel == "remote" {
+                anchorTimes = try Int64.fetchAll(
+                    db,
+                    sql: """
+                        SELECT started_at_ms FROM transcript_chunks
+                        WHERE meeting_id=? AND channel='system'
+                          AND (speaker_label=? OR speaker_label='' OR speaker_label='remote')
+                        ORDER BY (ended_at_ms - started_at_ms) DESC, started_at_ms ASC LIMIT 6
+                        """, arguments: [meetingID, oldLabel])
+            } else {
+                anchorTimes = try Int64.fetchAll(
+                    db,
+                    sql: """
+                        SELECT started_at_ms FROM transcript_chunks
+                        WHERE meeting_id=? AND channel='system' AND speaker_label=?
+                        ORDER BY (ended_at_ms - started_at_ms) DESC, started_at_ms ASC LIMIT 6
+                        """, arguments: [meetingID, oldLabel])
+            }
+
             try db.execute(
                 sql: """
                     UPDATE transcript_chunks SET speaker_label=?
@@ -952,17 +1219,34 @@ public struct HUDArchive: HUDDataSource {
                         """, arguments: [trimmed, meetingID])
                 changedRows += db.changesCount
             }
-            if changedRows > 0 {
-                // Always invalidate stale cached briefs and publish a new transcript revision inside
-                // the rename transaction, even when no per-meeting diarization centroid exists.
-                try db.execute(sql: "DELETE FROM meeting_briefs WHERE meeting_id=?", arguments: [meetingID])
+            // A stale sheet can still reference a cached centroid with no matching turns.
+            guard changedRows > 0 else { return false }
+            // Remove stale prior manual hints for the old label or same anchor timestamps so
+            // updating a manual correction never propagates the previous name on repair.
+            try db.execute(
+                sql: "DELETE FROM meeting_speaker_hints WHERE meeting_id=? AND source='manual' AND speaker_name=?",
+                arguments: [meetingID, oldLabel])
+            for ts in anchorTimes {
                 try db.execute(
-                    sql: "UPDATE meetings SET brief_status='pending' WHERE id=? AND brief_status='done'",
-                    arguments: [meetingID])
-                try MeetingEvents.bumpInputVersion(db, meetingID: meetingID)
-                try MeetingEvents.publishReadyIfChanged(
-                    db, paths: paths, meetingID: meetingID, allowLegacyPromotion: true, nowMS: nowMS)
+                    sql: """
+                        DELETE FROM meeting_speaker_hints
+                        WHERE meeting_id=? AND source='manual' AND observed_at_ms=?
+                        """, arguments: [meetingID, ts])
+                try db.execute(
+                    sql: """
+                        INSERT INTO meeting_speaker_hints(meeting_id, observed_at_ms, speaker_name, source)
+                        VALUES(?,?,?,'manual')
+                        """, arguments: [meetingID, ts, trimmed])
             }
+            // Always invalidate stale cached briefs and publish a new transcript revision inside
+            // the rename transaction, even when no per-meeting diarization centroid exists.
+            try db.execute(sql: "DELETE FROM meeting_briefs WHERE meeting_id=?", arguments: [meetingID])
+            try db.execute(
+                sql: "UPDATE meetings SET brief_status='pending' WHERE id=? AND brief_status='done'",
+                arguments: [meetingID])
+            try MeetingEvents.bumpInputVersion(db, meetingID: meetingID)
+            try MeetingEvents.publishReadyIfChanged(
+                db, paths: paths, meetingID: meetingID, allowLegacyPromotion: true, nowMS: nowMS)
             guard
                 let blob = try Data.fetchOne(
                     db,
@@ -971,6 +1255,18 @@ public struct HUDArchive: HUDDataSource {
             else { return false }
             let incoming = VoiceprintCodec.unpack(blob)
             guard !incoming.isEmpty else { return false }
+
+            // When the user explicitly opted out of voice learning (or entered a non-human label),
+            // drop the untrusted cluster centroid instead of promoting it under the new name so it
+            // can never leak into later meetings' cross-call matching.
+            guard learnVoice, SpeakerIdentitySanitizer.classify(trimmed) == .human else {
+                if !learnVoice {
+                    try db.execute(
+                        sql: "DELETE FROM meeting_speakers WHERE meeting_id=? AND speaker_label=?",
+                        arguments: [meetingID, oldLabel])
+                }
+                return false
+            }
 
             // Move the per-meeting centroid under the new label (merging if the target name already exists in this call).
             if let existingMeetingBlob = try Data.fetchOne(
@@ -994,7 +1290,9 @@ public struct HUDArchive: HUDDataSource {
 
             // Upsert or merge into the persistent cross-meeting voiceprint table.
             if let row = try Row.fetchOne(
-                db, sql: "SELECT id, embedding_blob, sample_count FROM speakers WHERE display_name=?",
+                db,
+                sql:
+                    "SELECT id, embedding_blob, sample_count FROM speakers WHERE display_name=? COLLATE NOCASE ORDER BY id LIMIT 1",
                 arguments: [trimmed])
             {
                 let id: Int64 = row["id"]
@@ -1011,6 +1309,53 @@ public struct HUDArchive: HUDDataSource {
                         VALUES(?,?,1,?)
                         """, arguments: [trimmed, VoiceprintCodec.pack(incoming), nowMS])
             }
+            return true
+        }
+    }
+
+    /// Renames ONLY one remote transcript chunk, guarded by stable chunk ID and expected current
+    /// label. Invalidates the split cluster's per-meeting centroid. Leaves all saved voices
+    /// and manual hints untouched and never relabels the rest of the cluster.
+    /// Scoped to the current transcript revision without requiring a schema migration.
+    @discardableResult
+    public func renameSpeakerChunk(
+        meetingID: Int64, chunkID: Int64, expectedLabel: String, to newName: String
+    ) async throws -> Bool {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != expectedLabel else { return false }
+        let nowMS = Timestamp.now
+        return try await store.pool.write { [paths = store.paths] db in
+            guard
+                let currentRaw = try String.fetchOne(
+                    db,
+                    sql: "SELECT speaker_label FROM transcript_chunks WHERE id=? AND meeting_id=? AND channel='system'",
+                    arguments: [chunkID, meetingID])
+            else { return false }
+            let matchesExpected: Bool
+            if expectedLabel == "System" || expectedLabel == "remote" {
+                matchesExpected = currentRaw == expectedLabel || currentRaw.isEmpty || currentRaw == "remote"
+            } else {
+                matchesExpected = currentRaw == expectedLabel
+            }
+            guard matchesExpected, currentRaw != trimmed else { return false }
+
+            try db.execute(
+                sql: "UPDATE transcript_chunks SET speaker_label=? WHERE id=? AND meeting_id=? AND channel='system'",
+                arguments: [trimmed, chunkID, meetingID])
+            guard db.changesCount == 1 else { return false }
+            // The original centroid can cover both speakers. A later whole-label rename
+            // must not promote that mixed sample into the cross-meeting voice library.
+            try db.execute(
+                sql: "DELETE FROM meeting_speakers WHERE meeting_id=? AND speaker_label=?",
+                arguments: [meetingID, currentRaw])
+
+            try db.execute(sql: "DELETE FROM meeting_briefs WHERE meeting_id=?", arguments: [meetingID])
+            try db.execute(
+                sql: "UPDATE meetings SET brief_status='pending' WHERE id=? AND brief_status='done'",
+                arguments: [meetingID])
+            try MeetingEvents.bumpInputVersion(db, meetingID: meetingID)
+            try MeetingEvents.publishReadyIfChanged(
+                db, paths: paths, meetingID: meetingID, allowLegacyPromotion: true, nowMS: nowMS)
             return true
         }
     }

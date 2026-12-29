@@ -1024,6 +1024,41 @@ public struct TranscriptChunk: Sendable, Equatable, Identifiable {
 }
 
 public struct MeetingDetail: Sendable, Equatable, Identifiable {
+    struct LinkTarget {
+        let timeMS: Int64
+        let chunk: Int?
+        let word: WordRef?
+        let clamped: Bool
+    }
+
+    /// Time and identity are independent. Preserve the exact instant inside a turn, even
+    /// when its first aligned word starts later or two channels overlap.
+    func linkTarget(offsetMS: Int64?, chunkID: Int64?, isoTimeMS: Int64?) -> LinkTarget? {
+        let exact = chunkID.flatMap { id in chunks.firstIndex { $0.id == id } }
+        if chunkID != nil, exact == nil { return nil }
+        let requested: Int64
+        if let offsetMS {
+            let sum = startMS.addingReportingOverflow(offsetMS)
+            requested = sum.overflow ? .max : sum.partialValue
+        } else {
+            requested = isoTimeMS ?? exact.map { chunks[$0].startMS } ?? startMS
+        }
+        let timeMS = max(startMS, min(endMS, requested))
+        if let exact, timeMS < chunks[exact].startMS || timeMS > chunks[exact].endMS { return nil }
+        let chunk =
+            exact
+            ?? chunks.indices.filter {
+                chunks[$0].startMS <= timeMS && timeMS < chunks[$0].endMS
+            }.max { chunks[$0].startMS < chunks[$1].startMS }
+        let word = chunk.flatMap { index -> WordRef? in
+            let turn = chunks[index]
+            let local = timeMS - turn.startMS
+            return turn.words.lastIndex(where: { $0.startMS <= local && local < $0.endMS })
+                .map { WordRef(chunk: index, word: $0) }
+        }
+        return LinkTarget(timeMS: timeMS, chunk: chunk, word: word, clamped: timeMS != requested)
+    }
+
     public let id: Int64
     public let title: String
     public let startMS, endMS: Int64

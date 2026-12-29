@@ -350,6 +350,37 @@ struct BlackBoxE2ETests {
         #expect(callRes["result"]?.object?["isError"] == .bool(true))
     }
 
+    @Test func speakerCuesRequiresCurrentRevisionAndNeverGuessesFromRosterAlone() throws {
+        let home = FileManager.default.temporaryDirectory.appending(
+            path: "recalld-bb-cues-\(UUID().uuidString).noindex")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let store = try DatabaseStore(RecalldPaths(home: home), readOnly: false)
+        try store.pool.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO meetings(id,started_at_ms,ended_at_ms,source_bundle_id,transcript_revision,transcript_state,end_reason)
+                    VALUES(1,1000,31000,'us.zoom.xos',5,'ready','closed');
+                    INSERT INTO meeting_participants(meeting_id,display_name,invited,in_call)
+                    VALUES(1,'Dana Quinn',1,1),(1,'Alex Rivera',1,0);
+                    """)
+        }
+        func check(_ args: [String], status: Int32, expected: Object) throws {
+            let result = try Self.runBinary(
+                Self.helperBinary, args: ["speaker-cues", "1"] + args + ["--json"], home: home)
+            #expect(result.status == status)
+            let payload = try JSONDecoder().decode(Object.self, from: result.stdout)
+            #expect(payload == expected)
+        }
+        try check([], status: 1, expected: ["error": .string("INVALID_ARGUMENT")])
+        try check(["--if-revision", "4"], status: 1, expected: ["error": .string("REVISION_CHANGED")])
+        try check(
+            ["--if-revision", "5", "--apps", "us.zoom.xos"], status: 1,
+            expected: ["error": .string("SCOPE_DENIED")])
+        try check(
+            ["--if-revision", "5"], status: 0,
+            expected: ["meeting_id": .int(1), "transcript_revision": .int(5), "items": .array([])])
+    }
+
     @Test func bundledHelperAndReplayPassUnderSandboxWithAllNetworkDenied() throws {
         let home = FileManager.default.temporaryDirectory.appending(path: "recalld-bb-sb-\(UUID().uuidString).noindex")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)

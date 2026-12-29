@@ -851,10 +851,23 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         player.onRenameSpeaker = { [weak self] oldLabel, newName in
             self?.model.renameSpeaker(from: oldLabel, to: newName)
         }
+        player.onRenameSpeakerWithOptions = { [weak self] oldLabel, newName, learnVoice in
+            self?.model.renameSpeaker(from: oldLabel, to: newName, learnVoice: learnVoice)
+        }
+        player.onRenameSpeakerSegment = { [weak self] chunkID, oldLabel, newName in
+            self?.model.renameSpeakerChunk(chunkID: chunkID, from: oldLabel, to: newName)
+        }
+        player.onPlaySample = { [weak self] chunkIndex in
+            self?.model.playSpeakerSample(chunkIndex: chunkIndex)
+        }
         player.onTranscribeNow = { [weak self] in self?.model.transcribeCurrentMeeting() }
         player.loadKnownSpeakers = { [weak self] in
             guard let self else { return [] }
             return await self.model.knownSpeakers()
+        }
+        player.loadSpeakerSuggestions = { [weak self] label, chunkID in
+            guard let self else { return SpeakerSuggestionSheet(selectedLabel: label) }
+            return await self.model.speakerSuggestions(for: label, chunkID: chunkID)
         }
         actionList.onPick = { [weak self] in self?.model.perform($0) }
     }
@@ -1723,10 +1736,12 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
                 model.timeRange.isActive
                 ? "No results in \(model.timeRange.shortLabel(nowMS: model.now()))" : nil
             empty.stringValue =
-                model.searchFailed
-                ? "Search is unavailable"
-                : (rangeHint
-                    ?? (searching ? "No matches. Press ⇥ to switch mode." : "Nothing recorded yet"))
+                model.isLinkQuery
+                ? "Press Return to open this Recalld link."
+                : model.searchFailed
+                    ? "Search is unavailable"
+                    : (rangeHint
+                        ?? (searching ? "No matches. Press ⇥ to switch mode." : "Nothing recorded yet"))
             let symbol =
                 model.searchFailed ? "exclamationmark.triangle" : (searching ? "text.magnifyingglass" : "clock")
             emptyIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
@@ -1734,6 +1749,9 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         }
         if let toast = model.toast {
             toastPill.set(toast, color: model.toastSucceeded ? HUDTheme.accent : HUDTheme.warning)
+            toastPill.isHidden = false
+        } else if model.isLinkQuery {
+            toastPill.set("Return to open link", color: HUDTheme.accent)
             toastPill.isHidden = false
         } else if model.isSearching {
             toastPill.set("Searching…", color: HUDTheme.accent)

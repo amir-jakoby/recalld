@@ -3,6 +3,7 @@ import ApplicationServices
 import EventKit
 import Foundation
 import RecalldCore
+import RecalldMedia
 
 public struct CalendarAttendee: Sendable, Equatable {
     public let name: String
@@ -328,7 +329,7 @@ public final class MacMeetingContextObserver: MeetingContextObserving, Sendable 
 
             if foundSpeaker == nil {
                 for text in [copyString(node, kAXValueAttribute), titleAttr, desc, helpAttr].compactMap({ $0 }) {
-                    if let speaker = parseActiveSpeaker(from: text, bundle: bundle) {
+                    if let speaker = parseActiveSpeaker(from: text, bundle: bundle, localUserLower: localUserLower) {
                         foundSpeaker = speaker
                         break
                     }
@@ -390,6 +391,8 @@ public final class MacMeetingContextObserver: MeetingContextObserving, Sendable 
 
     /// Parses Zoom Workplace 6.x gallery `AXTabGroup` descriptions such as:
     /// `"Alex Rivera, Computer audio unmuted, Video on"` or `"Sam Chen, Computer audio muted, Video off"`.
+    /// Rejects bots/notetakers (including mixed Cyrillic/Latin homoglyphs), conference rooms,
+    /// generic placeholders, and the local user.
     public static func parseZoomGalleryParticipant(from raw: String, localUserLower: String = "") -> String? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.count >= 4, text.count <= 180 else { return nil }
@@ -400,8 +403,7 @@ public final class MacMeetingContextObserver: MeetingContextObserving, Sendable 
         let first = parts[0]
         let firstLower = first.lowercased()
         if firstLower.contains("(me)") || firstLower.contains("(you)") { return nil }
-        guard let name = normalizeSpeakerName(first) else { return nil }
-        if !localUserLower.isEmpty && name.lowercased() == localUserLower { return nil }
+        guard let name = normalizeSpeakerName(first, localUserLower: localUserLower) else { return nil }
         return name
     }
 
@@ -424,7 +426,9 @@ public final class MacMeetingContextObserver: MeetingContextObserving, Sendable 
     /// - `"Daniel Cohen is talking"`
     /// - `"Daniel Cohen, active speaker, unmuted"`
     /// - `"Daniel Cohen, Computer audio unmuted, talking"` (Zoom Workplace 6.x AXTabGroup)
-    public static func parseActiveSpeaker(from raw: String, bundle: String = "us.zoom.xos") -> String? {
+    public static func parseActiveSpeaker(
+        from raw: String, bundle: String = "us.zoom.xos", localUserLower: String = ""
+    ) -> String? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.count <= 160 else { return nil }
         let lower = text.lowercased()
@@ -433,7 +437,7 @@ public final class MacMeetingContextObserver: MeetingContextObserving, Sendable 
         for prefix in ["talking:", "speaking:", "active speaker:"] {
             if lower.hasPrefix(prefix) {
                 let name = String(text.dropFirst(prefix.count))
-                return normalizeSpeakerName(name)
+                return normalizeSpeakerName(name, localUserLower: localUserLower)
             }
         }
 
@@ -441,7 +445,7 @@ public final class MacMeetingContextObserver: MeetingContextObserving, Sendable 
         for suffix in [" is talking", " is speaking"] {
             if lower.hasSuffix(suffix) {
                 let name = String(text.dropLast(suffix.count))
-                return normalizeSpeakerName(name)
+                return normalizeSpeakerName(name, localUserLower: localUserLower)
             }
         }
 
@@ -459,24 +463,27 @@ public final class MacMeetingContextObserver: MeetingContextObserving, Sendable 
                 if firstLower.contains("(me)") || firstLower.contains("(you)") { return nil }
                 let stripped = first.replacingOccurrences(
                     of: #"\s*\(.*?\)\s*"#, with: " ", options: .regularExpression)
-                return normalizeSpeakerName(stripped)
+                return normalizeSpeakerName(stripped, localUserLower: localUserLower)
             }
         }
 
         return nil
     }
 
-    static func normalizeSpeakerName(_ raw: String) -> String? {
+    static func normalizeSpeakerName(_ raw: String, localUserLower: String = "") -> String? {
         var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         // Strip common Zoom role/status suffixes: "(Host)", "(Co-host)", "(Guest)", "(Me)", ", muted"
         if let comma = name.firstIndex(of: ",") { name = String(name[..<comma]) }
+        let beforeRoleStripLower = name.lowercased()
+        if beforeRoleStripLower.contains("(me)") || beforeRoleStripLower.contains("(you)") { return nil }
         name = name.replacingOccurrences(
             of: #"\s*\((?i:host|co-host|guest|me|you|muted|unmuted)\)\s*"#, with: "", options: .regularExpression
         ).trimmingCharacters(in: .whitespacesAndNewlines)
         guard name.count >= 2, name.count <= 60 else { return nil }
         let lower = name.lowercased()
         if ignoredSpeakerLabels.contains(lower) { return nil }
-        guard name.unicodeScalars.contains(where: { CharacterSet.letters.contains($0) }) else { return nil }
+        let owners = localUserLower.isEmpty ? [] : [localUserLower]
+        guard SpeakerIdentitySanitizer.classify(name, ownerNames: owners) == .human else { return nil }
         return name
     }
 
@@ -542,12 +549,26 @@ public final class MacMeetingContextObserver: MeetingContextObserving, Sendable 
             event = sorted.first
         }
         guard let event, let title = cleaned(event.title) else { return nil }
+        let localUserLower = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let owners = localUserLower.isEmpty ? [] : [localUserLower]
         let attendees = (event.attendees ?? []).compactMap { participant -> CalendarAttendee? in
             if participant.isCurrentUser { return nil }
+            if participant.participantStatus == .declined { return nil }
+            if participant.participantType != .person && participant.participantType != .unknown { return nil }
             let email = Self.email(from: participant.url)
-            let name = normalizeSpeakerName(participant.name ?? "") ?? email
-            guard let name else { return nil }
-            return CalendarAttendee(name: name, email: email)
+            let rawName = (participant.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if let cleanName = normalizeSpeakerName(rawName, localUserLower: localUserLower) {
+                guard SpeakerIdentitySanitizer.classify(cleanName, email: email, ownerNames: owners) == .human else {
+                    return nil
+                }
+                return CalendarAttendee(name: cleanName, email: email)
+            }
+            if let email,
+                SpeakerIdentitySanitizer.classify(email, email: email, ownerNames: owners) == .emailOnly
+            {
+                return CalendarAttendee(name: email, email: email)
+            }
+            return nil
         }
         return CalendarMatch(uid: event.eventIdentifier ?? "", title: title, attendees: attendees)
     }

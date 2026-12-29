@@ -62,6 +62,9 @@ if [[ -n $objects ]]; then
     xargs -0 nm -u < "$work/objects" > "$work/undefined"
     check_symbols "$objects"
 fi
+for guide in README.md ZOOM_SPEAKER_CUES.md; do
+    [[ -s "$app/Contents/Resources/meeting-followup/$guide" ]] || fail "Missing meeting guide $guide"
+done
 for file in recalld-followup.py recalld-recap.py; do
     script="$app/Contents/Resources/meeting-followup/$file"
     [[ -s $script ]] || fail "Missing $file"

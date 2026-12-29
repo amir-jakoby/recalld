@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-29
+
+Open a meeting link at the moment you wanted, then check who was speaking before you change a name.
+
+### Fixed
+
+- Recent results no longer replace the meeting you opened. The latest link wins, even when you open two links in quick succession. Playback stays paused.
+- Keep the exact timestamp when speakers overlap. A link can specify both a time and a transcript segment. If your chat app blocks the link, paste it into Recalld search and press Return.
+- Repeated Zoom highlights during one turn now count once. When the highlighted person changes within a turn, Recalld flags the handoff and withholds a name.
+
+### Added
+
+- Click a speaker label to listen to the selected segment, correct just that turn or rename the entire label. You can keep a correction within the meeting by disabling voice learning.
+- Review suggestions alongside people seen in the call, invitees and saved voices. The new `recalld speaker-cues` command lets a local companion check Zoom evidence against a specific transcript revision.
+
 ## [0.1.9] - 2026-12-28
 
 Recalld can tell your agent when a meeting starts, ends, or has a transcript ready. No transcript text appears in the event feed.

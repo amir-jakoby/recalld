@@ -414,7 +414,8 @@ struct CaptureCoordinatorTests {
                 == "Daily Standup - Google Meet")
     }
 
-    @Test func callContinuityGraceWindowAndPostCallDiarizationPreserveOneMeetingAndLearnVoiceprint() async throws {
+    @Test(arguments: [false, true])
+    func callContinuityAndVoiceLearningRequireSeparateZoomObservations(corroborated: Bool) async throws {
         let context = StubMeetingContext(
             snapshot: MeetingContextSnapshot(
                 title: "Architecture Sync", activeSpeaker: "Daniel Cohen", calendarUID: "cal-1",
@@ -425,6 +426,7 @@ struct CaptureCoordinatorTests {
                 centroids: [0: [1, 0, 0, 0]]))
         let test = try ReplaySession(
             diarizer: diarizer, meetingContext: context, meetingGraceWindow: .seconds(10))
+        await test.speech.setUtteranceDuration(1900)
         let capture = test.coordinator
         try await capture.start()
         try await eventually { await test.system.active }
@@ -437,11 +439,26 @@ struct CaptureCoordinatorTests {
         // Brief idle drop (e.g. AirPods / display audio switch while moving screens) must keep the SAME meeting_id.
         await test.meetings.send(.idle)
         await test.meetings.send(.input(510, bundle: "us.zoom.xos"))
-        await test.system.send(.samples(tone(.system, start: 0)))
-        await test.mic.send(.samples(tone(.mic, start: 100)))
+        await test.system.send(.samples(tone(.system, start: 0, ms: 2000)))
+        await test.mic.send(.samples(tone(.mic, start: 100, ms: 2000)))
         try await eventually { try test.count("SELECT count(*) FROM audio_segments WHERE status='open'") == 2 }
         #expect(await capture.status().meetingID == 1)
         #expect(try test.count("SELECT count(*) FROM meetings") == 1)
+
+        try await eventually {
+            try test.count("SELECT count(*) FROM meeting_speaker_hints WHERE source='zoom_ax'") == 1
+        }
+        if corroborated {
+            // A route change finalizes the first recording. A later poll is evidence for
+            // another remote turn, independent of the first poll and the invitation.
+            test.clock.advance(6000)
+            await test.system.send(.samples(tone(.system, start: 6000, rate: 44_100, ms: 2000)))
+            try await eventually {
+                try test.count("SELECT count(*) FROM audio_segments WHERE meeting_id=1 AND channel='system'") == 2
+                    && test.count(
+                        "SELECT count(DISTINCT observed_at_ms) FROM meeting_speaker_hints WHERE source='zoom_ax'") == 2
+            }
+        }
 
         // End the call cleanly (closing via pause + indexWhilePaused drains transcription + diarization).
         try await capture.setIndexWhilePaused(true)
@@ -449,14 +466,22 @@ struct CaptureCoordinatorTests {
         await capture.waitForIndexing()
 
         #expect(try test.count("SELECT count(*) FROM meetings WHERE id=1 AND diarization_status='done'") == 1)
-        #expect(
-            try test.count(
-                "SELECT count(*) FROM transcript_chunks WHERE meeting_id=1 AND channel='system' AND speaker_label='Daniel Cohen'"
-            ) == 1)
-        #expect(try test.count("SELECT count(*) FROM speakers WHERE display_name='Daniel Cohen'") == 1)
-        #expect(
-            try test.count("SELECT count(*) FROM meeting_speakers WHERE meeting_id=1 AND speaker_label='Daniel Cohen'")
-                == 1)
+        let labels = try await test.store.pool.read { db in
+            try String.fetchAll(
+                db, sql: "SELECT speaker_label FROM transcript_chunks WHERE meeting_id=1 AND channel='system'")
+        }
+        #expect(labels == (corroborated ? ["Daniel Cohen", "Daniel Cohen"] : ["Speaker 1"]))
+        if corroborated {
+            #expect(try test.count("SELECT count(*) FROM speakers WHERE display_name='Daniel Cohen'") == 1)
+            #expect(
+                try test.count(
+                    "SELECT count(*) FROM meeting_speakers WHERE meeting_id=1 AND speaker_label='Daniel Cohen'") == 1)
+        } else {
+            #expect(try test.count("SELECT count(*) FROM speakers") == 0)
+            #expect(
+                try test.count("SELECT count(*) FROM meeting_speakers WHERE meeting_id=1 AND speaker_label='Speaker 1'")
+                    == 1)
+        }
         // Post-call local brief and semantic vectors are also generated automatically once transcription drains.
         #expect(try test.count("SELECT count(*) FROM meetings WHERE id=1 AND brief_status='done'") == 1)
         #expect(try test.count("SELECT count(*) FROM meeting_briefs WHERE meeting_id=1") == 1)
@@ -511,6 +536,19 @@ struct CaptureCoordinatorTests {
         #expect(
             MacMeetingContextObserver.parseZoomGalleryParticipant(
                 from: "Jordan Lee, Computer audio unmuted, Video on", localUserLower: "jordan lee") == nil)
+        #expect(
+            MacMeetingContextObserver.parseZoomGalleryParticipant(
+                from: "\u{041E}tt\u{0435}r Notetaker, Computer audio muted, Video off", localUserLower: "jordan lee")
+                == nil)
+        #expect(
+            MacMeetingContextObserver.parseActiveSpeaker(
+                from: "Talking: Jordan Lee", localUserLower: "jordan lee") == nil)
+        #expect(
+            MacMeetingContextObserver.parseActiveSpeaker(
+                from: "\u{041E}tt\u{0435}r Notetaker is talking", localUserLower: "jordan lee") == nil)
+        #expect(
+            MacMeetingContextObserver.parseActiveSpeaker(
+                from: "Conference Room West is speaking") == nil)
     }
 
     @Test func backgroundMeetingPollerCapturesOpenMeetingAppWithoutActiveAudioMeeting() async throws {

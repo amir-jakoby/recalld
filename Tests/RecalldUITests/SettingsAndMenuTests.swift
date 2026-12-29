@@ -706,6 +706,236 @@ struct AuditLogTests {
         let meeting = try await archive.meeting(id: 1)
         #expect(meeting?.chunks.first(where: { $0.channel == "system" })?.speaker == "Daniel Cohen")
         #expect(meeting?.chunks.first(where: { $0.channel == "mic" })?.speaker == "me")
+
+        let corrected = try await archive.renameSpeaker(meetingID: 1, from: "Daniel Cohen", to: "Daniel COHEN")
+        #expect(corrected)
+        let savedNames = try await store.pool.read { db in
+            try String.fetchAll(db, sql: "SELECT display_name FROM speakers")
+        }
+        #expect(savedNames == ["Daniel Cohen"])
+    }
+
+    @Test func speakerSuggestionsSeparateSectionsUsePriorCentroidsAndRespectLearnVoiceOptOut() async throws {
+        let store = try scratchStore()
+        let voiceA: [Float] = [1, 0, 0, 0]
+        let voiceB: [Float] = [0, 1, 0, 0]
+        try await store.pool.write { db in
+            // Prior meeting #1: single unnamed Speaker 1 with sole clean in_call participant "Dana Levi".
+            try db.execute(
+                sql:
+                    "INSERT INTO meetings(id, started_at_ms, ended_at_ms, title, source_bundle_id) VALUES(1, 1000, 60000, 'Sync 1', 'us.zoom.xos')"
+            )
+            try db.execute(
+                sql:
+                    "INSERT INTO meeting_participants(meeting_id, display_name, email, invited, in_call) VALUES(1, 'Dana Levi', 'dana@example.com', 1, 1)"
+            )
+            try db.execute(
+                sql:
+                    "INSERT INTO meeting_speakers(meeting_id, speaker_label, embedding_blob) VALUES(1, 'Speaker 1', ?)",
+                arguments: [VoiceprintCodec.pack(voiceA)])
+
+            // Current meeting #2: Dana + a bot with mixed Cyrillic/Latin Notetaker + invited-only email + two clusters.
+            try db.execute(
+                sql:
+                    "INSERT INTO meetings(id, started_at_ms, ended_at_ms, title, source_bundle_id) VALUES(2, 100000, 400000, 'Sync 2', 'us.zoom.xos')"
+            )
+            try db.execute(
+                sql: """
+                    INSERT INTO meeting_participants(meeting_id, display_name, email, invited, in_call)
+                    VALUES(2, 'Dana Levi', 'dana@example.com', 1, 1),
+                          (2, 'noa@example.com', 'noa@example.com', 1, 0),
+                          (2, '\u{041E}tt\u{0435}r Notetaker', NULL, 0, 1)
+                    """)
+            try db.execute(
+                sql: """
+                    INSERT INTO transcript_chunks(meeting_id, audio_offset_ms, started_at_ms, ended_at_ms,
+                        published_seq, channel, speaker_label, language, engine, text)
+                    VALUES(2, 0, 100000, 145000, 1, 'system', 'Speaker 1', 'he', 'whisperkit_ivrit_turbo', 'אנחנו עוברים על הממצאים של השבוע האחרון'),
+                          (2, 50000, 150000, 162000, 2, 'system', 'Speaker 2', 'he', 'whisperkit_ivrit_turbo', 'כן תודה')
+                    """)
+            try db.execute(
+                sql: """
+                    INSERT INTO meeting_speakers(meeting_id, speaker_label, embedding_blob)
+                    VALUES(2, 'Speaker 1', ?), (2, 'Speaker 2', ?)
+                    """, arguments: [VoiceprintCodec.pack(voiceA), VoiceprintCodec.pack(voiceB)])
+        }
+
+        let archive = HUDArchive(store: store)
+        let sheet1 = await archive.speakerSuggestions(forMeeting: 2, label: "Speaker 1")
+        #expect(sheet1.suggested.first?.name == "Dana Levi")
+        #expect(sheet1.suggested.first?.source == .priorMeetingVoice)
+        #expect(sheet1.knownVoices.isEmpty)
+        #expect(sheet1.invitedOnly.map(\.name) == ["noa@example.com"])
+        #expect(sheet1.invitedOnly.first?.isEmailOnly == true)
+        #expect(sheet1.filteredNonHumanCount == 1)
+
+        // Transcript remains untouched until explicit confirmation!
+        let before = try await archive.meeting(id: 2)
+        #expect(before?.chunks.first?.speaker == "Speaker 1")
+
+        // Confirming with learnVoice: false renames transcript & persists manual hint without adding to `speakers`.
+        let learned = try await archive.renameSpeaker(
+            meetingID: 2, from: "Speaker 1", to: "Dana Levi", learnVoice: false)
+        #expect(!learned)
+        let (speakerCount, manualHintCount) = try await store.pool.read { db in
+            let s = try Int.fetchOne(db, sql: "SELECT count(*) FROM speakers") ?? -1
+            let h =
+                try Int.fetchOne(
+                    db, sql: "SELECT count(*) FROM meeting_speaker_hints WHERE meeting_id=2 AND source='manual'") ?? -1
+            return (s, h)
+        }
+        #expect(speakerCount == 0)
+        #expect(manualHintCount >= 1)
+        let after = try await archive.meeting(id: 2)
+        #expect(after?.chunks.first?.speaker == "Dana Levi")
+
+        // Verify opted-out Meeting #2 centroid was removed and does NOT leak into a future Meeting #3.
+        try await store.pool.write { db in
+            try db.execute(
+                sql:
+                    "INSERT INTO meetings(id, started_at_ms, ended_at_ms, title, source_bundle_id) VALUES(3, 500000, 700000, 'Sync 3', 'us.zoom.xos')"
+            )
+            try db.execute(
+                sql:
+                    "INSERT INTO meeting_participants(meeting_id, display_name, email, invited, in_call) VALUES(3, 'Dana Levi', 'dana@example.com', 1, 1), (3, 'Alex Rivera', 'alex@example.com', 1, 1)"
+            )
+            try db.execute(
+                sql: """
+                    INSERT INTO transcript_chunks(meeting_id, audio_offset_ms, started_at_ms, ended_at_ms,
+                        published_seq, channel, speaker_label, language, engine, text)
+                    VALUES(3, 0, 500000, 540000, 3, 'system', 'Speaker 1', 'he', 'whisperkit_ivrit_turbo', 'פגישה שלישית לבדיקת פרטיות')
+                    """)
+            try db.execute(
+                sql:
+                    "INSERT INTO meeting_speakers(meeting_id, speaker_label, embedding_blob) VALUES(3, 'Speaker 1', ?)",
+                arguments: [VoiceprintCodec.pack(voiceA)])
+        }
+        // Only Meeting #1's un-opted-out centroid exists; remove Meeting #1 to isolate Meeting #2's opt-out.
+        try await store.pool.write { db in
+            try db.execute(sql: "DELETE FROM meeting_speakers WHERE meeting_id = 1")
+        }
+        let sheet3 = await archive.speakerSuggestions(forMeeting: 3, label: "Speaker 1")
+        #expect(sheet3.suggested.isEmpty)
+
+        // Updating a manual whole-label correction replaces stale manual hints rather than keeping both.
+        _ = try await archive.renameSpeaker(meetingID: 2, from: "Dana Levi", to: "Noa Levi", learnVoice: false)
+        let manualNames = try await store.pool.read { db in
+            try String.fetchAll(
+                db,
+                sql: "SELECT DISTINCT speaker_name FROM meeting_speaker_hints WHERE meeting_id=2 AND source='manual'")
+        }
+        #expect(manualNames == ["Noa Levi"])
+    }
+
+    @Test func singleSegmentRenameUpdatesOnlySelectedChunkWithStaleGuardsAndNoVoiceLearning() async throws {
+        let store = try scratchStore()
+        let centroid: [Float] = [1, 0, 0, 0]
+        try await store.pool.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO meetings(id, started_at_ms, ended_at_ms, title, source_bundle_id,
+                        brief_status, transcript_state, transcript_revision)
+                    VALUES(10, 1000, 90000, 'Mixed Call', 'us.zoom.xos', 'done', 'ready', 1)
+                    """)
+            try db.execute(
+                sql: """
+                    INSERT INTO meeting_briefs(meeting_id, summary, engine, generated_at_ms, source_chunk_count)
+                    VALUES(10, 'old summary', 'extractive_bilingual', 90000, 3)
+                    """)
+            try db.execute(
+                sql: """
+                    INSERT INTO transcript_chunks(id, meeting_id, audio_offset_ms, started_at_ms, ended_at_ms,
+                        published_seq, channel, speaker_label, language, engine, text)
+                    VALUES(101, 10, 0, 1000, 20000, 1, 'system', 'Speaker 2', 'he', 'whisperkit_ivrit_turbo', 'דובר ראשון בקבוצה'),
+                          (102, 10, 25000, 25000, 45000, 2, 'system', 'Speaker 2', 'he', 'whisperkit_ivrit_turbo', 'דובר שני באותה קבוצה'),
+                          (103, 10, 50000, 50000, 70000, 3, 'system', 'Speaker 2', 'he', 'whisperkit_ivrit_turbo', 'חזרה לדובר הראשון'),
+                          (104, 10, 75000, 75000, 85000, 4, 'mic', 'me', 'en', 'whisperkit_en_turbo', 'Sounds good')
+                    """)
+            try db.execute(
+                sql:
+                    "INSERT INTO meeting_speakers(meeting_id, speaker_label, embedding_blob) VALUES(10, 'Speaker 2', ?)",
+                arguments: [VoiceprintCodec.pack(centroid)])
+        }
+
+        // Verify scope recommendation favors single segment on mixed/uncertain sheets and all-with-label on clean dominant sheets.
+        let mixedSheet = SpeakerSuggestionSheet(selectedLabel: "Speaker 2", hasCentroid: true, defaultLearnVoice: false)
+        #expect(RenameSpeakerScope.recommended(for: mixedSheet, currentLabel: "Speaker 2") == .thisSegment)
+        let cleanSheet = SpeakerSuggestionSheet(
+            selectedLabel: "Speaker 1",
+            metrics: SpeakerClusterMetrics(
+                label: "Speaker 1", chunkCount: 25, spanMS: 270_000, spanShare: 0.93,
+                shortChunkCount: 0, substantialChunkCount: 25, uniqueTextCount: 25,
+                repeatRatio: 0, isTinyCluster: false, isMostlyFragmentNoise: false,
+                representativeChunkIndex: 0, representativeChunkID: 1),
+            hasCentroid: true, defaultLearnVoice: true, remoteLabelCount: 1, namedHumanCount: 1)
+        #expect(RenameSpeakerScope.recommended(for: cleanSheet, currentLabel: "Speaker 1") == .allWithLabel)
+        #expect(RenameSpeakerScope.thisSegment.playbackIndex(turnIndex: 9, representative: 3) == 9)
+        #expect(RenameSpeakerScope.allWithLabel.playbackIndex(turnIndex: 9, representative: 3) == 3)
+
+        let archive = HUDArchive(store: store)
+        // Rename ONLY chunk 102 inside the mixed Speaker 2 group.
+        let updated = try await archive.renameSpeakerChunk(
+            meetingID: 10, chunkID: 102, expectedLabel: "Speaker 2", to: "Dana Levi")
+        #expect(updated)
+
+        let state = try await store.pool.read { db in
+            let labels = try Row.fetchAll(
+                db, sql: "SELECT id, speaker_label FROM transcript_chunks WHERE meeting_id=10 ORDER BY id"
+            ).map { ($0["id"] as Int64, $0["speaker_label"] as String) }
+            let vpCount = try Int.fetchOne(db, sql: "SELECT count(*) FROM speakers") ?? -1
+            let hintCount =
+                try Int.fetchOne(db, sql: "SELECT count(*) FROM meeting_speaker_hints WHERE meeting_id=10") ?? -1
+            let msLabels = try String.fetchAll(
+                db, sql: "SELECT speaker_label FROM meeting_speakers WHERE meeting_id=10")
+            let briefCount = try Int.fetchOne(db, sql: "SELECT count(*) FROM meeting_briefs WHERE meeting_id=10") ?? -1
+            let briefStatus = try String.fetchOne(db, sql: "SELECT brief_status FROM meetings WHERE id=10")
+            let rev = try Int64.fetchOne(db, sql: "SELECT transcript_revision FROM meetings WHERE id=10") ?? -1
+            return (labels, vpCount, hintCount, msLabels, briefCount, briefStatus, rev)
+        }
+        #expect(state.0.map(\.1) == ["Speaker 2", "Dana Levi", "Speaker 2", "me"])
+        #expect(state.1 == 0)
+        #expect(state.2 == 0)
+        #expect(state.3.isEmpty)
+        #expect(state.4 == 0)
+        #expect(state.5 == "pending")
+        #expect(state.6 == 2)
+
+        // Stale selection guard: same chunk with old expectedLabel must refuse without mutating.
+        let stale = try await archive.renameSpeakerChunk(
+            meetingID: 10, chunkID: 102, expectedLabel: "Speaker 2", to: "Alex Rivera")
+        #expect(!stale)
+        // Mic chunk and missing chunk ID also fail closed.
+        let micAttempt = try await archive.renameSpeakerChunk(
+            meetingID: 10, chunkID: 104, expectedLabel: "me", to: "Alex Rivera")
+        #expect(!micAttempt)
+        let missingAttempt = try await archive.renameSpeakerChunk(
+            meetingID: 10, chunkID: 9999, expectedLabel: "Speaker 2", to: "Alex Rivera")
+        #expect(!missingAttempt)
+
+        // A follow-up whole-label confirmation cannot enroll the original mixed voice.
+        let learnedFromSplit = try await archive.renameSpeaker(
+            meetingID: 10, from: "Speaker 2", to: "Alex Rivera", learnVoice: true)
+        #expect(!learnedFromSplit)
+        // An old popover may still refer to a cached voice with no remaining transcript rows.
+        try await store.pool.write { db in
+            try db.execute(
+                sql:
+                    "INSERT INTO meeting_speakers(meeting_id, speaker_label, embedding_blob) VALUES(10, 'Speaker 7', ?)",
+                arguments: [VoiceprintCodec.pack(centroid)])
+        }
+        let learnedFromStale = try await archive.renameSpeaker(
+            meetingID: 10, from: "Speaker 7", to: "Robin Dean", learnVoice: true)
+        #expect(!learnedFromStale)
+        try await store.pool.read { db in
+            let after = try String.fetchAll(
+                db, sql: "SELECT speaker_label FROM transcript_chunks WHERE meeting_id=10 ORDER BY id")
+            #expect(after == ["Alex Rivera", "Dana Levi", "Alex Rivera", "me"])
+            let voices = try Int.fetchOne(db, sql: "SELECT count(*) FROM speakers")
+            #expect(voices == 0)
+            let untouched = try String.fetchAll(
+                db, sql: "SELECT speaker_label FROM meeting_speakers WHERE meeting_id=10")
+            #expect(untouched == ["Speaker 7"])
+        }
     }
 
     @Test func closedMenuPermissionReportPreservesNonIconPermissionsWithoutEventKit() async throws {
