@@ -215,44 +215,64 @@ struct SpeechTests {
         }
         #expect(callsSilence.withLock { $0 } == 0)
         #expect(silencePlan.isEmpty)
+    }
 
-        // If the local synthetic timeline WAV fixtures are present, verify VAD + voiced extraction on all 10!
-        let manifestURL = URL(
-            filePath:
-                "/Users/amirjakoby/Documents/Codex/2026-12-27/lo-2/work/integrate/hc-review/timelines/manifest.json"
-        )
-        if FileManager.default.fileExists(atPath: manifestURL.path) {
-            struct Manifest: Decodable {
-                struct CaseInfo: Decodable {
-                    let baseline_vad_ms: [[Int]]
-                }
-                let cases: [String: CaseInfo]
-            }
-            let manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifestURL))
-            let wavDir = manifestURL.deletingLastPathComponent()
-            for (name, info) in manifest.cases {
-                let wavData = try Data(contentsOf: wavDir.appending(path: "\(name).wav"))
-                // Standard 44-byte PCM16 mono WAV header.
-                let pcmBytes = wavData.dropFirst(44)
-                let count = pcmBytes.count / 2
-                var wavSamples = [Float](repeating: 0, count: count)
-                pcmBytes.withUnsafeBytes { raw in
-                    for i in 0..<count {
-                        let s = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self))
-                        wavSamples[i] = Float(s) / 32768.0
+    @Test func syntheticSpeechTimelinesPreserveOffsetsAndVoicedDuration() {
+        // Run lengths in 20 ms frames from eight synthetic utterances. Each array
+        // alternates silence and speech, starting with silence. Keeping only the
+        // energy pattern makes the replay independent of WAV files and installed voices.
+        let heGreeting = [0, 23, 10, 27, 10]
+        let heIntro = [0, 20, 1, 37, 13, 96, 3, 18, 3, 31, 11]
+        let hePlan = [0, 34, 1, 45, 1, 28, 3, 1, 11, 61, 1, 63, 11]
+        let heClosing = [0, 66, 1, 61, 10, 78, 2, 16, 4, 1, 12]
+        let enGreeting = [1, 19, 11, 44, 10]
+        let enIntro = [0, 60, 12, 59, 1, 9, 1, 17, 1, 28, 4, 24, 17]
+        let enPlan = [0, 59, 2, 12, 4, 6, 2, 94, 1, 18, 15]
+        let enClosing = [0, 43, 2, 107, 1, 47, 11]
+        typealias Event = (startMS: Int, runs: [Int])
+        let he: [Event] = [(12_000, heIntro), (23_000, hePlan), (34_000, heClosing), (46_000, hePlan)]
+        let en: [Event] = [(12_000, enIntro), (23_000, enPlan), (34_000, enClosing), (46_000, enPlan)]
+        let body = [11_800, 22_800, 33_800, 45_800]
+
+        func check(_ name: String, _ events: [Event], starts: [Int], confident: Bool) {
+            let perMS = VADChunker.rate / 1_000
+            var samples = [Float](repeating: 0, count: 60_000 * perMS)
+            var voicedMS = 0
+            for event in events {
+                var cursor = event.startMS
+                for (index, frames) in event.runs.enumerated() {
+                    let duration = frames * 20
+                    if index % 2 == 1 {
+                        for i in (cursor * perMS)..<((cursor + duration) * perMS) { samples[i] = 0.1 }
+                        voicedMS += duration
                     }
-                }
-                let gotRanges = VADChunker().ranges(in: wavSamples)
-                #expect(gotRanges.count == info.baseline_vad_ms.count, "case=\(name)")
-                let det = SpeechLanguageDetector.detectionWindow(in: wavSamples, ranges: gotRanges)
-                if name == "silence" {
-                    #expect(det.samples.isEmpty && det.voicedDurationMS == 0)
-                } else if name.hasSuffix("_only_tail") {
-                    #expect(det.voicedDurationMS < SpeechLanguageDetector.minConfidentVoicedMS, "case=\(name)")
-                } else {
-                    #expect(det.voicedDurationMS >= SpeechLanguageDetector.minConfidentVoicedMS, "case=\(name)")
+                    cursor += duration
                 }
             }
+            let ranges = VADChunker().ranges(in: samples)
+            let expected = starts.map { ($0 * perMS)..<(min($0 + 10_000, 60_000) * perMS) }
+            #expect(ranges == expected, "timeline \(name)")
+            let window = SpeechLanguageDetector.detectionWindow(in: samples, ranges: ranges)
+            #expect(window.voicedDurationMS == voicedMS, "timeline \(name)")
+            #expect(window.samples.isEmpty == events.isEmpty, "timeline \(name)")
+            #expect(
+                (window.voicedDurationMS >= SpeechLanguageDetector.minConfidentVoicedMS) == confident,
+                "timeline \(name)")
         }
+
+        for (language, events) in [("he", he), ("en", en)] {
+            check("he greeting, \(language)", [(400, heGreeting)] + events, starts: [200] + body, confident: true)
+            check("en greeting, \(language)", [(400, enGreeting)] + events, starts: [220] + body, confident: true)
+        }
+        check(
+            "english open, hebrew body", [(400, enIntro), (12_000, enPlan)] + he.dropFirst(),
+            starts: [200] + body, confident: true)
+        check("he tail", [(56_500, heGreeting)], starts: [56_300], confident: false)
+        check("en tail", [(56_500, enGreeting)], starts: [56_320], confident: false)
+        check("silence", [], starts: [], confident: false)
+        check(
+            "mic", [(400, heIntro), (23_000, hePlan), (46_000, heClosing)], starts: [200, 22_800, 45_800],
+            confident: true)
+        check("system", [(12_000, enIntro), (34_000, enPlan)], starts: [11_800, 33_800], confident: true)
     }
 }
