@@ -345,7 +345,9 @@ enum HUDTheme {
     static func selectionSpan(_ range: ClosedRange<Int64>) -> String {
         let start = Date(timeIntervalSince1970: Double(range.lowerBound) / 1000)
         let end = Date(timeIntervalSince1970: Double(range.upperBound) / 1000)
-        if Calendar.autoupdatingCurrent.isDate(start, inSameDayAs: end) {
+        if range.lowerBound / 1000 != range.upperBound / 1000,
+            Calendar.autoupdatingCurrent.isDate(start, inSameDayAs: end)
+        {
             return "\(clock.string(from: start)) – \(clock.string(from: end))"
         }
         return TimeRangeFilter.compactSpanLabel(

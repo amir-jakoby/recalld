@@ -201,7 +201,13 @@ public enum TimeRangeFilter: Sendable, Equatable {
         let clock = DateFormatter()
         clock.calendar = calendar
         clock.timeZone = calendar.timeZone
-        clock.dateFormat = "HH:mm"
+        if startMS / 1000 == endMS / 1000 {
+            clock.dateFormat = "HH:mm:ss.SSS"
+        } else if end.timeIntervalSince(start) < 60 {
+            clock.dateFormat = "HH:mm:ss"
+        } else {
+            clock.dateFormat = "HH:mm"
+        }
         let day = DateFormatter()
         day.calendar = calendar
         day.timeZone = calendar.timeZone
@@ -221,12 +227,16 @@ public enum TimeRangeFilter: Sendable, Equatable {
         formatter.calendar = calendar
         formatter.timeZone = calendar.timeZone
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        formatter.dateFormat = ms.isMultiple(of: 1000) ? "yyyy-MM-dd HH:mm:ss" : "yyyy-MM-dd HH:mm:ss.SSS"
         return formatter.string(from: Date(timeIntervalSince1970: Double(ms) / 1000))
     }
 
     /// Compact human duration (`45s`, `30m`, `1h 30m`, `2d 4h`).
     public static func formatDuration(_ durationMS: Int64) -> String {
+        if durationMS > 0, durationMS < 1000 { return "\(durationMS) ms" }
+        if durationMS > 0, durationMS < 10_000, !durationMS.isMultiple(of: 1000) {
+            return String(format: "%.3fs", Double(durationMS) / 1000)
+        }
         let sec = max(0, durationMS / 1000)
         if sec < 60 { return "\(sec)s" }
         if sec < 3600 {
@@ -373,7 +383,15 @@ public enum TimeInputParser {
         formatter.calendar = calendar
         formatter.timeZone = calendar.timeZone
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.defaultDate = nowDate
+        // Omitted seconds and milliseconds must never come from the current clock.
+        formatter.defaultDate = calendar.startOfDay(for: nowDate)
+        if let dot = trimmed.lastIndex(of: ".") {
+            let fraction = trimmed[trimmed.index(after: dot)...]
+            guard (1...3).contains(fraction.count), fraction.utf8.allSatisfy({ (48...57).contains($0) })
+            else { return nil }
+            formatter.dateFormat = trimmed.contains("T") ? "yyyy-MM-dd'T'HH:mm:ss.SSS" : "yyyy-MM-dd HH:mm:ss.SSS"
+            return formatter.date(from: trimmed).map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) }
+        }
         for fmt in explicitFormats {
             formatter.dateFormat = fmt
             if let parsed = formatter.date(from: trimmed) {

@@ -346,14 +346,7 @@ final class RailRangeBannerView: NSView {
         if case .custom = filter {
             deleteButton.isHidden = deleteButton.onClick == nil
             titleLabel.stringValue = HUDTheme.selectionSpan(bounds)
-            let duration = bounds.upperBound - bounds.lowerBound
-            if duration < 1000 {
-                spanLabel.stringValue = "\(duration) ms"
-            } else if duration < 10_000, duration % 1000 != 0 {
-                spanLabel.stringValue = String(format: "%.2fs", Double(duration) / 1000)
-            } else {
-                spanLabel.stringValue = TimeRangeFilter.formatDuration(duration)
-            }
+            spanLabel.stringValue = TimeRangeFilter.formatDuration(bounds.upperBound - bounds.lowerBound)
         } else {
             deleteButton.isHidden = true
             titleLabel.stringValue = filter.presetTitle
@@ -998,14 +991,21 @@ final class TimeNavigationView: NSView, NSTextFieldDelegate {
     }
 
     private func commitAbsoluteRange() {
-        if let parsedFrom = TimeInputParser.parse(fromField.stringValue, nowMS: nowMS) {
-            draftStartMS = min(nowMS, parsedFrom)
+        func endpoint(_ text: String, draft: Int64) -> Int64? {
+            // Preserve the original instant even during a repeated local hour.
+            if text == TimeRangeFilter.formatISO(draft) { return draft }
+            return TimeInputParser.parse(text, nowMS: nowMS)
         }
-        if let parsedTo = TimeInputParser.parse(toField.stringValue, nowMS: nowMS) {
-            draftEndMS = min(nowMS, parsedTo)
+        guard let start = endpoint(fromField.stringValue, draft: draftStartMS),
+            let end = endpoint(toField.stringValue, draft: draftEndMS)
+        else {
+            summaryTask?.cancel()
+            rangeStatsLabel.textColor = HUDTheme.warning
+            rangeStatsLabel.stringValue = "Check both timestamps before applying."
+            return
         }
-        let lo = min(nowMS, min(draftStartMS, draftEndMS))
-        let hi = min(nowMS, max(draftStartMS, draftEndMS))
+        let lo = min(nowMS, min(start, end))
+        let hi = min(nowMS, max(start, end))
         onSelectRange?(.custom(startMS: lo, endMS: hi))
     }
 

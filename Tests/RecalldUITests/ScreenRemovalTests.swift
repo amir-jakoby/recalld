@@ -13,6 +13,65 @@ struct ScreenRemovalTests {
     private let start: Int64 = 1_750_000_000_000
     private var interval: Range<Int64> { (start + 1000)..<(start + 2000) }
 
+    @MainActor @Test func reviewingAShortRangePreservesTheExactFramesAndRejectsInvalidEdits() throws {
+        _ = NSApplication.shared
+        let picker = TimeNavigationView(frame: .zero)
+        let first = start + 2600
+        let last = start + 4450
+        let timeRange = TimeRangeFilter.custom(startMS: first, endMS: last)
+        var applied: [TimeRangeFilter] = []
+        picker.onSelectRange = { applied.append($0) }
+        picker.configure(
+            mode: .range, activeRange: timeRange, activeBounds: first...last,
+            playheadMS: first, nowMS: start + 10_000, archiveBounds: nil)
+        picker.applyRangeBtn.performClick(nil)
+        #expect(applied == [timeRange])
+        func field(_ view: NSView, _ label: String) -> NSTextField? {
+            if let value = view as? NSTextField, value.accessibilityLabel() == label { return value }
+            for child in view.subviews {
+                if let match = field(child, label) { return match }
+            }
+            return nil
+        }
+        let from = try #require(field(picker, "Range start time"))
+        let to = try #require(field(picker, "Range end time"))
+        #expect(from.stringValue.hasSuffix(".600"))
+        #expect(to.stringValue.hasSuffix(".450"))
+        from.stringValue = ""
+        picker.commitActiveMode()
+        #expect(applied.count == 1)
+        from.stringValue = TimeRangeFilter.formatISO(last - 237)
+        picker.commitActiveMode()
+        #expect(applied == [timeRange, .custom(startMS: last - 237, endMS: last)])
+    }
+
+    @Test func shortSelectionLabelsDistinguishBothEnds() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let first: Int64 = 1_735_689_600_000
+        func label(_ a: Int64, _ b: Int64) -> String {
+            TimeRangeFilter.custom(startMS: first + a, endMS: first + b).shortLabel(nowMS: first, calendar: cal)
+        }
+        #expect(label(4450, 2600) == "00:00:02–00:00:04")
+        #expect(label(59_999, 60_001) == "00:00:59–00:01:00")
+        #expect(label(4213, 4450) == "00:00:04.213–00:00:04.450")
+        #expect(TimeRangeFilter.formatDuration(237) == "237 ms")
+        #expect(TimeRangeFilter.formatDuration(1850) == "1.850s")
+        #expect(label(0, 60_000) == "00:00–00:01")
+        // DateFormatter.defaultDate used to supply the current second and fraction.
+        let now = first + 42_817
+        func parsed(_ text: String) -> Int64? {
+            TimeInputParser.parse(text, nowMS: now, calendar: cal)
+        }
+        #expect(parsed("2025-01-01 00:00") == first)
+        #expect(parsed("2025-01-01 00:00:02") == first + 2000)
+        #expect(parsed("2025-01-01 00:00:02.213") == first + 2213)
+        #expect(parsed("2025-01-01 00:00:02.4321") == nil)
+        for offset: Int64 in [0, 1, 213, 450, 999] {
+            #expect(parsed(TimeRangeFilter.formatISO(first + offset, calendar: cal)) == first + offset)
+        }
+    }
+
     @MainActor @Test func shiftDragAndReviewRequireAnExplicitUnchangedConfirmation() async throws {
         _ = NSApplication.shared
         let store = try await fixture()
