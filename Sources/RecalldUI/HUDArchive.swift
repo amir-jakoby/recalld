@@ -60,6 +60,8 @@ public protocol HUDDataSource: Sendable {
         -> Bool
     /// Runs on-demand bilingual OCR on a displayed or cropped image using a cached local pipeline.
     func recognizeLiveImage(_ image: CGImage) async -> [FrameText]
+    /// Read a high-resolution region with one reader so the viewer can show results as they arrive.
+    func recognizeTextDetail(_ image: CGImage, source: TextSource) async -> [FrameText]
     /// Releases any cached on-demand OCR pipeline resources when the HUD hides.
     func releaseLiveOCR() async
 }
@@ -93,6 +95,9 @@ public extension HUDDataSource {
         false
     }
     func recognizeLiveImage(_ image: CGImage) async -> [FrameText] { [] }
+    func recognizeTextDetail(_ image: CGImage, source: TextSource) async -> [FrameText] {
+        source == .visionOCR ? await recognizeLiveImage(image) : []
+    }
     func releaseLiveOCR() async {}
 }
 
@@ -117,6 +122,18 @@ private actor HUDLiveOCRCache {
             return [FrameText(source: vis.source, body: vis.text, lines: vis.lines)]
         }
         return []
+    }
+
+    func detail(_ image: CGImage, source: TextSource) async -> [FrameText] {
+        if source == .paddleOCRHe {
+            guard LocalModels(paths: paths).rivokReady, !Task.isCancelled else { return [] }
+            return await recognize(image).filter { $0.source == .paddleOCRHe }
+        }
+        guard source == .visionOCR else { return [] }
+        guard let latin = try? await vision.selectionWords(image) else {
+            return Task.isCancelled ? [] : await recognize(image)
+        }
+        return [FrameText(source: latin.source, body: latin.text, lines: latin.lines)]
     }
 
     func release() { pipeline = nil }
@@ -149,6 +166,10 @@ public struct HUDArchive: HUDDataSource {
 
     public func recognizeLiveImage(_ image: CGImage) async -> [FrameText] {
         await liveOCR.recognize(image)
+    }
+
+    public func recognizeTextDetail(_ image: CGImage, source: TextSource) async -> [FrameText] {
+        await liveOCR.detail(image, source: source)
     }
 
     public func releaseLiveOCR() async {

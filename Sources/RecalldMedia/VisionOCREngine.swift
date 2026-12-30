@@ -100,6 +100,38 @@ public struct VisionOCREngine: Sendable {
         try await recognizeWithCoverage(image).observation
     }
 
+    /// A paused screenshot needs the actual word boundaries. The fast recognizer
+    /// localizes glyphs in dense terminal rows that the full-page pass may skip.
+    /// This path is independent of live capture and video indexing.
+    package func selectionWords(_ image: CGImage) async throws -> Observation {
+        var request = RecognizeTextRequest()
+        request.recognitionLevel = .fast
+        request.minimumTextHeightFraction = 0.002
+        request.recognitionLanguages = [Locale.Language(identifier: "en-US")]
+        request.usesLanguageCorrection = false
+        // Slightly enlarge small compressed glyphs. Bound both dimensions for
+        // unusually large or portrait displays, processing one region at a time.
+        let width = max(1, min(image.width * 5 / 4, 3840, 2304 * image.width / max(1, image.height)))
+        let input = width == image.width ? image : try StillStore.resized(image, width: width, interpolation: .high)
+        let items = try await request.perform(on: input)
+        try Task.checkCancellation()
+        var words: [(String, CGRect)] = []
+        for item in items {
+            guard let line = item.topCandidates(1).first else { continue }
+            let start = words.count
+            for word in line.string.split(whereSeparator: \.isWhitespace) {
+                guard let rect = line.boundingBox(for: word.startIndex..<word.endIndex)?.boundingBox else {
+                    // Keep the whole line if Vision cannot locate every token.
+                    words.removeSubrange(start...)
+                    words.append((line.string, item.boundingBox.verticallyFlipped().cgRect))
+                    break
+                }
+                words.append((String(word), rect.verticallyFlipped().cgRect))
+            }
+        }
+        return .lines(words, source: .visionOCR)
+    }
+
     func recognizeWithCoverage(_ image: CGImage, maxWidth: Int = defaultMaxWidth) async throws -> (
         observation: Observation, latinRegions: [CGRect], latinWords: [CGRect], strictASCII: [CGRect]
     ) {

@@ -60,7 +60,7 @@ This document defines the user experience (`C2`, `C4`, `C11`) and developer/agen
 - **Never show the wrong frame:** While scrubbing fast, show the nearest dimmed 480-px JPEG thumbnail from `media/thumbs.db` (0.8 ms decode) or cached quarter-res GOP texture. Once movement settles, decode the exact full-resolution frame via `VTDecompressionSession` (async prefix decode with `_DoNotOutputFrame`, bounded GOP cache + prefetch of the adjacent GOP). Never present an approximate frame as if it were the exact match.
 - **Two-layer text selection:**
   1. **Instant layer (Phase 1):** Stored `RCL1` line boxes draw hit highlights immediately with zero view-time OCR; `⌘C` copies stored verbatim text (preferring AX-lite over OCR when available).
-  2. **Native Live Text layer (Phase 2):** After ~150 ms of settle, `VisionKit` `ImageAnalyzer.analyze(CVPixelBuffer)` attaches `ImageAnalysisOverlayView` for native drag-selection, Look Up, and data detectors. Stored `RCL1` geometry remains authoritative for search hit highlighting.
+  2. **Text selection in the viewer** uses the word locations on the screenshot and Core Text to map the pointer to a character. The native text pane also supports selection and copy. On a paused, high-resolution frame, zoom or pan to read the visible regions, or open **Select text** to read the full image. Recalld reads up to six overlapping regions after the gesture settles. You can select English words while the local Hebrew reader loads. Changing frames cancels pending work. New text waits until the current selection clears. The extra locations stay in memory. Background capture, indexing and stored search results are unchanged.
 
 ### 1.5 Performance Latency Targets (Measured Acceptance Gates)
 

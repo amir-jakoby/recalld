@@ -210,6 +210,12 @@ public final class HistoricalFrameView: NSView {
     public var hasLiveTextSelection: Bool { selectedLiveText != nil }
     public var isZoomed: Bool { zoomScale > 1.001 }
 
+    var visibleImagePixels: CGRect? {
+        guard isZoomed, let displayedImage else { return nil }
+        let size = CGSize(width: displayedImage.width, height: displayedImage.height)
+        return FrameGeometry.cropRegion(selection: bounds, in: fittedRect, imageSize: size)?.pixels
+    }
+
     private static let pictureRadius: CGFloat = 6
     private static let lineRadius: CGFloat = 5
 
@@ -231,6 +237,7 @@ public final class HistoricalFrameView: NSView {
     private let outline = CAShapeLayer()
     private var pixelSize = CGSize.zero
     private var displayedImage: CGImage?
+    private var displayedFrameID: Int64?
     private var currentGeometry: FrameText?
     private var liveEngine = LiveTextEngine(geometry: nil)
     private var liveSelectionPool: [CALayer] = []
@@ -343,18 +350,25 @@ public final class HistoricalFrameView: NSView {
 
     public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    public func show(image: CGImage?, pixelSize: CGSize, fidelity: FrameFidelity, note: String?) {
+    public func show(image: CGImage?, pixelSize: CGSize, fidelity: FrameFidelity, note: String?, frameID: Int64? = nil)
+    {
         let size =
             pixelSize.width > 0 && pixelSize.height > 0
             ? pixelSize : image.map { CGSize(width: $0.width, height: $0.height) }
         transaction {
+            // The same frame can be redrawn or upgraded from preview to full resolution mid-drag.
+            let sameFrame = frameID.map { $0 == displayedFrameID } ?? (displayedImage === image)
+            if !sameFrame || image == nil || fidelity == .approximate {
+                dragMode = .none
+                cropLayer.isHidden = true
+                clearLiveSelection()
+            }
+            displayedFrameID = frameID
             displayedImage = image
             imageLayer.contents = image
             self.pixelSize = size ?? .zero
             self.fidelity = fidelity
             self.note = note
-            cropLayer.isHidden = true
-            dragMode = .none
             relayout()
         }
     }
@@ -375,6 +389,7 @@ public final class HistoricalFrameView: NSView {
     }
 
     public func clearLiveSelection(notify: Bool = true) {
+        if case .liveText = dragMode { dragMode = .none }
         guard liveSelection != nil else { return }
         liveSelection = nil
         transaction { layoutLiveSelection() }
@@ -462,6 +477,7 @@ public final class HistoricalFrameView: NSView {
             let dy = event.hasPreciseScrollingDeltas ? -event.scrollingDeltaY : -event.scrollingDeltaY * 14
             panOffset = CGPoint(x: panOffset.x + dx, y: panOffset.y + dy)
             transaction { relayout() }
+            onZoomChange?(zoomScale)
             return true
         }
         return false
@@ -805,6 +821,7 @@ public final class HistoricalFrameView: NSView {
             }
         case .pan:
             updateCursor(at: point)
+            onZoomChange?(zoomScale)
         case .crop(let origin):
             if let image = displayedImage {
                 let rect = CGRect(

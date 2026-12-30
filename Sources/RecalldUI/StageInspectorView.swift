@@ -10,6 +10,7 @@ final class StageInspectorView: NSView {
     var onSelectMoment: ((MeetingVisualMoment) -> Void)?
     var onSelectPerson: ((String) -> Void)?
     var onCopySelection: ((String) -> Void)?
+    var onTextSelectionChange: ((Bool) -> Void)?
     var onCopyAllText: (() -> Void)?
 
     private var meeting: MeetingDetail?
@@ -34,7 +35,16 @@ final class StageInspectorView: NSView {
 
     /// True when the selectable text view currently holds a non-empty user highlight.
     var hasTextSelection: Bool {
-        !textScroll.isHidden && selectableTextView.selectedRange().length > 0
+        !isHidden && !textScroll.isHidden && selectableTextView.selectedRange().length > 0
+    }
+
+    var textHasFocus: Bool {
+        !isHidden && !textScroll.isHidden && window?.firstResponder === selectableTextView
+    }
+
+    func clearTextSelection() {
+        let range = selectableTextView.selectedRange()
+        if range.length > 0 { selectableTextView.setSelectedRange(NSRange(location: range.location, length: 0)) }
     }
 
     /// True when an active search query matched lines on the currently displayed frame.
@@ -96,8 +106,10 @@ final class StageInspectorView: NSView {
         selectableTextView.textContainer?.widthTracksTextView = true
         selectableTextView.textContainer?.lineFragmentPadding = 2
         selectableTextView.onSelectionChanged = { [weak self] hasSel in
-            self?.copySelectedBtn.isHidden = !hasSel
-            self?.needsLayout = true
+            guard let self else { return }
+            self.copySelectedBtn.isHidden = !hasSel
+            self.onTextSelectionChange?(hasSel)
+            self.needsLayout = true
         }
         selectableTextView.onCopyText = { [weak self] selected in
             self?.onCopySelection?(selected)
@@ -132,6 +144,7 @@ final class StageInspectorView: NSView {
         captureOff: String? = nil, visualSource: HUDMeetingVisualSource = .myScreen,
         showTextDrawer: Bool = false, query: String = "", mode: SearchMode = .substring
     ) {
+        if !showTextDrawer || self.activeFrameID != activeFrameID { clearTextSelection() }
         self.meeting = meeting
         self.context = context
         self.activeFrameID = activeFrameID
@@ -278,12 +291,23 @@ final class StageInspectorView: NSView {
 final class SelectableBilingualTextView: NSTextView {
     var onSelectionChanged: ((Bool) -> Void)?
     var onCopyText: ((String) -> Void)?
+    private(set) var isTrackingSelection = false
 
-    override func setSelectedRange(
-        _ charRange: NSRange, affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func setSelectedRanges(
+        _ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool
     ) {
-        super.setSelectedRange(charRange, affinity: affinity, stillSelecting: stillSelectingFlag)
-        onSelectionChanged?(charRange.length > 0)
+        let hadSelection = selectedRange().length > 0
+        let wasTracking = isTrackingSelection
+        isTrackingSelection = stillSelectingFlag
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
+        let hasSelection = selectedRange().length > 0
+        // An empty range between mouse-down and the next drag is not a chance
+        // to replace text under the pointer with a just-finished OCR result.
+        if hadSelection != hasSelection || (wasTracking && !isTrackingSelection && !hasSelection) {
+            onSelectionChanged?(hasSelection)
+        }
     }
 
     override func copy(_ sender: Any?) {

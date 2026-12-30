@@ -131,7 +131,11 @@ public final class HUDViewModel {
 
     public private(set) var moments: [Moment] = []
     public private(set) var momentIndex: Int?
-    public private(set) var currentMoment: Moment?
+    public private(set) var currentMoment: Moment? {
+        didSet {
+            if currentMoment?.id != oldValue?.id { resetScreenText(viewport: textDetail.viewport) }
+        }
+    }
     public private(set) var display: FrameDisplay?
     public private(set) var context: FrameContext?
     public private(set) var companionMoment: Moment?
@@ -206,6 +210,8 @@ public final class HUDViewModel {
     var screenPlayTask: Task<Void, Never>?
     var screenPlayProbeTask: Task<Void, Never>?
     var liveOCRTask: Task<Void, Never>?
+    private var textDetail = ScreenTextDetail()
+    var isSelectingScreenText: () -> Bool = { false }
     var companionTask: Task<Void, Never>?
     var rangeSummaryTask: Task<Void, Never>?
 
@@ -272,8 +278,7 @@ public final class HUDViewModel {
         skim(to: nil)
         engine.cancel()
         stopScreenPlayback()
-        liveOCRTask?.cancel()
-        liveOCRTask = nil
+        resetScreenText()
         Task { [data] in await data.releaseLiveOCR() }
         closeMeeting()
         toastTask?.cancel()
@@ -701,14 +706,14 @@ public final class HUDViewModel {
     }
 
     public func toggleTextInspector() {
-        showTextInspector.toggle()
-        notify(.layout)
+        setTextInspector(!showTextInspector)
     }
 
     public func setTextInspector(_ visible: Bool) {
         guard visible != showTextInspector else { return }
         showTextInspector = visible
         notify(.layout)
+        inspectViewport(textDetail.viewport)
     }
 
     private func runSearch() {
@@ -1096,7 +1101,9 @@ public final class HUDViewModel {
     private func loadContext(_ id: Int64) {
         if let cached = contexts[id] {
             context = cached
-            return refreshOverlay()
+            refreshOverlay()
+            maybeRunOnDemandLiveOCR()
+            return
         }
         context = nil
         refreshOverlay()
@@ -1119,6 +1126,77 @@ public final class HUDViewModel {
         }
     }
 
+    private func resetScreenText(viewport: CGRect? = nil) {
+        liveOCRTask?.cancel()
+        liveOCRTask = nil
+        textDetail = ScreenTextDetail(viewport: viewport)
+    }
+
+    /// Keep inspecting while the drawer or zoom stays open across manual frame steps.
+    func inspectViewport(_ viewport: CGRect?) {
+        textDetail.viewport = viewport
+        if showTextInspector || viewport != nil {
+            maybeRunOnDemandLiveOCR()
+        } else if !textDetail.inFlight.isEmpty {
+            liveOCRTask?.cancel()
+            textDetail.inFlight = []
+        }
+    }
+
+    private func readSmallText(_ crops: [CGRect], image: CGImage, context: FrameContext) {
+        let remaining = crops.filter { !textDetail.completed.contains($0) }
+        guard remaining != textDetail.inFlight else { return }
+        liveOCRTask?.cancel()
+        textDetail.inFlight = remaining
+        guard !remaining.isEmpty else { return }
+        liveOCRTask = Task { [weak self, data] in
+            do { try await Task.sleep(for: .milliseconds(260)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            defer { if !Task.isCancelled { self.textDetail.inFlight = [] } }
+            let hebrew = ScreenTextDetail.hebrewRegions(in: context)
+            // Locate words across the entire viewport before loading the second
+            // model. Bound the work by region count so a cold start can't drop rows.
+            for source in [TextSource.visionOCR, .paddleOCRHe] {
+                var observations: [Observation] = []
+                for crop in remaining {
+                    guard self.canInspect(context.frameID) else { return }
+                    let region = CGRect(
+                        x: crop.minX / CGFloat(image.width), y: crop.minY / CGFloat(image.height),
+                        width: crop.width / CGFloat(image.width), height: crop.height / CGFloat(image.height))
+                    if source == .paddleOCRHe && !hebrew.contains(where: { $0.intersects(region) }) { continue }
+                    guard let tile = image.cropping(to: crop) else { continue }
+                    let texts = await data.recognizeTextDetail(tile, source: source)
+                    guard self.canInspect(context.frameID) else { return }
+                    for text in texts where !text.lines.isEmpty {
+                        let local = Observation(text.source, text.body, lines: text.lines)
+                        observations.append(.mergingROI(local, roiRect: region, into: nil))
+                    }
+                }
+                guard !observations.isEmpty, let latest = self.textDetail.pending ?? self.context else { continue }
+                let updated = await ScreenTextDetail.adding(observations, to: latest)
+                guard self.canInspect(context.frameID) else { return }
+                self.textDetail.pending = updated
+                self.applyPendingScreenText()
+            }
+            if self.canInspect(context.frameID) { self.textDetail.completed.formUnion(remaining) }
+        }
+    }
+
+    private func canInspect(_ id: Int64) -> Bool {
+        !Task.isCancelled && !isScreenPlaying && playback?.isPlaying != true && currentMoment?.id == id
+            && context?.frameID == id && display?.frameID == id && display?.fidelity == .exact
+    }
+
+    func applyPendingScreenText() {
+        guard let ready = textDetail.pending, canInspect(ready.frameID), !isSelectingScreenText() else { return }
+        textDetail.pending = nil
+        guard context != ready else { return }
+        context = ready
+        remember(ready)
+        refreshOverlay()
+        notify(.context)
+    }
+
     /// If the user is viewing a live/unindexed exact frame (e.g. captured 1s ago before
     /// `ArchiveIndexer` ran), automatically run a fast background bilingual OCR pass via the data
     /// source's cached OCR seam so Preview-style Live Text selection works immediately.
@@ -1127,9 +1205,18 @@ public final class HUDViewModel {
             let current = currentMoment,
             let shown = display, shown.frameID == current.id, shown.fidelity == .exact,
             let image = shown.image,
-            let ctx = context, ctx.frameID == current.id,
-            ctx.geometry == nil
+            let ctx = context, ctx.frameID == current.id
         else { return }
+        if showTextInspector || textDetail.viewport != nil, playback?.isPlaying != true {
+            let crops = ScreenTextDetail.crops(
+                size: CGSize(width: image.width, height: image.height),
+                viewport: showTextInspector ? nil : textDetail.viewport)
+            if !crops.isEmpty {
+                readSmallText(crops, image: image, context: ctx)
+                return
+            }
+        }
+        guard ctx.geometry == nil else { return }
         let frameID = current.id
         liveOCRTask?.cancel()
         liveOCRTask = Task { [weak self, data] in
@@ -1140,17 +1227,17 @@ public final class HUDViewModel {
             guard !Task.isCancelled, self.currentMoment?.id == frameID, !extraTexts.isEmpty,
                 let latestCtx = self.context, latestCtx.frameID == frameID, latestCtx.geometry == nil
             else { return }
+            // Older entries may have the OCR string but no character locations. Keep
+            // that original body and allow the located reading to supply geometry.
             let existing = Set(latestCtx.texts.map(\.source))
-            let mergedTexts = latestCtx.texts + extraTexts.filter { !existing.contains($0.source) }
+            let mergedTexts = latestCtx.texts + extraTexts.filter { !$0.lines.isEmpty || !existing.contains($0.source) }
             let enriched = FrameContext(
                 frameID: latestCtx.frameID, timeMS: latestCtx.timeMS, appName: latestCtx.appName,
                 bundleID: latestCtx.bundleID, title: latestCtx.title, url: latestCtx.url,
                 filePath: latestCtx.filePath, pixelWidth: latestCtx.pixelWidth, pixelHeight: latestCtx.pixelHeight,
                 texts: mergedTexts)
-            self.context = enriched
-            self.remember(enriched)
-            self.refreshOverlay()
-            self.notify([.context, .frame])
+            self.textDetail.pending = enriched
+            self.applyPendingScreenText()
         }
     }
 
