@@ -200,6 +200,7 @@ public final class HUDViewModel {
     private var wanted: (anchor: MomentAnchor, direction: Int, ticket: UInt64)?
     private var contexts: [Int64: FrameContext] = [:]
     private var contextOrder: [Int64] = []
+    private var inspectedCrops: [Int64: Set<CGRect>] = [:]
     private var timelineWanted: ClosedRange<Int64>?
     private var timelineStale = false
     private var following = true
@@ -255,6 +256,7 @@ public final class HUDViewModel {
         timelineStale = true
         contexts.removeAll()
         contextOrder.removeAll()
+        inspectedCrops.removeAll()
         showLiveEdge()
         runSearch()
         notify(.all)
@@ -1173,6 +1175,9 @@ public final class HUDViewModel {
         liveOCRTask?.cancel()
         liveOCRTask = nil
         textDetail = ScreenTextDetail(viewport: viewport)
+        if let id = currentMoment?.id, let completed = inspectedCrops[id] {
+            textDetail.completed = completed
+        }
     }
 
     /// Keep inspecting while the drawer or zoom stays open across manual frame steps.
@@ -1218,10 +1223,30 @@ public final class HUDViewModel {
                 guard !observations.isEmpty, let latest = self.textDetail.pending ?? self.context else { continue }
                 let updated = await ScreenTextDetail.adding(observations, to: latest)
                 guard self.canInspect(context.frameID) else { return }
+                for text in updated.texts where !text.lines.isEmpty && !text.isBorrowed {
+                    guard observations.contains(where: { $0.source == text.source }),
+                        !latest.texts.contains(text)
+                    else { continue }
+                    await self.indexInspectedText(text, in: context)
+                    guard self.canInspect(context.frameID) else { return }
+                }
                 self.textDetail.pending = updated
                 self.applyPendingScreenText()
             }
-            if self.canInspect(context.frameID) { self.textDetail.completed.formUnion(remaining) }
+            if self.canInspect(context.frameID) {
+                self.textDetail.completed.formUnion(remaining)
+                if self.textDetail.pending == nil, self.contexts[context.frameID] != nil {
+                    self.inspectedCrops[context.frameID] = self.textDetail.completed
+                }
+            }
+        }
+    }
+
+    private func indexInspectedText(_ reading: FrameText, in context: FrameContext) async {
+        do {
+            _ = try await data.indexScreenText(reading, frameID: context.frameID, timeMS: context.timeMS)
+        } catch {
+            if canInspect(context.frameID) { showToast("Text is selectable, but indexing failed") }
         }
     }
 
@@ -1270,6 +1295,15 @@ public final class HUDViewModel {
             guard !Task.isCancelled, self.currentMoment?.id == frameID, !extraTexts.isEmpty,
                 let latestCtx = self.context, latestCtx.frameID == frameID, latestCtx.geometry == nil
             else { return }
+            // Passive previews stay read-only. Explicit inspection can also recover
+            // text on ordinary displays whose original OCR had no locations.
+            if self.showTextInspector || self.textDetail.viewport != nil {
+                for text in extraTexts where !text.lines.isEmpty && text.source != .axLite {
+                    guard self.canInspect(frameID) else { return }
+                    await self.indexInspectedText(text, in: latestCtx)
+                    guard self.canInspect(frameID) else { return }
+                }
+            }
             // Older entries may have the OCR string but no character locations. Keep
             // that original body and allow the located reading to supply geometry.
             let existing = Set(latestCtx.texts.map(\.source))
@@ -1286,7 +1320,11 @@ public final class HUDViewModel {
 
     private func remember(_ loaded: FrameContext) {
         if contexts.updateValue(loaded, forKey: loaded.frameID) == nil { contextOrder.append(loaded.frameID) }
-        if contextOrder.count > 96 { contexts[contextOrder.removeFirst()] = nil }
+        if contextOrder.count > 96 {
+            let evicted = contextOrder.removeFirst()
+            contexts[evicted] = nil
+            inspectedCrops[evicted] = nil
+        }
     }
 
     /// Boxes are drawn only over the frame they were recognized on, never over a stand-in.

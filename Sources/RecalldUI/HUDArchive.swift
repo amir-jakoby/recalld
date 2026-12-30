@@ -62,6 +62,8 @@ public protocol HUDDataSource: Sendable {
     func recognizeLiveImage(_ image: CGImage) async -> [FrameText]
     /// Read a high-resolution region with one reader so the viewer can show results as they arrive.
     func recognizeTextDetail(_ image: CGImage, source: TextSource) async -> [FrameText]
+    /// Persist an exact, user-inspected reading. Returns true only for a new publication.
+    func indexScreenText(_ reading: FrameText, frameID: Int64, timeMS: Int64) async throws -> Bool
     /// Releases any cached on-demand OCR pipeline resources when the HUD hides.
     func releaseLiveOCR() async
 }
@@ -95,6 +97,7 @@ public extension HUDDataSource {
         false
     }
     func recognizeLiveImage(_ image: CGImage) async -> [FrameText] { [] }
+    func indexScreenText(_ reading: FrameText, frameID: Int64, timeMS: Int64) async throws -> Bool { false }
     func recognizeTextDetail(_ image: CGImage, source: TextSource) async -> [FrameText] {
         source == .visionOCR ? await recognizeLiveImage(image) : []
     }
@@ -170,6 +173,16 @@ public struct HUDArchive: HUDDataSource {
 
     public func recognizeTextDetail(_ image: CGImage, source: TextSource) async -> [FrameText] {
         await liveOCR.detail(image, source: source)
+    }
+
+    public func indexScreenText(_ reading: FrameText, frameID: Int64, timeMS: Int64) async throws -> Bool {
+        guard store.thumbs != nil, !reading.isBorrowed else { return false }
+        return try await store.pool.write { db in
+            try Task.checkCancellation()
+            return try ArchiveIngest.indexScreenText(
+                db, frameID: frameID, timeMS: timeMS,
+                reading: Observation(reading.source, reading.body, lines: reading.lines))
+        }
     }
 
     public func releaseLiveOCR() async {
@@ -637,7 +650,8 @@ public struct HUDArchive: HUDDataSource {
                         $0.source == .visionOCR || $0.source == .paddleOCRHe
                     }
                     let existingSources = Set(texts.map(\.source))
-                    for item in donorOCR where !existingSources.contains(item.source) {
+                    for var item in donorOCR where !existingSources.contains(item.source) {
+                        item.isBorrowed = true
                         texts.append(item)
                     }
                 }

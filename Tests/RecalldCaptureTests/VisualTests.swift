@@ -100,6 +100,37 @@ struct VisualTests {
         #expect(MacCallWindowCapturer.needsWindowScan([info], candidates: candidates))
     }
 
+    @Test func fullIndexingStillFinishesAfterAUserInspectsAPendingFrame() async throws {
+        let store = try captureStore()
+        let frames = LiveFrameRing()
+        let ocr = ReplayOCR()
+        let indexer = ArchiveIndexer(store: store, frames: frames, ocr: ocr, speech: ReplaySpeech())
+        let writer = HEVCChunkWriter(store: store)
+        let pixels = try capturePixels(yuv: true)
+        let input = captureFrame(1, pixels: pixels)
+        let result = try await writer.append(frame: input.frame, pixels: pixels)
+        frames.insert(input, id: result.id)
+        let inspected = Observation(
+            .visionOCR, "microtype",
+            lines: [
+                LineBox(start: 0, length: 9, minX: 0.2, minY: 0.1, maxX: 0.6, maxY: 0.15)
+            ])
+        let published = try await store.pool.write { db in
+            try ArchiveIngest.indexScreenText(db, frameID: result.id, timeMS: input.frame.timeMS, reading: inspected)
+        }
+        #expect(published)
+        await indexer.setEnabled(true)
+        await indexer.schedulePictures()
+        await indexer.waitUntilIdle()
+        await indexer.setEnabled(false)
+        try await writer.seal()
+        #expect(await ocr.calls == [false])
+        for needle in ["microtype", "deployment"] {
+            let result = try SearchService(store: store).call(.search, ["query": .string(needle)])
+            #expect(result["items"]?.array?.count == 1)
+        }
+    }
+
     @Test func liveDedupKeepsNewSegmentsAndHebrewWork() async throws {
         let store = try captureStore()
         let frames = LiveFrameRing()

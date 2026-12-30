@@ -657,6 +657,8 @@ public struct FrameText: Sendable, Equatable {
     public let lines: [LineBox]
     /// Word locations for the paused viewer only, keyed by the line's UTF-8 start.
     var wordRects: [UInt32: [CGRect]] = [:]
+    /// A skipped frame may borrow a neighbor's overlay. Never publish it as this frame's text.
+    var isBorrowed = false
     public init(source: TextSource, body: String, lines: [LineBox] = []) {
         self.source = source
         self.body = body
@@ -810,6 +812,7 @@ public struct FrameContext: Sendable, Equatable {
         let source: TextSource = realHe.isEmpty ? .visionOCR : .paddleOCRHe
         var result = FrameText(source: source, body: body, lines: boxes)
         result.wordRects = words
+        result.isBorrowed = vision.isBorrowed || hebrew.isBorrowed
         return result
     }
 

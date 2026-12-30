@@ -3,7 +3,7 @@ import Foundation
 import RecalldCore
 import RecalldMedia
 
-/// Extra reads belong to the one paused image being inspected, never to the index.
+/// Detailed reads belong only to the exact paused frame. Word offsets stay in the HUD.
 struct ScreenTextDetail {
     var viewport: CGRect?
     var completed: Set<CGRect> = []
@@ -63,7 +63,7 @@ struct ScreenTextDetail {
             let index = texts.firstIndex { $0.source == source && !$0.lines.isEmpty }
             // Take the detailed spelling at a matching box even if the coarse reading
             // was garbled. A shorter seam fragment must not replace a longer line.
-            let prior = index.map { rows(texts[$0]) } ?? []
+            let prior = index.map { texts[$0].isBorrowed ? [] : rows(texts[$0]) } ?? []
             let previous = prior.filter { $0.words.isEmpty }
             for row in prior where !row.words.isEmpty {
                 for (text, rect) in zip(row.text.split(separator: " "), row.words) {

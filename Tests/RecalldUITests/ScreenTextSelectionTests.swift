@@ -74,6 +74,36 @@ struct ScreenTextSelectionTests {
         #expect(reads.withLock { $0.count } == 2)
     }
 
+    @Test func revisitingAnInspectedFrameReusesTheReadingAndItsSearchPublication() async throws {
+        let data = FakeData()
+        data.state.withLock { state in
+            state.readText = { _ in
+                [
+                    FrameText(
+                        source: .visionOCR, body: "detail",
+                        lines: [
+                            LineBox(start: 0, length: 6, minX: 0.1, minY: 0.4, maxX: 0.3, maxY: 0.5)
+                        ])
+                ]
+            }
+        }
+        let model = try await inspectWideScreen(data)
+        defer { model.deactivate() }
+        #expect(data.state.withLock { $0.indexedDetails.isEmpty })
+        model.inspectViewport(CGRect(x: 100, y: 50, width: 500, height: 500))
+        await model.liveOCRTask?.value
+        for step in [1, -1] {
+            model.step(step)
+            await model.contextTask?.value
+            await model.liveOCRTask?.value
+        }
+        #expect(data.state.withLock { $0.indexedDetails.map(\.0) } == [1, 2])
+        #expect(data.state.withLock { $0.detailLanguages.count } == 2)
+        let first = try #require(data.state.withLock { $0.indexedDetails.first?.1 })
+        #expect(first.body == "heading\ndetail")
+        #expect(model.context?.geometry == first)
+    }
+
     @Test func readsHebrewWhereItWasSeenAndAvoidsTheExtraModelForEnglishTiles() async throws {
         let gate = Mutex<CheckedContinuation<[FrameText], Never>?>(nil)
         let data = FakeData()
@@ -418,6 +448,7 @@ struct ScreenTextSelectionTests {
         #expect(model.context?.frameID == 2)
         #expect(model.context?.geometry?.body == "heading")
         #expect(calls.withLock { $0 } == 1)
+        #expect(data.state.withLock { $0.indexedDetails.isEmpty })
     }
 
     private func zoomedFrame(_ geometry: FrameText) -> HistoricalFrameView {
