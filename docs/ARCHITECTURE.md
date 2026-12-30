@@ -181,6 +181,19 @@ See [performance experiments](PERFORMANCE.md) for the paired Release workloads a
 - **Local clipboard:** HUD copies use `NSPasteboard.general.prepareForNewContents(with: [.currentHostOnly])` to prevent Universal Clipboard leakage.
 
 ### Encryption, Spotlight, Backup & Retention
+
+#### Screen history edits
+
+Only the app's writer can remove a time range. The HUD converts its inclusive selection to a half-open millisecond interval and previews display and watched-window frames. A two-minute confirmation binds that archive and the precise frame IDs and times. The writer checks the target set again before staging and inside the final transaction. Call-window frames and meeting tables stay outside this operation. No CLI or MCP deletion entry point exists.
+
+The capture coordinator seals the visual writer, invalidates segment cursors and suspends picture indexing while the affected files change. The capture gate is released for the media work. New frames, audio and meeting events can continue. A mixed HEVC movie is rebuilt from retained samples. A surviving frame that depends on a removed sample becomes a standalone PNG. Each replacement is checked before publication. The transaction changes the references, splits interrupted visits and drops the removed text and its search indexes together.
+
+The viewer labels the resulting gap **Screens deleted** and can still display retained meeting video at that time. If the first screen after the cut relied on a deleted duplicate for its text, the indexer can read the surviving screen again. The edit never copies text from a deleted frame.
+
+Schema v11 stores a single maintenance record containing file names, frame IDs and a publication generation. A writer restart before publication discards only temporary replacements. After publication it only completes cleanup of the confirmed selection. A pinned database snapshot can delay the checkpoint, thumbnail removal and unlink. The HUD reports pending file cleanup separately. The existing maintenance pass retries deferred work. Database backups refuse to publish across this transition. This is deletion from the active archive. It cannot erase existing backups, APFS snapshots, previously exported data or copies held by other apps.
+
+#### Storage defaults
+
 - **Encryption:** Rely on macOS **FileVault** (verified by `recalld doctor` via `fdesetup status`) + `0700`/`0600` filesystem permissions. Optional encrypted APFS volume if a separate lockable vault is ever wanted. SQLCipher is dropped.
 - **Spotlight isolation:** Store all runtime data inside a **`.noindex`-suffixed directory** (`~/Library/Application Support/recalld.noindex/`), keep `.metadata_never_index` as defense-in-depth, and verify with `mdfind -onlyin` sentinel probes in `recalld doctor`.
 - **Time Machine & DB backup:** Exclude the live `recalld.noindex/` directory from Time Machine (`tmutil addexclusion`). Offer an opt-in consistent DB-only snapshot via SQLite's Online Backup API to an encrypted destination (`media/` excluded); `recalld doctor` warns when the indefinite text archive has no configured backup.

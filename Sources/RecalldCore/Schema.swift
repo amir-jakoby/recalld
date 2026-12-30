@@ -751,4 +751,20 @@ enum Schema {
         ALTER TABLE meeting_participants ADD COLUMN invited INTEGER NOT NULL DEFAULT 0 CHECK (invited IN (0, 1));
         ALTER TABLE meeting_participants ADD COLUMN in_call INTEGER NOT NULL DEFAULT 0 CHECK (in_call IN (0, 1));
         """#
+
+    static let v11 = #"""
+
+        -- recalld Reference SQLite Schema (v11, single-writer screen removal)
+        -- The transition to published shares a transaction with the frame changes.
+        -- The manifest contains only media paths and IDs and is cleared after cleanup.
+        CREATE TABLE maintenance_jobs (
+            slot          INTEGER PRIMARY KEY CHECK (slot=1),
+            token         TEXT,
+            phase         TEXT NOT NULL CHECK (phase IN ('planned','staging','verified','published','cleaning','complete')),
+            mutation_gen  INTEGER NOT NULL DEFAULT 0,
+            manifest      BLOB,
+            CHECK ((phase='complete') = (manifest IS NULL AND token IS NULL))
+        );
+        INSERT INTO maintenance_jobs(slot,phase) VALUES (1,'complete');
+        """#
 }

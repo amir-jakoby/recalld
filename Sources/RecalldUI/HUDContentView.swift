@@ -763,6 +763,7 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         timeFilterBtn.onStepForward = { [weak self] in self?.model.stepTimeRange(1) }
         timeFilterBtn.onZoomOut = { [weak self] in self?.model.zoomOutTimeRange() }
         railRangeBanner.onEdit = { [weak self] in self?.model.openTimePanel(.range) }
+        timeline.onEditTimeRange = railRangeBanner.onEdit
         railRangeBanner.onClear = { [weak self] in self?.model.setTimeRange(.any) }
         screenHeaderTime.onClick = { [weak self] in self?.model.toggleTimePanel(.jump) }
         timePanelBackdrop.onDismiss = { [weak self] in self?.model.closeTimePanel() }
@@ -803,6 +804,13 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             self?.model.setMeetingVisualSource(.both)
         }
         frameView.onCopyLiveText = { [weak self] in self?.model.copyCustomText($0, label: "Copied selection") }
+        let find: (String) -> Void = { [weak self] text in
+            guard let self, self.model.findEverywhere(text) else { return }
+            self.focusField()
+        }
+        frameView.onFindEverywhere = find
+        companionFrameView.onFindEverywhere = find
+        inspector.selectableTextView.onFindEverywhere = find
         frameView.onLiveTextSelectionChange = { [weak self] selected in
             guard let self else { return }
             self.selectionChanged(in: self.frameView, active: selected != nil)
@@ -830,7 +838,10 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         timeline.onSkim = { [weak self] in self?.model.skim(to: $0?.timeMS) }
         timeline.onPlayheadBadgeClick = { [weak self] in self?.model.toggleTimePanel(.jump) }
         timeline.onBrushRange = { [weak self] range in
-            self?.model.setTimeRange(.custom(startMS: range.lowerBound, endMS: range.upperBound))
+            guard let self else { return }
+            self.model.stopScreenPlayback()
+            if self.model.sidebarCollapsed { self.model.toggleSidebar() }
+            self.model.setTimeRange(.custom(startMS: range.lowerBound, endMS: range.upperBound))
         }
         clear.onClick = { [weak self] in
             self?.model.setQuery("")
@@ -1555,6 +1566,11 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             languageChips.selected = LanguageFilter.allCases.firstIndex(of: model.language) ?? 0
             renderTimeFilterChrome()
             timeline.highlightedRange = model.resolvedTimeRange
+            if case .custom = model.timeRange {
+                timeline.onDeleteRange = railRangeBanner.deleteButton.onClick
+            } else {
+                timeline.onDeleteRange = nil
+            }
             needsLayout = true
         }
         if change.contains(.results) {
@@ -1731,7 +1747,7 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             place = context.title.isEmpty ? context.url : context.title
             bundle = context.bundleID
         } else if model.captureOff != nil {
-            app = "Capture off"
+            app = model.insideScreenRemoval ? TimelineGap.removedLabel : "Capture off"
         }
         let title = NSMutableAttributedString(
             string: HUDTheme.isolate(app),

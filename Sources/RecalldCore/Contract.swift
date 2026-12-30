@@ -222,10 +222,20 @@ public enum ToolName: String, CaseIterable, Sendable {
         case .personTimeline:
             required = ["person"]
             p["person"] = string
+            p["language"] = choice(["any", "he", "en"])
+            p["sources"] = .object([
+                "type": .string("array"), "items": choice(Self.sources),
+                "default": .array(Self.sources.map(JSON.string)), "minItems": .int(1),
+            ])
             p["limit"] = integer(1, 50, 20)
         case .semanticSearch:
             required = ["query"]
             p["query"] = string
+            p["language"] = choice(["any", "he", "en"])
+            p["sources"] = .object([
+                "type": .string("array"), "items": choice(Self.sources),
+                "default": .array(Self.sources.map(JSON.string)), "minItems": .int(1),
+            ])
             p["limit"] = integer(1, 50, 15)
         case .meetingEvents:
             p["after"] = string

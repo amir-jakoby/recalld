@@ -12,7 +12,7 @@ import Synchronization
 actor ArchiveIndexer {
     private let store: DatabaseStore
     private let frames: LiveFrameRing
-    private let decoder = HEVCDecoder()
+    private var decoder = HEVCDecoder()
     private let ocr: any ScreenTextExtracting
     private let speech: any MeetingTranscribing
     private let diarizer: any MeetingDiarizing
@@ -68,7 +68,8 @@ actor ArchiveIndexer {
     private var forceDrainPictures = false
     private var forceDrainAudio = false
     private var forcedAudioMeetingID: Int64?
-    private var picturesActive: Bool { (enabled && picturesEnabled) || forceDrainPictures }
+    private var editingScreens = false
+    private var picturesActive: Bool { !editingScreens && ((enabled && picturesEnabled) || forceDrainPictures) }
     private var audioActive: Bool { enabled || forcedAudioMeetingID != nil || forceDrainAudio }
     private var audioPriority = false
     private var audioWaiters: [CheckedContinuation<Void, Never>] = []
@@ -152,6 +153,26 @@ actor ArchiveIndexer {
                 }
             }
         }
+    }
+
+    /// Discard any decoded GOPs and OCR baselines before the affected files
+    /// change. The archive owns the work queue. Interrupted rows stay pending.
+    func suspendScreenIndexing() async {
+        editingScreens = true
+        pictures?.cancel()
+        await pictures?.value
+        decoder = HEVCDecoder()
+        segmentVisuals.removeAll()
+        fuzzyAnchor = nil
+        appLumaLRU.removeAll()
+        windowHebrewState.removeAll()
+        parentObservations.removeAll()
+        await ocr.releaseMemory()
+    }
+
+    func resumeScreenIndexing() {
+        editingScreens = false
+        schedulePictures()
     }
 
     func schedulePictures() {
@@ -613,17 +634,17 @@ actor ArchiveIndexer {
                                 db, sql: "SELECT ocr_status FROM frames WHERE id=?",
                                 arguments: [job.id]) == "pending"
                         else { continue }
+                        var merged = false
                         for observation in extraction.observations where observation.source != .axLite {
-                            let id = 4 * job.id + Int64(observation.source.rawValue)
-                            if try Int.fetchOne(
-                                db, sql: "SELECT 1 FROM text_observations WHERE id=?",
-                                arguments: [id]) == nil
-                            {
-                                try ArchiveIngest.publish(db, frameID: job.id, observation: observation)
+                            if try ArchiveIngest.finishCaptureOCR(db, frameID: job.id, observation: observation) {
+                                merged = true
                             }
                         }
-                        if let bestText = extraction.observations.first(where: { !$0.text.isEmpty })?.text {
-                            Self.upsertSemanticVector(
+                        if merged {
+                            try ArchiveIngest.upsertFrameSemanticVector(
+                                db, frameID: job.id, capturedAtMS: job.capturedAtMS)
+                        } else if let bestText = extraction.observations.first(where: { !$0.text.isEmpty })?.text {
+                            ArchiveIngest.upsertSemanticVector(
                                 in: db, kind: "frame", itemID: job.id, capturedAtMS: job.capturedAtMS, text: bestText)
                         }
                         try db.execute(
@@ -1118,16 +1139,16 @@ actor ArchiveIndexer {
                     try String.fetchOne(
                         db, sql: "SELECT ocr_status FROM frames WHERE id=?", arguments: [job.id]) == "pending"
                 else { continue }
+                var merged = false
                 for observation in outcome.observations where observation.source != .axLite {
-                    let id = 4 * job.id + Int64(observation.source.rawValue)
-                    if try Int.fetchOne(
-                        db, sql: "SELECT 1 FROM text_observations WHERE id=?", arguments: [id]) == nil
-                    {
-                        try ArchiveIngest.publish(db, frameID: job.id, observation: observation)
+                    if try ArchiveIngest.finishCaptureOCR(db, frameID: job.id, observation: observation) {
+                        merged = true
                     }
                 }
-                if let bestText = outcome.observations.first(where: { !$0.text.isEmpty })?.text {
-                    Self.upsertSemanticVector(
+                if merged {
+                    try ArchiveIngest.upsertFrameSemanticVector(db, frameID: job.id, capturedAtMS: job.capturedAtMS)
+                } else if let bestText = outcome.observations.first(where: { !$0.text.isEmpty })?.text {
+                    ArchiveIngest.upsertSemanticVector(
                         in: db, kind: "frame", itemID: job.id, capturedAtMS: job.capturedAtMS, text: bestText)
                 }
                 try db.execute(
@@ -1325,7 +1346,7 @@ actor ArchiveIndexer {
                         storedConfidence, text.text, text.wordTimings,
                     ])
                 let chunkID = db.lastInsertedRowID
-                Self.upsertSemanticVector(
+                ArchiveIngest.upsertSemanticVector(
                     in: db, kind: "transcript", itemID: chunkID, capturedAtMS: start, text: text.text)
             }
             if let meetingID = job.meeting {
@@ -1703,7 +1724,7 @@ actor ArchiveIndexer {
                             "he", "whisperkit_ivrit_turbo", nil as Double?, text.text, text.wordTimings,
                         ])
                     let chunkID = db.lastInsertedRowID
-                    Self.upsertSemanticVector(
+                    ArchiveIngest.upsertSemanticVector(
                         in: db, kind: "transcript", itemID: chunkID, capturedAtMS: start, text: text.text)
                 }
 
@@ -2157,7 +2178,7 @@ actor ArchiveIndexer {
                         else { return }
                     }
                     try brief.save(to: db)
-                    Self.upsertSemanticVector(
+                    ArchiveIngest.upsertSemanticVector(
                         in: db, kind: "brief", itemID: meetingID, capturedAtMS: payload.startMS,
                         text: brief.searchableText)
                 }
@@ -2169,28 +2190,6 @@ actor ArchiveIndexer {
                 }
             }
         }
-    }
-
-    private static func upsertSemanticVector(
-        in db: Database, kind: String, itemID: Int64, capturedAtMS: Int64, text: String
-    ) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 4 else { return }
-        let snippet = String(trimmed.prefix(320))
-        let blob = SemanticVectorCodec.encode(CrossLingualEmbedder.embed(String(trimmed.prefix(1200))))
-        try? db.execute(
-            sql: """
-                INSERT INTO semantic_vectors(item_kind, item_id, captured_at_ms, model, dim, vector_blob, snippet)
-                VALUES(?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(item_kind, item_id, model) DO UPDATE SET
-                    captured_at_ms = excluded.captured_at_ms,
-                    vector_blob = excluded.vector_blob,
-                    snippet = excluded.snippet
-                """,
-            arguments: [
-                kind, itemID, capturedAtMS, CrossLingualEmbedder.modelID, CrossLingualEmbedder.dimension,
-                blob, snippet,
-            ])
     }
 }
 

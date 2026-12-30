@@ -207,7 +207,7 @@ public struct TimelineLayout: Equatable, Sendable {
                     index += 1
                 }
                 let hasSegmentBetween = start > last.endMS && latestEnd > last.endMS
-                if !hasSegmentBetween {
+                if !hasSegmentBetween, (last.reason == TimelineGap.screenRemoval) == gap.screensRemoved {
                     coalesced[coalesced.count - 1].endMS = max(last.endMS, end)
                     continue
                 }
@@ -219,7 +219,9 @@ public struct TimelineLayout: Equatable, Sendable {
             let x0 = max(0, x(forTimeMS: item.startMS))
             let x1 = min(width, x(forTimeMS: item.endMS))
             guard x1 - x0 >= 0.5 else { continue }
-            if let last = projected.last, x0 <= last.x1 + 2 {
+            if let last = projected.last, x0 <= last.x1 + 2,
+                (last.reason == TimelineGap.screenRemoval) == (item.reason == TimelineGap.screenRemoval)
+            {
                 projected[projected.count - 1] = Band(x0: last.x0, x1: max(last.x1, x1), reason: last.reason)
             } else {
                 projected.append(Band(x0: x0, x1: x1, reason: item.reason))
@@ -542,6 +544,8 @@ public final class TimelineScrubView: NSView {
     public var onPlayheadBadgeClick: (() -> Void)?
     /// Fired when the user Shift+drags a time window on the timeline strip or drags a range bracket handle.
     public var onBrushRange: ((ClosedRange<Int64>) -> Void)?
+    var onEditTimeRange: (() -> Void)?
+    var onDeleteRange: (() -> Void)?
     /// When narrowed by a HUD time filter, dims outside the range and brackets its edges.
     public var highlightedRange: ClosedRange<Int64>? {
         didSet {
@@ -623,6 +627,7 @@ public final class TimelineScrubView: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.slider)
         setAccessibilityLabel("Timeline")
+        toolTip = "Shift-drag to select a time range. Drag either edge to adjust, then right-click to delete screens."
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleTimeZoneChange), name: .NSSystemTimeZoneDidChange, object: nil)
         viewDidChangeEffectiveAppearance()
@@ -940,18 +945,37 @@ public final class TimelineScrubView: NSView {
         smartZoom(atX: anchorX(for: event))
     }
 
+    public override func menu(for event: NSEvent) -> NSMenu? {
+        guard onEditTimeRange != nil else { return super.menu(for: event) }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let edit = menu.addItem(withTitle: "Set Time Range…", action: #selector(editRange), keyEquivalent: "")
+        edit.target = self
+        if onDeleteRange != nil {
+            let remove = menu.addItem(
+                withTitle: "Delete Screens in Selection…", action: #selector(reviewRemoval), keyEquivalent: "")
+            remove.target = self
+        } else {
+            menu.addItem(withTitle: "Shift-drag to select screens", action: nil, keyEquivalent: "").isEnabled = false
+        }
+        return menu
+    }
+
+    @objc private func editRange() { onEditTimeRange?() }
+    @objc private func reviewRemoval() { onDeleteRange?() }
+
     public override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         let now = nowMS()
         let currentCaption = caption(gap: data?.gap(at: Int64(layout.centerMS), nowMS: now))
-        if currentCaption.bubble.insetBy(dx: -4, dy: -2).contains(point) {
+        if !event.modifierFlags.contains(.shift), currentCaption.bubble.insetBy(dx: -4, dy: -2).contains(point) {
             dragOrigin = nil
             dragged = false
             dragMode = .scrub
             onPlayheadBadgeClick?()
             return
         }
-        if let range = highlightedRange, let handle = hitRangeHandle(at: point) {
+        if !event.modifierFlags.contains(.shift), let range = highlightedRange, let handle = hitRangeHandle(at: point) {
             dragOrigin = point.x
             dragged = true
             skim(toX: nil)
@@ -1011,7 +1035,9 @@ public final class TimelineScrubView: NSView {
         }
         switch dragMode {
         case .brush, .resizeStart, .resizeEnd:
-            if let range = brushPreviewRange, range.upperBound - range.lowerBound >= 5_000 {
+            if let range = brushPreviewRange, range.upperBound > range.lowerBound,
+                let origin = dragOrigin, abs(convert(event.locationInWindow, from: nil).x - origin) >= 3
+            {
                 onBrushRange?(range)
             }
             return
@@ -1407,10 +1433,14 @@ public final class TimelineScrubView: NSView {
     /// empty stretch never draws duplicate `"Capture off"` labels.
     private func drawGaps(_ context: CGContext, lane: CGRect, data: TimelineData, now: Int64) {
         let merged = layout.mergedGapBands(data.gaps, segments: data.segments, nowMS: now)
-        let text = label("Capture off", HUDTheme.tertiaryText, HUDTheme.font(10, .regular))
-        let size = text.size()
+        let off = label("Capture off", HUDTheme.tertiaryText, HUDTheme.font(10, .regular))
+        let removed =
+            merged.contains { $0.reason == TimelineGap.screenRemoval }
+            ? label(TimelineGap.removedLabel, HUDTheme.tertiaryText, HUDTheme.font(10, .regular)) : nil
         var lastLabelRight: CGFloat = -.infinity
         for band in merged {
+            let text = band.reason == TimelineGap.screenRemoval ? removed ?? off : off
+            let size = text.size()
             let rect = CGRect(x: band.x0, y: lane.minY, width: band.x1 - band.x0, height: lane.height)
             context.setFillColor(HUDTheme.shellSolid.cgColor)
             context.fill([rect])
@@ -1512,7 +1542,9 @@ public final class TimelineScrubView: NSView {
     /// The instant under the playhead, and why nothing was captured there when that is known.
     private func caption(gap: TimelineGap?) -> (text: NSAttributedString, bubble: CGRect) {
         var string = HUDTheme.stamp(Int64(layout.centerMS))
-        if let gap { string += " · capture off (" + gap.reason.replacingOccurrences(of: "_", with: " ") + ")" }
+        if let gap {
+            string += gap.screensRemoved ? " · \(gap.displayReason)" : " · capture off (\(gap.displayReason))"
+        }
         let text = label(string, HUDTheme.primaryText, HUDTheme.digits(11, .semibold))
         let width = text.size().width.rounded(.up) + 18
         return (

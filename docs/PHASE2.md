@@ -1,6 +1,9 @@
 # recalld — Phase 2 Binding Engineering Specification ("Select & Trust")
 
 **Status:** Binding engineering specification (28/28 binding decisions, 5/5 design forks resolved)
+
+**Implementation note for 0.1.12.** The HUD supports confirmed, screen-only time cuts, documented under [Screen history edits](ARCHITECTURE.md#screen-history-edits). The broader forget scopes, scheduled backups and physical cleanup guarantees below remain design targets. Meetings and existing backups are preserved.
+
 **Baseline:** Phase 1 complete (macOS 27.0, Swift 6.4, SQLite 3.54.0, GRDB 7.12.1, MCP `swift-sdk` 1.0.0)
 **Theme:** Direct bilingual text selection (English + Hebrew/Hebrish), passthrough crash-safe 30-day media thinning, offline meeting speaker diarization with timed turns, non-blocking targeted AX tree enrichment, app-owned destructive forgetting with honest storage cleanup guarantees, and scheduled verified backups.
 

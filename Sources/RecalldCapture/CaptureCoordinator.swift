@@ -43,6 +43,8 @@ public actor CaptureCoordinator {
     private var callWindowInterval: Duration
     private var warmup: Task<Void, Never>?
     private var maintenance: Task<Bool, Never>?
+    private var editingScreens = false
+    private var screenCleanupPending: Bool
     private var lastRetentionNS: Int64?
     private var lastPolicy: RetentionWorker.Guard?
     private var exclusions = CaptureExclusions()
@@ -113,6 +115,7 @@ public actor CaptureCoordinator {
         neuralPolicy: NeuralIndexingPolicy = NeuralIndexingPolicy()
     ) {
         self.store = store
+        self.screenCleanupPending = store.screenCleanupPending
         self.environment = environment
         self.lifecycle = lifecycle
         self.visual = visual
@@ -452,7 +455,7 @@ public actor CaptureCoordinator {
         let neuralIdle = isLocked || displayAsleep || conditions.userIdleSeconds >= neuralIdleThreshold
         neuralAllowState.state.withLock { $0 = (locked: isLocked, displayAsleep: displayAsleep) }
         let canNeuralIndex =
-            neuralIndexingEnabled && onAC && !conditions.lowPowerMode
+            neuralIndexingEnabled && !editingScreens && onAC && !conditions.lowPowerMode
             && (conditions.thermalState == .nominal || conditions.thermalState == .fair)
             && !sleeping && conditions.pauseReason == nil && !inLiveCall
             && neuralReasonAllowed && neuralIdle
@@ -493,7 +496,45 @@ public actor CaptureCoordinator {
             accessibility: conditions.accessibility, audio: await audio.health)
     }
 
+    /// Only the app writer can accept a confirmation. Serialize the seal with
+    /// capture, then release the input gate while editing sealed media. Audio,
+    /// new screen frames, meeting events and transcription can keep flowing.
+    package func deleteScreens(_ plan: ScreenRemoval) async throws -> ScreenRemoval.Outcome {
+        guard plan.belongs(to: store) else { throw ArchiveError.denied }
+        guard !editingScreens else { throw ArchiveError.pending }
+        editingScreens = true
+        defer { editingScreens = false }
+        _ = await maintenance?.value
+        if screenCleanupPending {
+            try ScreenRemovalJournal.recover(in: store)
+            screenCleanupPending = false
+        }
+        try Task.checkCancellation()
+        try await sealForScreenRemoval()
+        await neuralIndexer?.setEnabled(false)
+        await indexer.suspendScreenIndexing()
+        await neuralIndexer?.waitUntilIdle()
+        do {
+            let outcome = try await plan.commit()
+            liveFrames.discard(in: plan.range)
+            screenCleanupPending = outcome == .cleanupPending
+            await indexer.resumeScreenIndexing()
+            return outcome
+        } catch {
+            screenCleanupPending = true
+            await indexer.resumeScreenIndexing()
+            throw error
+        }
+    }
+
+    private func sealForScreenRemoval() async throws {
+        await gate.enter()
+        defer { gate.leave() }
+        try await video.sealForScreenRemoval()
+    }
+
     private func maintain(free: Int64, now: Int64) async {
+        guard !editingScreens else { return }
         let policy = RetentionWorker.policy(freeBytes: free)
         let ns = environment.monotonicNS
         if let lastRetentionNS, ns - lastRetentionNS < 60_000_000_000, policy == lastPolicy { return }
@@ -504,10 +545,16 @@ public actor CaptureCoordinator {
                 lastError = "retention_failed"
             }
         }
+        guard !editingScreens else { return }
         lastPolicy = policy
         lastRetentionNS = ns
-        maintenance = Task.detached(priority: .background) { [store] in
+        let retry = screenCleanupPending
+        maintenance = Task.detached(priority: .background) { [weak self, store] in
             do {
+                if retry {
+                    try ScreenRemovalJournal.recover(in: store)
+                    await self?.finishedScreenCleanup()
+                }
                 try RetentionWorker(store: store).run(freeBytes: free, now: now, recordDiskGap: false)
                 return true
             } catch ArchiveError.unavailable {
@@ -516,6 +563,8 @@ public actor CaptureCoordinator {
             } catch { return false }
         }
     }
+
+    private func finishedScreenCleanup() { screenCleanupPending = false }
 
     private func resumeSources() async {
         generation &+= 1

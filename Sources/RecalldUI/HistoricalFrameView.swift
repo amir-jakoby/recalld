@@ -188,6 +188,7 @@ public final class HistoricalFrameView: NSView {
     /// used by dual-window HUD mode to focus a clicked screen pane naturally.
     public var onSingleClick: (() -> Void)?
     public var onCopyLiveText: ((String) -> Void)?
+    public var onFindEverywhere: ((String) -> Void)?
     public var onLiveTextSelectionChange: ((String?) -> Void)?
     public var onZoomChange: ((CGFloat) -> Void)?
     public var onCropImage: ((CGImage) -> Void)?
@@ -252,7 +253,7 @@ public final class HistoricalFrameView: NSView {
     private var dragMode: DragMode = .none
     private var mouseDownPoint: CGPoint?
     private var hadSelectionAtMouseDown = false
-    private var pendingCrop: (image: CGImage, normalized: CGRect)?
+    private typealias Crop = (image: CGImage, normalized: CGRect)
 
     public override init(frame: NSRect) {
         super.init(frame: frame)
@@ -838,20 +839,21 @@ public final class HistoricalFrameView: NSView {
                         onCropImage?(cropped)
                         return
                     }
-                    pendingCrop = (cropped, region.normalized)
                     let menu = NSMenu(title: "Selection")
                     let copyText = NSMenuItem(
-                        title: "Copy Text (Bilingual EN/HE OCR)", action: #selector(triggerCropText), keyEquivalent: "")
+                        title: "Copy Text (Bilingual EN/HE OCR)", action: #selector(triggerCropText(_:)),
+                        keyEquivalent: "")
                     copyText.target = self
+                    copyText.representedObject = (cropped, region.normalized)
                     copyText.image = NSImage(systemSymbolName: "text.viewfinder", accessibilityDescription: nil)
                     let copyImg = NSMenuItem(
-                        title: "Copy Cropped Image (PNG)", action: #selector(triggerCropImage), keyEquivalent: "")
+                        title: "Copy Cropped Image (PNG)", action: #selector(triggerCropImage(_:)), keyEquivalent: "")
                     copyImg.target = self
+                    copyImg.representedObject = copyText.representedObject
                     copyImg.image = NSImage(systemSymbolName: "crop", accessibilityDescription: nil)
                     menu.addItem(copyText)
                     menu.addItem(copyImg)
                     NSMenu.popUpContextMenu(menu, with: event, for: self)
-                    pendingCrop = nil
                 } else if cleanSingleClick {
                     transaction { cropLayer.isHidden = true }
                     onSingleClick?()
@@ -862,10 +864,9 @@ public final class HistoricalFrameView: NSView {
         }
     }
 
-    public override func rightMouseDown(with event: NSEvent) {
-        guard let image = displayedImage else { return super.rightMouseDown(with: event) }
+    public override func menu(for event: NSEvent) -> NSMenu? {
         let point = convert(event.locationInWindow, from: nil)
-        guard fittedRect.contains(point) else { return super.rightMouseDown(with: event) }
+        guard let image = displayedImage, fittedRect.contains(point) else { return super.menu(for: event) }
         let menu = NSMenu(title: "Frame")
         if let selected = selectedLiveText {
             let copySel = NSMenuItem(title: "Copy", action: #selector(triggerCopyLiveSelection), keyEquivalent: "")
@@ -873,6 +874,14 @@ public final class HistoricalFrameView: NSView {
             copySel.representedObject = selected
             copySel.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
             menu.addItem(copySel)
+            if onFindEverywhere != nil {
+                let find = NSMenuItem(
+                    title: "Find Everywhere", action: #selector(findEverywhere(_:)), keyEquivalent: "")
+                find.target = self
+                find.representedObject = selected
+                find.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
+                menu.addItem(find)
+            }
             menu.addItem(.separator())
         }
         if boxesVisible && !liveEngine.isEmpty {
@@ -897,19 +906,23 @@ public final class HistoricalFrameView: NSView {
             menu.addItem(zoomItem)
         }
         menu.addItem(.separator())
-        pendingCrop = (image, CGRect(x: 0, y: 0, width: 1, height: 1))
         let ocrAll = NSMenuItem(
-            title: "Re-read Frame (Bilingual EN/HE OCR)", action: #selector(triggerCropText), keyEquivalent: "")
+            title: "Re-read Frame (Bilingual EN/HE OCR)", action: #selector(triggerCropText(_:)), keyEquivalent: "")
         ocrAll.target = self
+        ocrAll.representedObject = (image, CGRect(x: 0, y: 0, width: 1, height: 1))
         ocrAll.image = NSImage(systemSymbolName: "text.viewfinder", accessibilityDescription: nil)
         let copyImg = NSMenuItem(
-            title: "Copy Frame Image (PNG)", action: #selector(triggerCropImage), keyEquivalent: "")
+            title: "Copy Frame Image (PNG)", action: #selector(triggerCropImage(_:)), keyEquivalent: "")
         copyImg.target = self
+        copyImg.representedObject = ocrAll.representedObject
         copyImg.image = NSImage(systemSymbolName: "photo", accessibilityDescription: nil)
         menu.addItem(ocrAll)
         menu.addItem(copyImg)
-        NSMenu.popUpContextMenu(menu, with: event, for: self)
-        pendingCrop = nil
+        return menu
+    }
+
+    @objc private func findEverywhere(_ sender: NSMenuItem) {
+        if let text = sender.representedObject as? String { onFindEverywhere?(text) }
     }
 
     @objc private func triggerCopyLiveSelection(_ sender: NSMenuItem) {
@@ -927,13 +940,13 @@ public final class HistoricalFrameView: NSView {
         setZoom(2.4, anchor: pt)
     }
 
-    @objc private func triggerCropText() {
-        guard let crop = pendingCrop else { return }
+    @objc private func triggerCropText(_ sender: NSMenuItem) {
+        guard let crop = sender.representedObject as? Crop else { return }
         onCropText?(crop.image, crop.normalized)
     }
 
-    @objc private func triggerCropImage() {
-        guard let crop = pendingCrop else { return }
+    @objc private func triggerCropImage(_ sender: NSMenuItem) {
+        guard let crop = sender.representedObject as? Crop else { return }
         onCropImage?(crop.image)
     }
 

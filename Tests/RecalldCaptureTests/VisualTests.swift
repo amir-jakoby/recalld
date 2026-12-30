@@ -1,6 +1,7 @@
 import CoreMedia
 import CoreVideo
 import Foundation
+import GRDB
 import RecalldCore
 import RecalldMedia
 import ScreenCaptureKit
@@ -98,6 +99,101 @@ struct VisualTests {
         #expect(!MacCallWindowCapturer.needsWindowScan([info], candidates: candidates))
         info[kCGWindowName as String] = "Meet - abc-defg-hij"
         #expect(MacCallWindowCapturer.needsWindowScan([info], candidates: candidates))
+    }
+
+    @Test func fullIndexingStillFinishesAfterAUserInspectsAPendingFrame() async throws {
+        let store = try captureStore()
+        let frames = LiveFrameRing()
+        let ocr = ReplayOCR()
+        let indexer = ArchiveIndexer(store: store, frames: frames, ocr: ocr, speech: ReplaySpeech())
+        let writer = HEVCChunkWriter(store: store)
+        let pixels = try capturePixels(yuv: true)
+        let input = captureFrame(1, pixels: pixels)
+        let result = try await writer.append(frame: input.frame, pixels: pixels)
+        frames.insert(input, id: result.id)
+        let inspected = Observation(
+            .visionOCR, "microtype",
+            lines: [
+                LineBox(start: 0, length: 9, minX: 0.2, minY: 0.1, maxX: 0.6, maxY: 0.15)
+            ])
+        let published = try await store.pool.write { db in
+            try ArchiveIngest.indexScreenText(db, frameID: result.id, timeMS: input.frame.timeMS, reading: inspected)
+        }
+        #expect(published)
+        await indexer.setEnabled(true)
+        await indexer.schedulePictures()
+        await indexer.waitUntilIdle()
+        await indexer.setEnabled(false)
+        try await writer.seal()
+        #expect(await ocr.calls == [false])
+        for needle in ["microtype", "deployment"] {
+            let result = try SearchService(store: store).call(.search, ["query": .string(needle)])
+            #expect(result["items"]?.array?.count == 1)
+        }
+    }
+
+    @Test func captureFinishingAfterPendingInspectionKeepsMergedGeometryAndSemanticVector() async throws {
+        actor LocatedOCR: ScreenTextExtracting {
+            func hasHebrewModel() async -> Bool { false }
+            func warmUp() {}
+            func recognize(_ image: CGImage, hints: OCRHints) async -> OCRExtraction {
+                let text = "coarse_top\nbottom_banner"
+                return OCRExtraction([
+                    Observation(
+                        .visionOCR, text,
+                        lines: [
+                            LineBox(start: 0, length: 10, minX: 0.1, minY: 0.1, maxX: 0.4, maxY: 0.16),
+                            LineBox(start: 11, length: 13, minX: 0.1, minY: 0.8, maxX: 0.6, maxY: 0.86),
+                        ])
+                ])
+            }
+        }
+
+        let store = try captureStore()
+        let frames = LiveFrameRing()
+        let indexer = ArchiveIndexer(store: store, frames: frames, ocr: LocatedOCR(), speech: ReplaySpeech())
+        let writer = HEVCChunkWriter(store: store)
+        let pixels = try capturePixels(yuv: true)
+        let input = captureFrame(1, pixels: pixels)
+        let result = try await writer.append(frame: input.frame, pixels: pixels)
+        frames.insert(input, id: result.id)
+        let inspected = Observation(
+            .visionOCR, "microtype",
+            lines: [
+                LineBox(start: 0, length: 9, minX: 0.1, minY: 0.1, maxX: 0.4, maxY: 0.16)
+            ])
+        let published = try await store.pool.write { db in
+            try ArchiveIngest.indexScreenText(db, frameID: result.id, timeMS: input.frame.timeMS, reading: inspected)
+        }
+        #expect(published)
+        await indexer.setEnabled(true)
+        await indexer.schedulePictures()
+        await indexer.waitUntilIdle()
+        await indexer.setEnabled(false)
+        try await writer.seal()
+
+        let (contentBody, layoutBlob, vectorSnippet): (String, Data, String?) = try await store.pool.read { db in
+            let fetched = try Row.fetchOne(
+                db,
+                sql: """
+                    SELECT t.body, t.layout_blob FROM text_observations o
+                    JOIN text_contents t ON t.id = o.text_content_id WHERE o.id = ?
+                    """, arguments: [4 * result.id])
+            let row = try #require(fetched)
+            let snippet = try String.fetchOne(
+                db, sql: "SELECT snippet FROM semantic_vectors WHERE item_kind='frame' AND item_id=?",
+                arguments: [result.id])
+            return (row["body"], row["layout_blob"], snippet)
+        }
+        let decodedLines = try RCL1Codec.decode(layoutBlob)
+        #expect(contentBody == "microtype\nbottom_banner")
+        #expect(decodedLines.count == 2)
+        #expect(vectorSnippet?.contains("microtype") == true)
+        #expect(vectorSnippet?.contains("bottom_banner") == true)
+        for needle in ["microtype", "bottom_banner", "coarse_top"] {
+            let hits = try SearchService(store: store).call(.search, ["query": .string(needle)])
+            #expect(hits["items"]?.array?.count == 1)
+        }
     }
 
     @Test func liveDedupKeepsNewSegmentsAndHebrewWork() async throws {

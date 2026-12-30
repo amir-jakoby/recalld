@@ -340,6 +340,20 @@ enum HUDTheme {
         return "\(day.string(from: start)), \(shortClock.string(from: start)) to \(shortClock.string(from: end))"
     }
 
+    /// Compact enough to fit beside both selection controls. Keep seconds on
+    /// short cuts where the minute-only filter chip would show identical ends.
+    static func selectionSpan(_ range: ClosedRange<Int64>) -> String {
+        let start = Date(timeIntervalSince1970: Double(range.lowerBound) / 1000)
+        let end = Date(timeIntervalSince1970: Double(range.upperBound) / 1000)
+        if range.lowerBound / 1000 != range.upperBound / 1000,
+            Calendar.autoupdatingCurrent.isDate(start, inSameDayAs: end)
+        {
+            return "\(clock.string(from: start)) – \(clock.string(from: end))"
+        }
+        return TimeRangeFilter.compactSpanLabel(
+            startMS: range.lowerBound, endMS: range.upperBound, nowMS: range.upperBound)
+    }
+
     /// Today's moments show only a clock. Older ones lead with the day.
     static func stamp(_ ms: Int64, now: Date = .now) -> String {
         let date = Date(timeIntervalSince1970: Double(ms) / 1000)

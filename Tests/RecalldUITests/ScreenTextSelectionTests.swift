@@ -74,6 +74,68 @@ struct ScreenTextSelectionTests {
         #expect(reads.withLock { $0.count } == 2)
     }
 
+    @Test func revisitingAnInspectedFrameReusesTheReadingAndItsSearchPublication() async throws {
+        let data = FakeData()
+        data.state.withLock { state in
+            state.readText = { _ in
+                [
+                    FrameText(
+                        source: .visionOCR, body: "detail",
+                        lines: [
+                            LineBox(start: 0, length: 6, minX: 0.1, minY: 0.4, maxX: 0.3, maxY: 0.5)
+                        ])
+                ]
+            }
+        }
+        let model = try await inspectWideScreen(data)
+        defer { model.deactivate() }
+        #expect(data.state.withLock { $0.indexedDetails.isEmpty })
+        model.inspectViewport(CGRect(x: 100, y: 50, width: 500, height: 500))
+        await model.liveOCRTask?.value
+        for step in [1, -1] {
+            model.step(step)
+            await model.contextTask?.value
+            await model.liveOCRTask?.value
+        }
+        #expect(data.state.withLock { $0.indexedDetails.map(\.0) } == [1, 2])
+        #expect(data.state.withLock { $0.detailLanguages.count } == 2)
+        let first = try #require(data.state.withLock { $0.indexedDetails.first?.1 })
+        #expect(first.body == "heading\ndetail")
+        #expect(model.context?.geometry == first)
+    }
+
+    @Test func completingDetailOCRDuringAnActiveDragStillCachesInspectedCropsAfterRelease() async throws {
+        let data = FakeData()
+        data.state.withLock { state in
+            state.readText = { _ in
+                [
+                    FrameText(
+                        source: .visionOCR, body: "detail",
+                        lines: [
+                            LineBox(start: 0, length: 6, minX: 0.1, minY: 0.4, maxX: 0.3, maxY: 0.5)
+                        ])
+                ]
+            }
+        }
+        let model = try await inspectWideScreen(data)
+        defer { model.deactivate() }
+        var dragging = true
+        model.isSelectingScreenText = { dragging }
+        model.inspectViewport(CGRect(x: 100, y: 50, width: 500, height: 500))
+        await model.liveOCRTask?.value
+        #expect(model.context?.geometry?.body == "heading")
+        dragging = false
+        model.applyPendingScreenText()
+        #expect(model.context?.geometry?.body == "heading\ndetail")
+        for step in [1, -1] {
+            model.step(step)
+            await model.contextTask?.value
+            await model.liveOCRTask?.value
+        }
+        #expect(data.state.withLock { $0.indexedDetails.map(\.0) } == [1, 2])
+        #expect(data.state.withLock { $0.detailLanguages.count } == 2)
+    }
+
     @Test func readsHebrewWhereItWasSeenAndAvoidsTheExtraModelForEnglishTiles() async throws {
         let gate = Mutex<CheckedContinuation<[FrameText], Never>?>(nil)
         let data = FakeData()
@@ -418,6 +480,7 @@ struct ScreenTextSelectionTests {
         #expect(model.context?.frameID == 2)
         #expect(model.context?.geometry?.body == "heading")
         #expect(calls.withLock { $0 } == 1)
+        #expect(data.state.withLock { $0.indexedDetails.isEmpty })
     }
 
     private func zoomedFrame(_ geometry: FrameText) -> HistoricalFrameView {
@@ -539,6 +602,81 @@ struct ScreenTextSelectionTests {
             #expect(receivesDrag)
             #expect(text.acceptsFirstMouse(for: nil))
         }
+    }
+
+    @Test func findEverywhereSearchesTheSelectionOnceAcrossAllFilters() async throws {
+        let data = FakeData()
+        let controller = HUDPanelController(data: data, capture: DetachedCapture())
+        let model = controller.model
+        defer { model.deactivate() }
+        model.setMode(.semantic)
+        model.setSource(.screen)
+        model.setLanguage(.he)
+        model.setTimeRange(.last30Minutes)
+        model.setQuery("earlier")
+        await model.searchTask?.value
+        data.state.withLock { $0.searchRequests.removeAll() }
+        model.setFullScreen(true)
+
+        let frame = controller.content.frameView
+        frame.frame = CGRect(x: 0, y: 0, width: 600, height: 400)
+        frame.show(image: picture(width: 160, height: 100), pixelSize: .zero, fidelity: .exact, note: nil)
+        let text = "ה-deploy error[E0382]"
+        frame.setGeometry(
+            FrameText(
+                source: .visionOCR, body: text,
+                lines: [LineBox(start: 0, length: UInt32(text.utf8.count), minX: 0.2, minY: 0.4, maxX: 0.8, maxY: 0.5)])
+        )
+        let event = try pointer(.rightMouseDown, in: frame, x: 0.5, y: 0.45)
+        #expect(frame.menu(for: event)?.item(withTitle: "Find Everywhere") == nil)
+        #expect(frame.selectAllLiveText())
+        let menu = try #require(frame.menu(for: event))
+        #expect(menu.item(withTitle: "Copy") != nil)
+        let index = try #require(menu.items.firstIndex { $0.title == "Find Everywhere" })
+        menu.performActionForItem(at: index)
+        await model.searchTask?.value
+        #expect(!model.isFullScreen && !model.sidebarCollapsed)
+        #expect(model.query == text)
+        #expect(model.timeRange == .any)
+        let requests = data.state.withLock { $0.searchRequests }
+        #expect(requests.count == 1)
+        let request = try #require(requests.first)
+        #expect(request.query == text)
+        #expect(request.mode == .substring)
+        #expect(request.source == .all && request.language == .all && request.timeRange == nil)
+    }
+
+    @Test func findEverywhereAlsoWorksFromTheTextPaneAndCompanion() async throws {
+        let data = FakeData()
+        let controller = HUDPanelController(data: data, capture: DetachedCapture())
+        let model = controller.model
+        defer { model.deactivate() }
+        let companion = controller.content.companionFrameView
+        companion.frame = CGRect(x: 0, y: 0, width: 600, height: 400)
+        companion.show(image: picture(width: 160, height: 100), pixelSize: .zero, fidelity: .exact, note: nil)
+        let text = "terminal"
+        companion.setGeometry(
+            FrameText(
+                source: .visionOCR, body: text,
+                lines: [LineBox(start: 0, length: 8, minX: 0.2, minY: 0.4, maxX: 0.8, maxY: 0.5)]))
+        #expect(companion.selectAllLiveText())
+        let event = try pointer(.rightMouseDown, in: companion, x: 0.5, y: 0.45)
+        let menu = try #require(companion.menu(for: event))
+        let index = try #require(menu.items.firstIndex { $0.title == "Find Everywhere" })
+        menu.performActionForItem(at: index)
+        await model.searchTask?.value
+        #expect(model.query == text)
+
+        let pane = controller.content.inspector.selectableTextView
+        pane.string = "🍋 before שלום\nworld after"
+        pane.setSelectedRange((pane.string as NSString).range(of: "שלום\nworld"))
+        let paneMenu = try #require(pane.menu(for: event))
+        let item = try #require(paneMenu.items.firstIndex { $0.title == "Find Everywhere" })
+        paneMenu.performActionForItem(at: item)
+        await model.searchTask?.value
+        #expect(model.query == "שלום world")
+        #expect(!model.findEverywhere(String(repeating: "hello ", count: 65)))
+        #expect(model.query == "שלום world")
     }
 
     @Test func commandCCopiesTheCompanionSelection() throws {

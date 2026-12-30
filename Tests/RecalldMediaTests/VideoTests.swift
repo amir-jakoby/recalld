@@ -283,6 +283,88 @@ struct VideoTests {
         }
     }
 
+    @Test func cutThroughMovieKeepsExactNeighborsAcrossMultipleCuts() async throws {
+        let fixture = store.paths.home.appending(path: "screen-fixture.mov")
+        try SyntheticMovie.data.write(to: fixture, options: .withoutOverwriting)
+        let samples = try await SyntheticMovie.samples(fixture)
+        let writer = HEVCChunkWriter(store: store) { _, _ in SyntheticEncoder(samples: samples) }
+        let pixels = try syntheticPixels(width: 128, height: 96)
+        var frames: [WrittenFrame] = []
+        for index in samples.indices {
+            frames.append(try await writer.append(frame: frame(index), pixels: pixels))
+        }
+        let original = try #require(frames.first?.file)
+        let range = frame(6).timeMS..<frame(10).timeMS
+        let plan = try await ScreenRemoval.preview(in: store, range: range)
+        #expect(plan.frameCount == 4)
+        await #expect(throws: ArchiveError.pending) { try await plan.commit() }
+        try await writer.seal()
+        let format = try #require(samples.first?.formatDescription)
+        let native: Bool
+        do {
+            _ = try DecodeSession(format: format)
+            native = true
+        } catch VideoError.status(-12911) {
+            native = false
+        }
+        func remove(_ plan: ScreenRemoval) async throws {
+            if native {
+                #expect(try await plan.commit() == .complete)
+            } else {
+                #expect(try await plan.commit(makeDecoder: { _ in ReferenceDecoder(samples) }) == .complete)
+            }
+        }
+        try await remove(plan)
+        #expect(!FileManager.default.fileExists(atPath: original.path))
+        func contents() async throws -> [(Int64, String, Int, Int, Int64)] {
+            try await store.pool.read { db in
+                try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT f.id, m.file_rel_path, f.frame_index, f.preceding_sync_idx, f.pts_ns
+                        FROM frames f JOIN media_chunks m ON m.id=f.media_chunk_id ORDER BY f.id
+                        """
+                ).map { ($0[0], $0[1], $0[2], $0[3], $0[4]) }
+            }
+        }
+        let first = try await contents()
+        let kept = Array(0..<6) + Array(10..<18)
+        try #require(first.map(\.0) == kept.map { frames[$0].id })
+        let firstMovie = try store.paths.mediaFile(first[0].1)
+        #expect(try await SyntheticMovie.samples(firstMovie).count == 12)
+        for (row, originalIndex) in zip(first, kept) {
+            let url = try store.paths.mediaFile(row.1)
+            if originalIndex == 10 || originalIndex == 11 {
+                #expect(url.pathExtension == "png")
+                #expect(try StillStore().image(at: url).width == 128)
+                #expect(row.2 == 0 && row.3 == 0 && row.4 == 0)
+            } else {
+                #expect(url == firstMovie)
+                #expect(row.2 == (originalIndex < 6 ? originalIndex : originalIndex - 6))
+                #expect(row.3 == (originalIndex < 6 ? 0 : 6))
+                #expect(row.4 == frames[originalIndex].ptsNS)
+            }
+        }
+        // Remove the first keyframe. Later stills and the next keyframe survive.
+        try await remove(ScreenRemoval.preview(in: store, range: 0..<frame(11).timeMS))
+        #expect(!FileManager.default.fileExists(atPath: firstMovie.path))
+        let second = try await contents()
+        try #require(second.map(\.0) == Array(frames[11...]).map(\.id))
+        #expect(second[0].1 == first[7].1)
+        #expect(second[1].2 == 0 && second[1].3 == 0)
+        let actual = try await store.thumbs?.queue.read {
+            try Int.fetchOne($0, sql: "SELECT sum(length(jpeg_blob)) FROM thumbnails")
+        }
+        let tracked = try await store.pool.read {
+            try Int.fetchOne($0, sql: "SELECT sum(thumb_byte_size) FROM media_chunks")
+        }
+        #expect(actual == tracked)
+        try await remove(ScreenRemoval.preview(in: store, range: 0..<(frame(17).timeMS + 1)))
+        #expect(try await contents().isEmpty)
+        #expect(try await store.pool.read { try Int.fetchOne($0, sql: "SELECT count(*) FROM media_chunks") } == 0)
+        #expect(try store.verifyIntegrity().foreignKeysOK)
+    }
+
     @Test func fragmentedMovieRecoverySeekAndCache() async throws {
         let fixture = store.paths.home.appending(path: "source.mov")
         try SyntheticMovie.data.write(to: fixture)

@@ -90,7 +90,7 @@ struct CoreTests {
         try store.pool.write { db throws -> Void in
             #expect(
                 try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations ORDER BY rowid") == [
-                    "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v8_semantic_retention", "v9", "v10",
+                    "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v8_semantic_retention", "v9", "v10", "v11",
                 ])
             #expect(try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master WHERE type='trigger'") == 28)
             #expect(try Int.fetchOne(db, sql: "SELECT count(*) FROM pragma_foreign_key_check") == 0)

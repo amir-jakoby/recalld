@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-30
+
+### Added
+
+- Shift-drag the timeline to select a section. Use the trash icon or right-click and choose **Delete Screens in Selection…** to review the times and frame count. This permanently removes screen recordings, watched windows, thumbnails and indexed screen text across all apps. Meetings, call windows and existing backups stay intact.
+- Highlight text in a screenshot, companion window or text pane and right-click **Find Everywhere** to look for it across screens and meetings.
+
+### Fixed
+
+- Small print recognized when you zoom in or open **Select text** stays searchable after reopening Recalld. The app reuses those readings without scanning your archive again.
+- Source and language filters now apply to Meaning and `@person` searches, including Words fallback.
+
 ## [0.1.11] - 2026-12-30
 
 Selecting small text in a recorded screen is easier, especially on wide displays.
@@ -127,7 +139,8 @@ Initial public release of `recalld` — a local-first macOS visual and audio mem
 - **13-tool read-only stdio MCP server & CLI:** `recalld` helper binary with `--since`/`--apps` scoping and separate `audit.db`.
 - **Verification & licensing:** Deterministic replay harness, ASan/TSan CI, TLA+ formal models, SLSA release attestations, Apple Developer ID signing/notarization, and Apache-2.0 license.
 
-[Unreleased]: https://github.com/amir-jakoby/recalld/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/amir-jakoby/recalld/compare/v0.1.12...HEAD
+[0.1.12]: https://github.com/amir-jakoby/recalld/compare/v0.1.11...v0.1.12
 [0.1.6]: https://github.com/amir-jakoby/recalld/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/amir-jakoby/recalld/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/amir-jakoby/recalld/compare/v0.1.3...v0.1.4

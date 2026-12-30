@@ -62,6 +62,8 @@ public protocol HUDDataSource: Sendable {
     func recognizeLiveImage(_ image: CGImage) async -> [FrameText]
     /// Read a high-resolution region with one reader so the viewer can show results as they arrive.
     func recognizeTextDetail(_ image: CGImage, source: TextSource) async -> [FrameText]
+    /// Persist an exact, user-inspected reading. Returns true only for a new publication.
+    func indexScreenText(_ reading: FrameText, frameID: Int64, timeMS: Int64) async throws -> Bool
     /// Releases any cached on-demand OCR pipeline resources when the HUD hides.
     func releaseLiveOCR() async
 }
@@ -95,6 +97,7 @@ public extension HUDDataSource {
         false
     }
     func recognizeLiveImage(_ image: CGImage) async -> [FrameText] { [] }
+    func indexScreenText(_ reading: FrameText, frameID: Int64, timeMS: Int64) async throws -> Bool { false }
     func recognizeTextDetail(_ image: CGImage, source: TextSource) async -> [FrameText] {
         source == .visionOCR ? await recognizeLiveImage(image) : []
     }
@@ -172,6 +175,16 @@ public struct HUDArchive: HUDDataSource {
         await liveOCR.detail(image, source: source)
     }
 
+    public func indexScreenText(_ reading: FrameText, frameID: Int64, timeMS: Int64) async throws -> Bool {
+        guard store.thumbs != nil, !reading.isBorrowed else { return false }
+        return try await store.pool.write { db in
+            try Task.checkCancellation()
+            return try ArchiveIngest.indexScreenText(
+                db, frameID: frameID, timeMS: timeMS,
+                reading: Observation(reading.source, reading.body, lines: reading.lines))
+        }
+    }
+
     public func releaseLiveOCR() async {
         await liveOCR.release()
     }
@@ -180,31 +193,23 @@ public struct HUDArchive: HUDDataSource {
 
     public func search(_ request: SearchRequest, cursor: String?) async throws -> SearchPage {
         let trimmed = request.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("@"), trimmed.count >= 2 {
+        if !request.fromSelection, trimmed.hasPrefix("@"), trimmed.count >= 2 {
             let person = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
             if !person.isEmpty {
-                return try searchPerson(person, timeRange: request.timeRange, cursor: cursor)
+                return try searchPerson(person, request: request, cursor: cursor)
             }
         }
         if request.mode == .semantic {
-            return try searchSemantic(trimmed, timeRange: request.timeRange, cursor: cursor)
+            return try searchSemantic(trimmed, request: request, cursor: cursor)
         }
 
         var args: Object = [
             "query": .string(request.query), "mode": .string(request.mode.rawValue),
-            "group_by": .string("segment"), "limit": .int(50), "max_chars": .int(32000),
+            "group_by": .string(request.fromSelection ? "none" : "segment"), "limit": .int(50),
+            "max_chars": .int(32000),
         ]
-        if let range = request.timeRange {
-            args["start_iso"] = .string(Timestamp.iso(range.lowerBound))
-            args["end_iso"] = .string(Timestamp.iso(max(range.lowerBound + 1, range.upperBound + 1)))
-        }
         if request.mode == .words { args["order"] = .string("relevance") }
-        switch request.source {
-        case .all: break
-        case .screen: args["sources"] = .array(TextSource.allCases.map { .string($0.name) })
-        case .meetings: args["sources"] = .array([.string("audio")])
-        }
-        if request.language != .all { args["language"] = .string(request.language.rawValue) }
+        Self.applyFilters(request, to: &args)
         if let cursor { args["cursor"] = .string(cursor) }
         let output: Object
         do { output = try service.call(.search, args) } catch ArchiveError.invalid {
@@ -218,19 +223,29 @@ public struct HUDArchive: HUDDataSource {
         let results = items.compactMap { Self.result($0, matcher: matcher, meetings: titles) }
         // In Words mode, if exact FTS5 returns 0 hits, fall back to cross-language HE<->EN semantic search.
         if results.isEmpty, cursor == nil, request.mode == .words, trimmed.count >= 3 {
-            return try searchSemantic(trimmed, timeRange: request.timeRange, cursor: nil)
+            return try searchSemantic(trimmed, request: request, cursor: nil)
         }
         return SearchPage(
             results: results, nextCursor: output["next_cursor"]?.string,
             deadlineReached: output["coverage"]?.object?["deadline_reached"] == .bool(true))
     }
 
-    private func searchPerson(_ person: String, timeRange: ClosedRange<Int64>?, cursor: String?) throws -> SearchPage {
-        var args: Object = ["person": .string(person), "limit": .int(50), "max_chars": .int(32000)]
-        if let range = timeRange {
+    private static func applyFilters(_ request: SearchRequest, to args: inout Object) {
+        if let range = request.timeRange {
             args["start_iso"] = .string(Timestamp.iso(range.lowerBound))
             args["end_iso"] = .string(Timestamp.iso(max(range.lowerBound + 1, range.upperBound + 1)))
         }
+        switch request.source {
+        case .all: break
+        case .screen: args["sources"] = .array(TextSource.allCases.map { .string($0.name) })
+        case .meetings: args["sources"] = .array([.string("audio")])
+        }
+        if request.language != .all { args["language"] = .string(request.language.rawValue) }
+    }
+
+    private func searchPerson(_ person: String, request: SearchRequest, cursor: String?) throws -> SearchPage {
+        var args: Object = ["person": .string(person), "limit": .int(50), "max_chars": .int(32000)]
+        Self.applyFilters(request, to: &args)
         if let cursor { args["cursor"] = .string(cursor) }
         let output = try service.call(.personTimeline, args)
         let items = output["items"]?.array?.compactMap(\.object) ?? []
@@ -270,15 +285,10 @@ public struct HUDArchive: HUDDataSource {
         return SearchPage(results: results, nextCursor: output["next_cursor"]?.string)
     }
 
-    private func searchSemantic(
-        _ query: String, timeRange: ClosedRange<Int64>?, cursor: String?
-    ) throws -> SearchPage {
+    private func searchSemantic(_ query: String, request: SearchRequest, cursor: String?) throws -> SearchPage {
         guard !query.isEmpty else { return SearchPage() }
         var args: Object = ["query": .string(query), "limit": .int(50), "max_chars": .int(32000)]
-        if let range = timeRange {
-            args["start_iso"] = .string(Timestamp.iso(range.lowerBound))
-            args["end_iso"] = .string(Timestamp.iso(max(range.lowerBound + 1, range.upperBound + 1)))
-        }
+        Self.applyFilters(request, to: &args)
         if let cursor { args["cursor"] = .string(cursor) }
         let output: Object
         do { output = try service.call(.semanticSearch, args) } catch ArchiveError.invalid { return SearchPage() }
@@ -586,13 +596,12 @@ public struct HUDArchive: HUDDataSource {
             }
             var texts = try fetchTexts(for: frameID)
             let ocrStatus: String = row["ocr_status"] ?? ""
-            let hasOCRGeometry = texts.contains {
-                ($0.source == .visionOCR || $0.source == .paddleOCRHe) && !$0.lines.isEmpty
-            }
+            let locatedSources = Set(texts.filter { !$0.lines.isEmpty }.map(\.source))
+            let needsDonorOCR = !locatedSources.contains(.visionOCR) || !locatedSources.contains(.paddleOCRHe)
             // A `skipped` frame is a visual duplicate of a recently indexed frame in the same app/segment.
-            // Inherit the nearest indexed frame's OCR geometry so Live Text selection and Copy Text work
-            // seamlessly on every single frame of the timeline — even the deduplicated ones!
-            if !hasOCRGeometry, ocrStatus == "skipped" {
+            // Inherit the nearest indexed frame's missing OCR sources so Live Text selection and Copy Text
+            // work seamlessly on every frame — even when one source was already inspected on this frame.
+            if needsDonorOCR, ocrStatus == "skipped" {
                 let segmentID: Int64 = row["segment_id"]
                 let capturedAtMS: Int64 = row["captured_at_ms"]
                 let bundleID: String = row["bundle_id"]
@@ -636,7 +645,8 @@ public struct HUDArchive: HUDDataSource {
                         $0.source == .visionOCR || $0.source == .paddleOCRHe
                     }
                     let existingSources = Set(texts.map(\.source))
-                    for item in donorOCR where !existingSources.contains(item.source) {
+                    for var item in donorOCR where !existingSources.contains(item.source) {
+                        item.isBorrowed = true
                         texts.append(item)
                     }
                 }

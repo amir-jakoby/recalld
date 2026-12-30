@@ -113,6 +113,7 @@ public final class HUDViewModel {
     // MARK: State
 
     public private(set) var query = ""
+    private var fromSelection = false
     public private(set) var mode = SearchMode.substring
     public private(set) var source = SourceFilter.all
     public private(set) var language = LanguageFilter.all
@@ -150,6 +151,7 @@ public final class HUDViewModel {
     public private(set) var showTextInspector = false
     /// Set while the playhead rests inside a recorded capture gap.
     public private(set) var captureOff: String?
+    var insideScreenRemoval: Bool { captureOff == TimelineGap.removedLabel }
 
     public private(set) var timeline: TimelineData?
     public private(set) var playheadMS: Int64 = 0
@@ -199,6 +201,7 @@ public final class HUDViewModel {
     private var wanted: (anchor: MomentAnchor, direction: Int, ticket: UInt64)?
     private var contexts: [Int64: FrameContext] = [:]
     private var contextOrder: [Int64] = []
+    private var inspectedCrops: [Int64: Set<CGRect>] = [:]
     private var timelineWanted: ClosedRange<Int64>?
     private var timelineStale = false
     private var following = true
@@ -249,10 +252,12 @@ public final class HUDViewModel {
         browsing = false
         isFullScreen = false
         query = ""
+        fromSelection = false
         timelineSpan = nil
         timelineStale = true
         contexts.removeAll()
         contextOrder.removeAll()
+        inspectedCrops.removeAll()
         showLiveEdge()
         runSearch()
         notify(.all)
@@ -288,6 +293,56 @@ public final class HUDViewModel {
         isFullScreen = false
     }
 
+    func prepareForScreenRemoval() {
+        stopScreenPlayback()
+        playback?.pause()
+        copyTask?.cancel()
+        resetScreenText()
+        engine.cancel()
+        companionEngine.cancel()
+        skim(to: nil)
+    }
+
+    /// A cut can also replace files and segment IDs on either side. Invalidate
+    /// every loaded window, not just the selected frame. Keep the user's query.
+    func screensRemoved(_ range: Range<Int64>, reload: Bool) {
+        deactivate()
+        engine.purgeDecodedScreens()
+        companionEngine.purgeDecodedScreens()
+        currentMoment = nil
+        momentIndex = nil
+        display = nil
+        context = nil
+        lastPrimaryDisplay = nil
+        lastPrimaryContext = nil
+        captureOff = nil
+        moments.removeAll()
+        contexts.removeAll()
+        contextOrder.removeAll()
+        inspectedCrops.removeAll()
+        selectedLine = nil
+        selectedLines = []
+        overlay = HistoricalFrameView.Overlay()
+        lastCopy = nil
+        timeline = nil
+        timelineStale = true
+        timeRange = .any
+        timeRangeBounds = nil
+        timeRangeSummary = nil
+        timelineSpan = nil
+        results = []
+        selectedResult = nil
+        nextCursor = nil
+        isSearching = false
+        playheadAnimated = false
+        playheadMS = range.upperBound
+        notify(reload ? .all : HUDChange.all.subtracting(.playhead))
+        if reload {
+            runSearch()
+            jump(toTime: range.upperBound)
+        }
+    }
+
     private func showLiveEdge() {
         guard let live = capture.liveFrames.latest, let image = try? live.pixels.cgImage() else { return }
         frameTicket = bump()
@@ -310,16 +365,51 @@ public final class HUDViewModel {
     // MARK: Query and filters
 
     var isLinkQuery: Bool {
+        guard !fromSelection else { return false }
         let prefix = query.trimmingCharacters(in: .whitespacesAndNewlines).prefix(14).lowercased()
         return prefix.hasPrefix("recalld://") || prefix.hasPrefix("recalld-dev://")
     }
 
     public func setQuery(_ text: String) {
-        guard text != query else { return }
+        guard text != query || fromSelection else { return }
+        fromSelection = false
         query = text
         browsing = false
         runSearch()
         notify(.query)
+    }
+
+    /// Reveal the results in a single search and keep the inspected frame in place
+    /// until the user chooses another occurrence.
+    func findEverywhere(_ selection: String) -> Bool {
+        let terms = selection.split(whereSeparator: \.isWhitespace)
+        guard !terms.isEmpty else { return false }
+        let text = terms.joined(separator: " ")
+        guard terms.count <= 64, text.utf8.count <= 8192 else {
+            showToast("Select a shorter phrase (up to 64 words and 8 KB)")
+            return false
+        }
+        stopScreenPlayback()
+        playback?.pause()
+        isFullScreen = false
+        sidebarCollapsed = false
+        browsing = false
+        mode = .substring
+        source = .all
+        language = .all
+        timePanelMode = nil
+        if timeRange != .any { timelineSpan = nil }
+        timeRange = .any
+        timeRangeBounds = nil
+        rangeSummaryTask?.cancel()
+        rangeSummaryTask = nil
+        timeRangeSummary = nil
+        query = text
+        fromSelection = true
+        runSearch()
+        navigationTicket = searchTicket
+        notify([.query, .filters, .layout, .timeline, .timePanel])
+        return true
     }
 
     public func setMode(_ next: SearchMode) {
@@ -590,7 +680,7 @@ public final class HUDViewModel {
     /// True when the HUD stage should render BOTH the foreground screen and the background
     /// meeting window side-by-side (or stacked in narrow split panes).
     public var showsDualWindows: Bool {
-        guard captureOff == nil, meetingVisualSource == .both, let companion = companionMoment,
+        guard captureOff == nil || insideScreenRemoval, meetingVisualSource == .both, let companion = companionMoment,
             companion.id != currentMoment?.id
         else { return false }
         return !companionMatchesForegroundWindow
@@ -636,7 +726,7 @@ public final class HUDViewModel {
     }
 
     private func loadCompanion(at timeMS: Int64) {
-        guard captureOff == nil else {
+        guard captureOff == nil || insideScreenRemoval else {
             clearCompanion()
             return
         }
@@ -716,11 +806,19 @@ public final class HUDViewModel {
         inspectViewport(textDetail.viewport)
     }
 
+    private var searchRequest: SearchRequest {
+        var request = SearchRequest(
+            query: query, mode: mode, source: source, language: language, timeRange: resolvedTimeRange)
+        request.fromSelection = fromSelection
+        return request
+    }
+
     private func runSearch() {
         let ticket = bump()
         searchTicket = ticket
         searchTask?.cancel()
         moreTask?.cancel()
+        moreTask = nil
         if isLinkQuery {
             // A pasted local link is an explicit navigation command on Return. Never let a
             // substring search move the player before the user accepts it.
@@ -728,8 +826,7 @@ public final class HUDViewModel {
             finishSearch(.success(SearchPage()), ticket: ticket)
             return
         }
-        let request = SearchRequest(
-            query: query, mode: mode, source: source, language: language, timeRange: resolvedTimeRange)
+        let request = searchRequest
         matcher = QueryMatcher(query, mode: mode)
         // Highlights on the frame already showing follow the query at once.
         refreshOverlay()
@@ -808,13 +905,12 @@ public final class HUDViewModel {
     private func loadMore() {
         guard let cursor = nextCursor, moreTask == nil else { return }
         let ticket = searchTicket
-        let request = SearchRequest(
-            query: query, mode: mode, source: source, language: language, timeRange: resolvedTimeRange)
+        let request = searchRequest
         moreTask = Task { [weak self, data] in
             let page = try? await data.search(request, cursor: cursor)
-            guard let self else { return }
+            guard let self, ticket == self.searchTicket else { return }
             self.moreTask = nil
-            guard ticket == self.searchTicket, let page else { return }
+            guard let page else { return }
             let known = Set(self.results.map(\.id))
             self.results += page.results.filter { !known.contains($0.id) }
             self.nextCursor = page.nextCursor
@@ -935,6 +1031,13 @@ public final class HUDViewModel {
             captureOff = nil
             display = nil
             engine.cancel()
+            if case .time(let time) = anchor {
+                playheadMS = time
+                if let gap = timeline?.gap(at: time, nowMS: now()), gap.screensRemoved {
+                    captureOff = gap.displayReason
+                    loadCompanion(at: time)
+                }
+            }
             refreshOverlay()
             return notify([.frame, .context])
         }
@@ -975,13 +1078,27 @@ public final class HUDViewModel {
     }
 
     private func gapReason(at timeMS: Int64, after moment: Moment) -> String? {
-        guard timeMS > moment.timeMS else { return nil }
-        return timeline?.gap(at: timeMS, nowMS: now())?.reason.replacingOccurrences(of: "_", with: " ")
+        guard let gap = timeline?.gap(at: timeMS, nowMS: now()) else { return nil }
+        if gap.screensRemoved {
+            // The meeting camera is an independent recording. Never blank its
+            // retained slides while crossing a gap in the display track.
+            if meetingVisualSource == .callWindow { return nil }
+            return gap.displayReason
+        }
+        return timeMS > moment.timeMS ? gap.displayReason : nil
     }
 
     /// Gaps arrive with the timeline, which can load after the frame under the playhead was
     /// chosen. A gap that turns out to cover the playhead takes that frame down.
     private func recheckGap() {
+        if moments.isEmpty, windowTask == nil, !insideScreenRemoval,
+            let gap = timeline?.gap(at: playheadMS, nowMS: now()), gap.screensRemoved
+        {
+            captureOff = gap.displayReason
+            loadCompanion(at: playheadMS)
+            notify([.frame, .context])
+            return
+        }
         guard let index = index(at: playheadMS), gapReason(at: playheadMS, after: moments[index]) != captureOff
         else { return }
         frameTicket = bump()
@@ -997,14 +1114,13 @@ public final class HUDViewModel {
         selectedLines = []
         staleTask?.cancel()
         if let instant, let off = gapReason(at: instant, after: moment) {
-            // Capture was off here. The last frame before the gap was not on screen, so
-            // nothing is shown rather than something untrue.
+            // A gap in the display track cannot inherit a neighboring image.
             captureOff = off
             currentMoment = nil
             context = nil
             display = nil
             engine.cancel()
-            clearCompanion()
+            if insideScreenRemoval { loadCompanion(at: playheadMS) } else { clearCompanion() }
             return refreshOverlay()
         }
         captureOff = nil
@@ -1130,6 +1246,9 @@ public final class HUDViewModel {
         liveOCRTask?.cancel()
         liveOCRTask = nil
         textDetail = ScreenTextDetail(viewport: viewport)
+        if let id = currentMoment?.id, let completed = inspectedCrops[id] {
+            textDetail.completed = completed
+        }
     }
 
     /// Keep inspecting while the drawer or zoom stays open across manual frame steps.
@@ -1175,10 +1294,30 @@ public final class HUDViewModel {
                 guard !observations.isEmpty, let latest = self.textDetail.pending ?? self.context else { continue }
                 let updated = await ScreenTextDetail.adding(observations, to: latest)
                 guard self.canInspect(context.frameID) else { return }
+                for text in updated.texts where !text.lines.isEmpty && !text.isBorrowed {
+                    guard observations.contains(where: { $0.source == text.source }),
+                        !latest.texts.contains(text)
+                    else { continue }
+                    await self.indexInspectedText(text, in: context)
+                    guard self.canInspect(context.frameID) else { return }
+                }
                 self.textDetail.pending = updated
                 self.applyPendingScreenText()
             }
-            if self.canInspect(context.frameID) { self.textDetail.completed.formUnion(remaining) }
+            if self.canInspect(context.frameID) {
+                self.textDetail.completed.formUnion(remaining)
+                if self.textDetail.pending == nil, self.contexts[context.frameID] != nil {
+                    self.inspectedCrops[context.frameID] = self.textDetail.completed
+                }
+            }
+        }
+    }
+
+    private func indexInspectedText(_ reading: FrameText, in context: FrameContext) async {
+        do {
+            _ = try await data.indexScreenText(reading, frameID: context.frameID, timeMS: context.timeMS)
+        } catch {
+            if canInspect(context.frameID) { showToast("Text is selectable, but indexing failed") }
         }
     }
 
@@ -1190,11 +1329,15 @@ public final class HUDViewModel {
     func applyPendingScreenText() {
         guard let ready = textDetail.pending, canInspect(ready.frameID), !isSelectingScreenText() else { return }
         textDetail.pending = nil
-        guard context != ready else { return }
-        context = ready
-        remember(ready)
-        refreshOverlay()
-        notify(.context)
+        if context != ready {
+            context = ready
+            remember(ready)
+            refreshOverlay()
+            notify(.context)
+        }
+        if !textDetail.completed.isEmpty, contexts[ready.frameID] != nil {
+            inspectedCrops[ready.frameID] = textDetail.completed
+        }
     }
 
     /// If the user is viewing a live/unindexed exact frame (e.g. captured 1s ago before
@@ -1227,6 +1370,15 @@ public final class HUDViewModel {
             guard !Task.isCancelled, self.currentMoment?.id == frameID, !extraTexts.isEmpty,
                 let latestCtx = self.context, latestCtx.frameID == frameID, latestCtx.geometry == nil
             else { return }
+            // Passive previews stay read-only. Explicit inspection can also recover
+            // text on ordinary displays whose original OCR had no locations.
+            if self.showTextInspector || self.textDetail.viewport != nil {
+                for text in extraTexts where !text.lines.isEmpty && text.source != .axLite {
+                    guard self.canInspect(frameID) else { return }
+                    await self.indexInspectedText(text, in: latestCtx)
+                    guard self.canInspect(frameID) else { return }
+                }
+            }
             // Older entries may have the OCR string but no character locations. Keep
             // that original body and allow the located reading to supply geometry.
             let existing = Set(latestCtx.texts.map(\.source))
@@ -1243,7 +1395,11 @@ public final class HUDViewModel {
 
     private func remember(_ loaded: FrameContext) {
         if contexts.updateValue(loaded, forKey: loaded.frameID) == nil { contextOrder.append(loaded.frameID) }
-        if contextOrder.count > 96 { contexts[contextOrder.removeFirst()] = nil }
+        if contextOrder.count > 96 {
+            let evicted = contextOrder.removeFirst()
+            contexts[evicted] = nil
+            inspectedCrops[evicted] = nil
+        }
     }
 
     /// Boxes are drawn only over the frame they were recognized on, never over a stand-in.
@@ -1291,6 +1447,7 @@ public final class HUDViewModel {
     }
 
     public var frameNote: String? {
+        if insideScreenRemoval { return TimelineGap.removedLabel }
         if let captureOff { return "Capture was off · \(captureOff)" }
         if moments.isEmpty, windowTask == nil { return results.isEmpty && !isSearching ? "Nothing captured yet" : nil }
         switch display?.note {
@@ -1610,6 +1767,7 @@ public final class HUDViewModel {
     private func showSurroundingTimeline() {
         guard currentMoment != nil else { return }
         query = ""
+        fromSelection = false
         runSearch()
         // Newer than the search just started, so its answer cannot move the viewer.
         navigationTicket = bump()
@@ -1668,7 +1826,8 @@ public final class HUDViewModel {
             // Nothing was on record here, and the viewer would say the same.
             skimWanted = nil
             skimPreview = SkimPreview(
-                timeMS: timeMS, appName: "Capture off", title: gap.reason.replacingOccurrences(of: "_", with: " "),
+                timeMS: timeMS, appName: gap.screensRemoved ? TimelineGap.removedLabel : "Capture off",
+                title: gap.screensRemoved ? "" : gap.displayReason,
                 captureOff: true)
             return notify(.skim)
         }
@@ -2316,7 +2475,7 @@ public final class HUDViewModel {
         return true
     }
 
-    private func showToast(_ text: String, succeeded: Bool = false) {
+    func showToast(_ text: String, succeeded: Bool = false) {
         toast = text
         toastSucceeded = succeeded
         notify(.toast)

@@ -1,6 +1,9 @@
 import AppKit
 import Carbon.HIToolbox
 import QuartzCore
+import RecalldCapture
+import RecalldCore
+import RecalldMedia
 
 /// The one HUD window. Borderless and non-activating: it takes the keyboard without making
 /// Recalld the active app, so the app in front keeps its windows and menu bar.
@@ -88,6 +91,13 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
     private var hiding = false
     private var localGestureMonitor: Any?
     private var appliedFullScreen = false
+    private(set) var screenRemovalTask: Task<Void, Never>?
+    private var confirmingScreenRemoval = false
+    private var committingScreenRemoval = false
+    var confirmScreenRemoval: @MainActor (NSAlert, NSWindow) async -> NSApplication.ModalResponse = { alert, panel in
+        guard panel.isVisible, panel.attachedSheet == nil else { return .cancel }
+        return await alert.beginSheetModal(for: panel)
+    }
 
     public init(data: any HUDDataSource, capture: any HUDCaptureControlling) {
         model = HUDViewModel(data: data, capture: capture)
@@ -102,7 +112,109 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
         panel.gestureRouter = { [weak self] in self?.handleGesture($0) ?? false }
         content.onFullScreenChange = { [weak self] full in self?.applyFullScreen(full) }
         model.onDismiss = { [weak self] in self?.hide(restoreFocus: $0) }
+        if let archive = data as? HUDArchive, archive.store.thumbs != nil,
+            capture is CaptureCoordinator || capture is DetachedCapture
+        {
+            content.railRangeBanner.deleteButton.onClick = { [weak self] in
+                self?.reviewScreenRemoval(in: archive.store, coordinator: capture as? CaptureCoordinator)
+            }
+        }
         content.layoutSubtreeIfNeeded()
+    }
+
+    private func reviewScreenRemoval(in store: DatabaseStore, coordinator: CaptureCoordinator?) {
+        guard screenRemovalTask == nil, case .custom = model.timeRange, let selection = model.timeRangeBounds else {
+            return
+        }
+        guard selection.lowerBound >= 0, selection.upperBound <= model.now(), selection.upperBound < Int64.max
+        else { return model.showToast("Select a time range in the past.") }
+        // The timeline's end is inclusive, even when a handle lands exactly on a frame.
+        let range = selection.lowerBound..<(selection.upperBound + 1)
+        screenRemovalTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.screenRemovalTask = nil
+                self.committingScreenRemoval = false
+            }
+            do {
+                let plan = try await ScreenRemoval.preview(in: store, range: range)
+                guard !Task.isCancelled, self.model.timeRangeBounds == selection else { return }
+                guard plan.frameCount > 0 else { return self.model.showToast("No screens in this selection") }
+                self.confirmingScreenRemoval = true
+                let reply = await self.confirmScreenRemoval(Self.screenRemovalAlert(plan), self.panel)
+                self.confirmingScreenRemoval = false
+                guard reply == .alertSecondButtonReturn, !Task.isCancelled,
+                    case .custom = self.model.timeRange, self.model.timeRangeBounds == selection
+                else { return }
+                self.committingScreenRemoval = true
+                self.model.prepareForScreenRemoval()
+                self.model.showToast("Deleting selected screens…", succeeded: true)
+                let outcome: ScreenRemoval.Outcome
+                if let coordinator {
+                    outcome = try await coordinator.deleteScreens(plan)
+                } else {
+                    outcome = try await plan.commit()
+                }
+                self.content.timeline.skim(toX: nil)
+                self.model.screensRemoved(range, reload: self.isVisible)
+                if outcome == .complete {
+                    self.model.showToast("Screens deleted · Meetings kept", succeeded: true)
+                } else {
+                    self.model.showToast("Removed from search · File cleanup pending")
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                switch error {
+                case ArchiveError.invalid:
+                    self.model.showToast("Select a time range in the past.")
+                case ArchiveError.expired, ArchiveError.revisionChanged:
+                    self.model.showToast("Selection changed or expired. Review it again.")
+                case ArchiveError.pending, ArchiveError.unavailable:
+                    self.model.showToast("Screen files are busy. Try again shortly.")
+                default:
+                    self.model.showToast("Couldn’t delete screens. Selection kept.")
+                }
+            }
+        }
+    }
+
+    static func screenRemovalAlert(_ plan: ScreenRemoval) -> NSAlert {
+        let date = DateFormatter()
+        date.locale = Locale(identifier: "en_US_POSIX")
+        date.calendar = Calendar(identifier: .gregorian)
+        date.timeZone = .current
+        let start = Date(timeIntervalSince1970: Double(plan.range.lowerBound) / 1000)
+        let end = Date(timeIntervalSince1970: Double(plan.range.upperBound - 1) / 1000)
+        let interval: String
+        if Calendar.current.isDate(start, inSameDayAs: end),
+            date.timeZone.secondsFromGMT(for: start) == date.timeZone.secondsFromGMT(for: end)
+        {
+            date.dateFormat = "EEE, MMM d, yyyy · zzz"
+            let day = date.string(from: start)
+            date.dateFormat = "HH:mm:ss.SSS"
+            interval = "\(day)\n\(date.string(from: start)) – \(date.string(from: end))"
+        } else {
+            date.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS Z"
+            interval = "\(date.string(from: start))\n\(date.string(from: end))"
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = plan.frameCount == 1 ? "Delete 1 screen frame?" : "Delete \(plan.frameCount) screen frames?"
+        let watched =
+            plan.watchedCount == 0
+            ? "" : " Includes \(plan.watchedCount) watched-window \(plan.watchedCount == 1 ? "frame" : "frames")."
+        alert.informativeText = """
+            \(interval)
+
+            This deletes screen recordings, thumbnails and indexed text for all apps, even with filters on.\(watched)
+
+            Meetings, call windows, audio, transcripts, summaries and backups stay intact. You can’t undo this.
+            """
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+        let remove = alert.addButton(withTitle: "Delete Screens")
+        remove.hasDestructiveAction = true
+        remove.keyEquivalent = ""
+        return alert
     }
 
     public var isVisible: Bool { panel.isVisible }
@@ -336,6 +448,8 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
         guard panel.isVisible, !hiding else { return }
         hiding = true
         defer { hiding = false }
+        if !committingScreenRemoval { screenRemovalTask?.cancel() }
+        if confirmingScreenRemoval, let sheet = panel.attachedSheet { panel.endSheet(sheet, returnCode: .cancel) }
         removeGestureMonitors()
         appliedFullScreen = false
         // A window that leaves the screen does not report the pointer leaving the strip.
@@ -351,6 +465,7 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
 
     /// A click in another app dismisses the HUD and leaves focus where the user put it.
     public func windowDidResignKey(_ notification: Notification) {
+        guard !confirmingScreenRemoval, panel.attachedSheet == nil else { return }
         hide(restoreFocus: false)
     }
 }

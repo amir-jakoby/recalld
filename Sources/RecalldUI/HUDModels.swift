@@ -201,7 +201,13 @@ public enum TimeRangeFilter: Sendable, Equatable {
         let clock = DateFormatter()
         clock.calendar = calendar
         clock.timeZone = calendar.timeZone
-        clock.dateFormat = "HH:mm"
+        if startMS / 1000 == endMS / 1000 {
+            clock.dateFormat = "HH:mm:ss.SSS"
+        } else if end.timeIntervalSince(start) < 60 {
+            clock.dateFormat = "HH:mm:ss"
+        } else {
+            clock.dateFormat = "HH:mm"
+        }
         let day = DateFormatter()
         day.calendar = calendar
         day.timeZone = calendar.timeZone
@@ -221,12 +227,16 @@ public enum TimeRangeFilter: Sendable, Equatable {
         formatter.calendar = calendar
         formatter.timeZone = calendar.timeZone
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        formatter.dateFormat = ms.isMultiple(of: 1000) ? "yyyy-MM-dd HH:mm:ss" : "yyyy-MM-dd HH:mm:ss.SSS"
         return formatter.string(from: Date(timeIntervalSince1970: Double(ms) / 1000))
     }
 
     /// Compact human duration (`45s`, `30m`, `1h 30m`, `2d 4h`).
     public static func formatDuration(_ durationMS: Int64) -> String {
+        if durationMS > 0, durationMS < 1000 { return "\(durationMS) ms" }
+        if durationMS > 0, durationMS < 10_000, !durationMS.isMultiple(of: 1000) {
+            return String(format: "%.3fs", Double(durationMS) / 1000)
+        }
         let sec = max(0, durationMS / 1000)
         if sec < 60 { return "\(sec)s" }
         if sec < 3600 {
@@ -373,7 +383,15 @@ public enum TimeInputParser {
         formatter.calendar = calendar
         formatter.timeZone = calendar.timeZone
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.defaultDate = nowDate
+        // Omitted seconds and milliseconds must never come from the current clock.
+        formatter.defaultDate = calendar.startOfDay(for: nowDate)
+        if let dot = trimmed.lastIndex(of: ".") {
+            let fraction = trimmed[trimmed.index(after: dot)...]
+            guard (1...3).contains(fraction.count), fraction.utf8.allSatisfy({ (48...57).contains($0) })
+            else { return nil }
+            formatter.dateFormat = trimmed.contains("T") ? "yyyy-MM-dd'T'HH:mm:ss.SSS" : "yyyy-MM-dd HH:mm:ss.SSS"
+            return formatter.date(from: trimmed).map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) }
+        }
         for fmt in explicitFormats {
             formatter.dateFormat = fmt
             if let parsed = formatter.date(from: trimmed) {
@@ -657,6 +675,8 @@ public struct FrameText: Sendable, Equatable {
     public let lines: [LineBox]
     /// Word locations for the paused viewer only, keyed by the line's UTF-8 start.
     var wordRects: [UInt32: [CGRect]] = [:]
+    /// A skipped frame may borrow a neighbor's overlay. Never publish it as this frame's text.
+    var isBorrowed = false
     public init(source: TextSource, body: String, lines: [LineBox] = []) {
         self.source = source
         self.body = body
@@ -810,6 +830,7 @@ public struct FrameContext: Sendable, Equatable {
         let source: TextSource = realHe.isEmpty ? .visionOCR : .paddleOCRHe
         var result = FrameText(source: source, body: body, lines: boxes)
         result.wordRects = words
+        result.isBorrowed = vision.isBorrowed || hebrew.isBorrowed
         return result
     }
 
@@ -856,6 +877,9 @@ public struct HUDResult: Sendable, Equatable, Identifiable {
 }
 
 public struct SearchRequest: Sendable, Equatable {
+    /// Selected screen text can look like an @person command or a local link.
+    /// Search every occurrence, including repeated mentions in the same meeting.
+    var fromSelection = false
     public var query: String
     public var mode: SearchMode
     public var source: SourceFilter
@@ -898,6 +922,10 @@ public struct TimelineSegment: Sendable, Equatable {
 }
 
 public struct TimelineGap: Sendable, Equatable {
+    static let screenRemoval = "screens_deleted"
+    static let removedLabel = "Screens deleted"
+    var screensRemoved: Bool { reason == Self.screenRemoval }
+    var displayReason: String { screensRemoved ? Self.removedLabel : reason.replacingOccurrences(of: "_", with: " ") }
     public let startMS: Int64
     /// Nil while the gap is still open.
     public let endMS: Int64?

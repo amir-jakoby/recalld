@@ -69,6 +69,20 @@ public final class LiveFrameRing: Sendable {
         }
     }
 
+    func discard(in range: Range<Int64>) {
+        state.withLock { state in
+            let kept = (1...capacity).reversed().compactMap {
+                state.slots[(state.next + capacity - $0) % capacity]
+            }.filter { !range.contains($0.frame.timeMS) }
+            var next = State(slots: Array(repeating: nil, count: capacity))
+            for item in kept {
+                next.slots[next.next] = item
+                next.next = (next.next + 1) % capacity
+            }
+            state = next
+        }
+    }
+
     func clear() {
         state.withLock { $0 = State(slots: Array(repeating: nil, count: capacity)) }
     }

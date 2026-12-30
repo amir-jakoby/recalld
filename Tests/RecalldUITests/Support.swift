@@ -54,6 +54,7 @@ final class FakeData: HUDDataSource {
         var thumbnails: [Int64: CGImage] = [:]
         var readText: (@Sendable (CGImage) async -> [FrameText])?
         var detailLanguages: [Bool] = []
+        var indexedDetails: [(Int64, FrameText)] = []
         var gaps: [TimelineGap] = []
         var timelineMeetings: [TimelineMeeting] = []
         var windowReads = 0
@@ -116,6 +117,11 @@ final class FakeData: HUDDataSource {
         state.withLock { $0.detailLanguages.append(source == .paddleOCRHe) }
         let read = state.withLock { $0.readText }
         return await read?(image) ?? []
+    }
+
+    func indexScreenText(_ reading: FrameText, frameID: Int64, timeMS: Int64) async throws -> Bool {
+        state.withLock { $0.indexedDetails.append((frameID, reading)) }
+        return true
     }
 
     func moments(around anchor: MomentAnchor, radius: Int) async throws -> MomentWindow {
