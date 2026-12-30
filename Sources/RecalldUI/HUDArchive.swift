@@ -196,11 +196,11 @@ public struct HUDArchive: HUDDataSource {
         if !request.fromSelection, trimmed.hasPrefix("@"), trimmed.count >= 2 {
             let person = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
             if !person.isEmpty {
-                return try searchPerson(person, timeRange: request.timeRange, cursor: cursor)
+                return try searchPerson(person, request: request, cursor: cursor)
             }
         }
         if request.mode == .semantic {
-            return try searchSemantic(trimmed, timeRange: request.timeRange, cursor: cursor)
+            return try searchSemantic(trimmed, request: request, cursor: cursor)
         }
 
         var args: Object = [
@@ -208,17 +208,8 @@ public struct HUDArchive: HUDDataSource {
             "group_by": .string(request.fromSelection ? "none" : "segment"), "limit": .int(50),
             "max_chars": .int(32000),
         ]
-        if let range = request.timeRange {
-            args["start_iso"] = .string(Timestamp.iso(range.lowerBound))
-            args["end_iso"] = .string(Timestamp.iso(max(range.lowerBound + 1, range.upperBound + 1)))
-        }
         if request.mode == .words { args["order"] = .string("relevance") }
-        switch request.source {
-        case .all: break
-        case .screen: args["sources"] = .array(TextSource.allCases.map { .string($0.name) })
-        case .meetings: args["sources"] = .array([.string("audio")])
-        }
-        if request.language != .all { args["language"] = .string(request.language.rawValue) }
+        Self.applyFilters(request, to: &args)
         if let cursor { args["cursor"] = .string(cursor) }
         let output: Object
         do { output = try service.call(.search, args) } catch ArchiveError.invalid {
@@ -232,19 +223,29 @@ public struct HUDArchive: HUDDataSource {
         let results = items.compactMap { Self.result($0, matcher: matcher, meetings: titles) }
         // In Words mode, if exact FTS5 returns 0 hits, fall back to cross-language HE<->EN semantic search.
         if results.isEmpty, cursor == nil, request.mode == .words, trimmed.count >= 3 {
-            return try searchSemantic(trimmed, timeRange: request.timeRange, cursor: nil)
+            return try searchSemantic(trimmed, request: request, cursor: nil)
         }
         return SearchPage(
             results: results, nextCursor: output["next_cursor"]?.string,
             deadlineReached: output["coverage"]?.object?["deadline_reached"] == .bool(true))
     }
 
-    private func searchPerson(_ person: String, timeRange: ClosedRange<Int64>?, cursor: String?) throws -> SearchPage {
-        var args: Object = ["person": .string(person), "limit": .int(50), "max_chars": .int(32000)]
-        if let range = timeRange {
+    private static func applyFilters(_ request: SearchRequest, to args: inout Object) {
+        if let range = request.timeRange {
             args["start_iso"] = .string(Timestamp.iso(range.lowerBound))
             args["end_iso"] = .string(Timestamp.iso(max(range.lowerBound + 1, range.upperBound + 1)))
         }
+        switch request.source {
+        case .all: break
+        case .screen: args["sources"] = .array(TextSource.allCases.map { .string($0.name) })
+        case .meetings: args["sources"] = .array([.string("audio")])
+        }
+        if request.language != .all { args["language"] = .string(request.language.rawValue) }
+    }
+
+    private func searchPerson(_ person: String, request: SearchRequest, cursor: String?) throws -> SearchPage {
+        var args: Object = ["person": .string(person), "limit": .int(50), "max_chars": .int(32000)]
+        Self.applyFilters(request, to: &args)
         if let cursor { args["cursor"] = .string(cursor) }
         let output = try service.call(.personTimeline, args)
         let items = output["items"]?.array?.compactMap(\.object) ?? []
@@ -284,15 +285,10 @@ public struct HUDArchive: HUDDataSource {
         return SearchPage(results: results, nextCursor: output["next_cursor"]?.string)
     }
 
-    private func searchSemantic(
-        _ query: String, timeRange: ClosedRange<Int64>?, cursor: String?
-    ) throws -> SearchPage {
+    private func searchSemantic(_ query: String, request: SearchRequest, cursor: String?) throws -> SearchPage {
         guard !query.isEmpty else { return SearchPage() }
         var args: Object = ["query": .string(query), "limit": .int(50), "max_chars": .int(32000)]
-        if let range = timeRange {
-            args["start_iso"] = .string(Timestamp.iso(range.lowerBound))
-            args["end_iso"] = .string(Timestamp.iso(max(range.lowerBound + 1, range.upperBound + 1)))
-        }
+        Self.applyFilters(request, to: &args)
         if let cursor { args["cursor"] = .string(cursor) }
         let output: Object
         do { output = try service.call(.semanticSearch, args) } catch ArchiveError.invalid { return SearchPage() }

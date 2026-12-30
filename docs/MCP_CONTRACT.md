@@ -238,10 +238,10 @@ Reads the local bilingual extractive brief (decisions, action items, open questi
 Finds recent compiler errors, stack traces, exceptions, and HTTP 5xx alerts seen on screen (optional `start_iso`, `end_iso`, `bundle_id`, `limit`).
 
 ### 12. `person_timeline`
-Returns a unified chronological timeline of meetings, transcript utterances, and screens mentioning `person` (required `person`, optional `start_iso`, `end_iso`, `limit`).
+Returns a unified chronological timeline of meetings, transcript utterances, and screens mentioning `person` (required `person`, optional `start_iso`, `end_iso`, `sources`, `language`, `limit`).
 
 ### 13. `semantic_search`
-Searches screens, transcripts, and meeting briefs by cross-language English/Hebrew meaning using local embeddings (required `query`, optional `start_iso`, `end_iso`, `limit`).
+Searches screens, transcripts, and meeting briefs by cross-language English/Hebrew meaning using local embeddings (required `query`, optional `start_iso`, `end_iso`, `sources`, `language`, `limit`).
 
 ### 14. `list_meeting_events`
 Reads durable meeting lifecycle events (`meeting_started`, `meeting_ended`, `transcript_ready`) ordered by monotonic `seq` with a resumable `checkpoint` bound to archive epoch, scope, and filters (`after` checkpoint / `"now"` / `"beginning"`, `events`, `min_speech_ms`, `limit` `1...200`). Event items intentionally omit titles, participant names, and transcript excerpts.

@@ -163,10 +163,13 @@ extension SearchService {
                 return a.key.id > b.key.id
             }
 
+        let filters = QueryFilters(request.args)
         var liveTop: [DenseHit] = []
         liveTop.reserveCapacity(Self.rrfDepth)
         for hit in sorted {
-            guard try Self.semanticSourceIsLive(db, kind: hit.key.kind, id: hit.key.id, snapshot: request.frozen)
+            guard
+                try Self.semanticSourceIsLive(
+                    db, kind: hit.key.kind, id: hit.key.id, snapshot: request.frozen, filters: filters)
             else { continue }
             liveTop.append(hit)
             if liveTop.count >= Self.rrfDepth { break }
@@ -181,6 +184,8 @@ extension SearchService {
     private func authorizedNeuralWindowRows(
         _ db: Database, _ request: Request, generation: String, dim: Int
     ) throws -> [Row] {
+        let filters = QueryFilters(request.args)
+        guard filters.includeScreens || filters.includeAudio else { return [] }
         var allowedBundles: [String]? = request.scope.apps
         if let requestedBundle = request.args["bundle_id"]?.string {
             if let scoped = allowedBundles {
@@ -196,8 +201,45 @@ extension SearchService {
         baseFilter.clauses.append("w.indexed_seq <= \(baseFilter.bind(request.frozen.max_published_seq))")
         if request.start != .min { baseFilter.clauses.append("w.captured_at_ms >= \(baseFilter.bind(request.start))") }
         if request.end != .max { baseFilter.clauses.append("w.captured_at_ms < \(baseFilter.bind(request.end))") }
+        if let kinds = filters.allowedVectorKindsSQL {
+            baseFilter.clauses.append("w.item_kind IN (\(kinds))")
+        }
 
         guard let bundles = allowedBundles else {
+            if filters.isFiltered {
+                var branches: [String] = []
+                if filters.includeScreens {
+                    var inner = [
+                        "o.frame_id = w.item_id",
+                        "o.published_seq <= \(baseFilter.bind(request.frozen.max_published_seq))",
+                    ]
+                    if !filters.hasAllScreenSources {
+                        inner.append("o.source_code IN (\(filters.screenSourceListSQL))")
+                    }
+                    if let glob = filters.scriptGlobSQL { inner.append("o.body GLOB \(glob)") }
+                    branches.append(
+                        "(w.item_kind = 'frame' AND EXISTS (SELECT 1 FROM text_observations o WHERE \(inner.joined(separator: " AND "))))"
+                    )
+                }
+                if filters.includeAudio {
+                    var tInner = [
+                        "t.id = w.item_id", "t.is_final = 1",
+                        "t.published_seq <= \(baseFilter.bind(request.frozen.max_published_seq))",
+                    ]
+                    if filters.isLanguageFiltered {
+                        tInner.append("t.language IN (\(baseFilter.bind(filters.language)),'he-en')")
+                    }
+                    branches.append(
+                        "(w.item_kind = 'transcript' AND EXISTS (SELECT 1 FROM transcript_chunks t WHERE \(tInner.joined(separator: " AND "))))"
+                    )
+                    var bInner = ["b.meeting_id = w.item_id", "m.brief_status = 'done'"]
+                    if let briefClause = filters.briefLanguageClause(alias: "b") { bInner.append(briefClause) }
+                    branches.append(
+                        "(w.item_kind = 'brief' AND EXISTS (SELECT 1 FROM meeting_briefs b JOIN meetings m ON m.id = b.meeting_id WHERE \(bInner.joined(separator: " AND "))))"
+                    )
+                }
+                baseFilter.clauses.append("(\(branches.joined(separator: " OR ")))")
+            }
             return try Row.fetchAll(
                 db,
                 sql: """
@@ -210,31 +252,63 @@ extension SearchService {
         }
         guard !bundles.isEmpty else { return [] }
 
-        // Owner-driven authorized scan across frames, transcripts, and briefs.
+        // Owner-driven authorized scan across enabled item kinds.
         var scoped = baseFilter
-        let frameBundles = bundles.map { scoped.bind($0) }.joined(separator: ",")
-        let transcriptBundles = bundles.map { scoped.bind($0) }.joined(separator: ",")
-        let briefBundles = bundles.map { scoped.bind($0) }.joined(separator: ",")
-        return try Row.fetchAll(
-            db,
-            sql: """
+        var unions: [String] = []
+        if filters.includeScreens {
+            let frameBundles = bundles.map { scoped.bind($0) }.joined(separator: ",")
+            var extra = ""
+            if filters.isFiltered {
+                var inner = [
+                    "o.frame_id = f.id",
+                    "o.published_seq <= \(scoped.bind(request.frozen.max_published_seq))",
+                ]
+                if !filters.hasAllScreenSources { inner.append("o.source_code IN (\(filters.screenSourceListSQL))") }
+                if let glob = filters.scriptGlobSQL { inner.append("o.body GLOB \(glob)") }
+                extra = " AND EXISTS (SELECT 1 FROM text_observations o WHERE \(inner.joined(separator: " AND ")))"
+            }
+            unions.append(
+                """
                 SELECT w.item_kind, w.item_id, w.captured_at_ms, w.vec_q8
                 FROM apps a
                 JOIN segments s ON s.app_id = a.id
                 JOIN frames f ON f.segment_id = s.id
                 JOIN neural_windows w ON w.generation = ?1 AND w.item_kind = 'frame' AND w.item_id = f.id
-                WHERE a.bundle_id IN (\(frameBundles)) AND \(scoped.sql)
-                UNION ALL
+                WHERE a.bundle_id IN (\(frameBundles)) AND \(baseFilter.sql)\(extra)
+                """)
+        }
+        if filters.includeAudio {
+            let transcriptBundles = bundles.map { scoped.bind($0) }.joined(separator: ",")
+            var tExtra = ""
+            if filters.isLanguageFiltered {
+                tExtra = " AND t.language IN (\(scoped.bind(filters.language)),'he-en')"
+            }
+            unions.append(
+                """
                 SELECT w.item_kind, w.item_id, w.captured_at_ms, w.vec_q8
                 FROM meetings m
                 JOIN transcript_chunks t ON t.meeting_id = m.id
                 JOIN neural_windows w ON w.generation = ?1 AND w.item_kind = 'transcript' AND w.item_id = t.id
-                WHERE m.source_bundle_id IN (\(transcriptBundles)) AND \(scoped.sql)
-                UNION ALL
+                WHERE m.source_bundle_id IN (\(transcriptBundles)) AND \(baseFilter.sql)\(tExtra)
+                """)
+            let briefBundles = bundles.map { scoped.bind($0) }.joined(separator: ",")
+            var bExtra = ""
+            if let briefClause = filters.briefLanguageClause(alias: "b") {
+                bExtra = " AND EXISTS (SELECT 1 FROM meeting_briefs b WHERE b.meeting_id = m.id AND \(briefClause))"
+            }
+            unions.append(
+                """
                 SELECT w.item_kind, w.item_id, w.captured_at_ms, w.vec_q8
                 FROM meetings m
                 JOIN neural_windows w ON w.generation = ?1 AND w.item_kind = 'brief' AND w.item_id = m.id
-                WHERE m.source_bundle_id IN (\(briefBundles)) AND \(scoped.sql)
+                WHERE m.source_bundle_id IN (\(briefBundles)) AND \(baseFilter.sql)\(bExtra)
+                """)
+        }
+        guard !unions.isEmpty else { return [] }
+        return try Row.fetchAll(
+            db,
+            sql: """
+                \(unions.joined(separator: "\nUNION ALL\n"))
                 ORDER BY captured_at_ms DESC
                 LIMIT \(Self.maxNeuralRowsScanned)
                 """, arguments: scoped.arguments)
@@ -246,6 +320,7 @@ extension SearchService {
     private func rawLexicalCandidates(
         _ db: Database, _ request: Request, query: String
     ) throws -> [(key: ItemKey, time: Int64)] {
+        let filters = QueryFilters(request.args)
         let tokens = query.split(whereSeparator: \.isWhitespace).map(String.init).filter { !$0.isEmpty }
         guard !tokens.isEmpty else { return [] }
 
@@ -267,111 +342,119 @@ extension SearchService {
             bestByKey[key] = LexHit(key: key, rankScore: score, time: time)
         }
 
-        // A. Screen words FTS (BM25; more negative bm25() is a stronger match).
-        var sf = request.filter(time: "o.captured_at_ms", app: "a.bundle_id")
-        sf.clauses.append("o.frame_id <= \(sf.bind(request.frozen.max_capture_id))")
-        sf.clauses.append("o.published_seq <= \(sf.bind(request.frozen.max_published_seq))")
-        let wordsBind = sf.bind(wordsMatch)
-        if let rows = try? Row.fetchAll(
-            db,
-            sql: """
-                SELECT o.frame_id, o.captured_at_ms, bm25(text_words_fts) AS rank
-                FROM text_words_fts
-                JOIN text_observations o ON o.id = text_words_fts.rowid
-                JOIN apps a ON a.id = o.app_id
-                WHERE text_words_fts MATCH \(wordsBind) AND \(sf.sql)
-                ORDER BY rank ASC, o.id DESC
-                LIMIT \(Self.rrfDepth)
-                """, arguments: sf.arguments)
-        {
-            for (idx, row) in rows.enumerated() {
-                let key = ItemKey(kind: "frame", id: row["frame_id"])
-                record(key, score: 100.0 - Double(idx), time: row["captured_at_ms"])
-            }
-        }
-
-        // B. Screen literal trigram FTS (exact tokens / error codes / Hebrew stems).
-        let trigramTerms = tokens.filter { $0.unicodeScalars.count >= 3 }.prefix(4)
-        for term in trigramTerms {
-            let scalars = Array(term.unicodeScalars.prefix(34))
-            let grams = (0..<(scalars.count - 2)).map { i in
-                quoteFTS(String(String.UnicodeScalarView(scalars[i...(i + 2)])))
-            }
-            let triMatch = "(" + grams.joined(separator: " AND ") + ")"
-            var lf = request.filter(time: "o.captured_at_ms", app: "a.bundle_id")
-            lf.clauses.append("o.frame_id <= \(lf.bind(request.frozen.max_capture_id))")
-            lf.clauses.append("o.published_seq <= \(lf.bind(request.frozen.max_published_seq))")
-            let triBind = lf.bind(triMatch)
+        if filters.includeScreens {
+            // A. Screen words FTS (BM25; more negative bm25() is a stronger match).
+            var sf = request.filter(time: "o.captured_at_ms", app: "a.bundle_id")
+            sf.clauses.append("o.frame_id <= \(sf.bind(request.frozen.max_capture_id))")
+            sf.clauses.append("o.published_seq <= \(sf.bind(request.frozen.max_published_seq))")
+            filters.applyScreen(to: &sf, alias: "o")
+            let wordsBind = sf.bind(wordsMatch)
             if let rows = try? Row.fetchAll(
                 db,
                 sql: """
-                    SELECT o.frame_id, o.captured_at_ms
-                    FROM text_literal_fts
-                    JOIN text_observations o ON o.id = text_literal_fts.rowid
+                    SELECT o.frame_id, o.captured_at_ms, bm25(text_words_fts) AS rank
+                    FROM text_words_fts
+                    JOIN text_observations o ON o.id = text_words_fts.rowid
                     JOIN apps a ON a.id = o.app_id
-                    WHERE text_literal_fts MATCH \(triBind) AND \(lf.sql)
-                    ORDER BY o.captured_at_ms DESC, o.id DESC
-                    LIMIT 25
-                    """, arguments: lf.arguments)
+                    WHERE text_words_fts MATCH \(wordsBind) AND \(sf.sql)
+                    ORDER BY rank ASC, o.id DESC
+                    LIMIT \(Self.rrfDepth)
+                    """, arguments: sf.arguments)
             {
                 for (idx, row) in rows.enumerated() {
                     let key = ItemKey(kind: "frame", id: row["frame_id"])
-                    record(key, score: 85.0 - Double(idx), time: row["captured_at_ms"])
+                    record(key, score: 100.0 - Double(idx), time: row["captured_at_ms"])
+                }
+            }
+
+            // B. Screen literal trigram FTS (exact tokens / error codes / Hebrew stems).
+            let trigramTerms = tokens.filter { $0.unicodeScalars.count >= 3 }.prefix(4)
+            for term in trigramTerms {
+                let scalars = Array(term.unicodeScalars.prefix(34))
+                let grams = (0..<(scalars.count - 2)).map { i in
+                    quoteFTS(String(String.UnicodeScalarView(scalars[i...(i + 2)])))
+                }
+                let triMatch = "(" + grams.joined(separator: " AND ") + ")"
+                var lf = request.filter(time: "o.captured_at_ms", app: "a.bundle_id")
+                lf.clauses.append("o.frame_id <= \(lf.bind(request.frozen.max_capture_id))")
+                lf.clauses.append("o.published_seq <= \(lf.bind(request.frozen.max_published_seq))")
+                filters.applyScreen(to: &lf, alias: "o")
+                let triBind = lf.bind(triMatch)
+                if let rows = try? Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT o.frame_id, o.captured_at_ms
+                        FROM text_literal_fts
+                        JOIN text_observations o ON o.id = text_literal_fts.rowid
+                        JOIN apps a ON a.id = o.app_id
+                        WHERE text_literal_fts MATCH \(triBind) AND \(lf.sql)
+                        ORDER BY o.captured_at_ms DESC, o.id DESC
+                        LIMIT 25
+                        """, arguments: lf.arguments)
+                {
+                    for (idx, row) in rows.enumerated() {
+                        let key = ItemKey(kind: "frame", id: row["frame_id"])
+                        record(key, score: 85.0 - Double(idx), time: row["captured_at_ms"])
+                    }
                 }
             }
         }
 
-        // C. Transcript words FTS (finalized chunks only).
-        var tf = request.filter(time: "t.started_at_ms", app: "m.source_bundle_id")
-        tf.clauses.append("t.id <= \(tf.bind(request.frozen.max_audio_id))")
-        tf.clauses.append("t.is_final = 1 AND t.published_seq <= \(tf.bind(request.frozen.max_published_seq))")
-        let tWordsBind = tf.bind(wordsMatch)
-        if let rows = try? Row.fetchAll(
-            db,
-            sql: """
-                SELECT t.id, t.started_at_ms, bm25(transcript_words_fts) AS rank
-                FROM transcript_words_fts
-                JOIN transcript_chunks t ON t.id = transcript_words_fts.rowid
-                LEFT JOIN meetings m ON m.id = t.meeting_id
-                WHERE transcript_words_fts MATCH \(tWordsBind) AND \(tf.sql)
-                ORDER BY rank ASC, t.id DESC
-                LIMIT \(Self.rrfDepth)
-                """, arguments: tf.arguments)
-        {
-            for (idx, row) in rows.enumerated() {
-                let key = ItemKey(kind: "transcript", id: row["id"])
-                record(key, score: 100.0 - Double(idx), time: row["started_at_ms"])
-            }
-        }
-
-        // D. Authorized finalized meeting briefs lexical matching (keeps briefs in two-channel RRF).
-        let loweredTokens = tokens.map { $0.lowercased() }.filter { $0.count >= 2 }
-        if !loweredTokens.isEmpty {
-            var bf = request.filter(time: "m.started_at_ms", app: "m.source_bundle_id")
-            bf.clauses.append("m.id <= \(bf.bind(request.frozen.max_meeting_id))")
-            bf.clauses.append("m.brief_status = 'done'")
+        if filters.includeAudio {
+            // C. Transcript words FTS (finalized chunks only).
+            var tf = request.filter(time: "t.started_at_ms", app: "m.source_bundle_id")
+            tf.clauses.append("t.id <= \(tf.bind(request.frozen.max_audio_id))")
+            tf.clauses.append("t.is_final = 1 AND t.published_seq <= \(tf.bind(request.frozen.max_published_seq))")
+            filters.applyTranscript(to: &tf, alias: "t")
+            let tWordsBind = tf.bind(wordsMatch)
             if let rows = try? Row.fetchAll(
                 db,
                 sql: """
-                    SELECT b.meeting_id, m.started_at_ms, b.summary, b.decisions_json, b.action_items_json
-                    FROM meeting_briefs b
-                    JOIN meetings m ON m.id = b.meeting_id
-                    WHERE \(bf.sql)
-                    ORDER BY m.started_at_ms DESC
-                    LIMIT 200
-                    """, arguments: bf.arguments)
+                    SELECT t.id, t.started_at_ms, bm25(transcript_words_fts) AS rank
+                    FROM transcript_words_fts
+                    JOIN transcript_chunks t ON t.id = transcript_words_fts.rowid
+                    LEFT JOIN meetings m ON m.id = t.meeting_id
+                    WHERE transcript_words_fts MATCH \(tWordsBind) AND \(tf.sql)
+                    ORDER BY rank ASC, t.id DESC
+                    LIMIT \(Self.rrfDepth)
+                    """, arguments: tf.arguments)
             {
-                for row in rows {
-                    let combined =
-                        ((row["summary"] as String? ?? "") + " "
-                        + (row["decisions_json"] as String? ?? "") + " "
-                        + (row["action_items_json"] as String? ?? "")).lowercased()
-                    var hits = 0
-                    for tok in loweredTokens where combined.contains(tok) { hits += 1 }
-                    if hits > 0 {
-                        let frac = Double(hits) / Double(loweredTokens.count)
-                        let key = ItemKey(kind: "brief", id: row["meeting_id"])
-                        record(key, score: 70.0 + frac * 30.0, time: row["started_at_ms"])
+                for (idx, row) in rows.enumerated() {
+                    let key = ItemKey(kind: "transcript", id: row["id"])
+                    record(key, score: 100.0 - Double(idx), time: row["started_at_ms"])
+                }
+            }
+
+            // D. Authorized finalized meeting briefs lexical matching (keeps briefs in two-channel RRF).
+            let loweredTokens = tokens.map { $0.lowercased() }.filter { $0.count >= 2 }
+            if !loweredTokens.isEmpty {
+                var bf = request.filter(time: "m.started_at_ms", app: "m.source_bundle_id")
+                bf.clauses.append("m.id <= \(bf.bind(request.frozen.max_meeting_id))")
+                bf.clauses.append("m.brief_status = 'done'")
+                filters.applyBrief(to: &bf, alias: "b")
+                if let rows = try? Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT b.meeting_id, m.started_at_ms, b.summary, b.decisions_json, b.action_items_json
+                        FROM meeting_briefs b
+                        JOIN meetings m ON m.id = b.meeting_id
+                        WHERE \(bf.sql)
+                        ORDER BY m.started_at_ms DESC
+                        LIMIT 200
+                        """, arguments: bf.arguments)
+                {
+                    for row in rows {
+                        let combined =
+                            ((row["summary"] as String? ?? "") + " "
+                            + (row["decisions_json"] as String? ?? "") + " "
+                            + (row["action_items_json"] as String? ?? "")).lowercased()
+                        var hits = 0
+                        for tok in loweredTokens where combined.contains(tok) { hits += 1 }
+                        if hits > 0 {
+                            let frac = Double(hits) / Double(loweredTokens.count)
+                            let key = ItemKey(kind: "brief", id: row["meeting_id"])
+                            record(key, score: 70.0 + frac * 30.0, time: row["started_at_ms"])
+                        }
                     }
                 }
             }
@@ -391,9 +474,15 @@ extension SearchService {
         queryAnalysis: CrossLingualEmbedder.QueryAnalysis,
         seenSegments: inout Set<Int64>, seenSnippets: inout Set<String>
     ) throws -> Object? {
+        let filters = QueryFilters(request.args)
         let roundedScore = (score * 1000.0).rounded() / 1000.0
         switch key.kind {
         case "frame":
+            guard filters.includeScreens else { return nil }
+            var f = Filter()
+            f.clauses.append("o.frame_id = \(f.bind(key.id))")
+            f.clauses.append("o.published_seq <= \(f.bind(request.frozen.max_published_seq))")
+            filters.applyScreen(to: &f, alias: "o")
             guard
                 let row = try Row.fetchOne(
                     db,
@@ -404,9 +493,9 @@ extension SearchService {
                         JOIN frames r ON r.id = o.frame_id
                         JOIN segments s ON s.id = r.segment_id
                         JOIN apps a ON a.id = o.app_id
-                        WHERE o.frame_id = ? AND o.published_seq <= ?
+                        WHERE \(f.sql)
                         ORDER BY o.source_code ASC, o.id ASC LIMIT 1
-                        """, arguments: [key.id, request.frozen.max_published_seq])
+                        """, arguments: f.arguments)
             else { return nil }
             let segID: Int64 = row["segment_id"]
             guard seenSegments.insert(segID).inserted else { return nil }
@@ -429,6 +518,12 @@ extension SearchService {
             ]
 
         case "transcript":
+            guard filters.includeAudio else { return nil }
+            var f = Filter()
+            f.clauses.append("t.id = \(f.bind(key.id))")
+            f.clauses.append("t.is_final = 1")
+            f.clauses.append("t.published_seq <= \(f.bind(request.frozen.max_published_seq))")
+            filters.applyTranscript(to: &f, alias: "t")
             guard
                 let row = try Row.fetchOne(
                     db,
@@ -436,8 +531,8 @@ extension SearchService {
                         SELECT t.id, t.meeting_id, t.started_at_ms, t.speaker_label, t.text, m.title
                         FROM transcript_chunks t
                         LEFT JOIN meetings m ON m.id = t.meeting_id
-                        WHERE t.id = ? AND t.is_final = 1 AND t.published_seq <= ?
-                        """, arguments: [key.id, request.frozen.max_published_seq])
+                        WHERE \(f.sql)
+                        """, arguments: f.arguments)
             else { return nil }
             let t: Int64 = row["started_at_ms"]
             return [
@@ -452,6 +547,11 @@ extension SearchService {
             ]
 
         case "brief":
+            guard filters.includeAudio else { return nil }
+            var f = Filter()
+            f.clauses.append("b.meeting_id = \(f.bind(key.id))")
+            f.clauses.append("m.brief_status = 'done'")
+            filters.applyBrief(to: &f, alias: "b")
             guard
                 let row = try Row.fetchOne(
                     db,
@@ -459,8 +559,8 @@ extension SearchService {
                         SELECT b.meeting_id, m.started_at_ms, m.title, b.summary
                         FROM meeting_briefs b
                         JOIN meetings m ON m.id = b.meeting_id
-                        WHERE b.meeting_id = ? AND m.brief_status = 'done'
-                        """, arguments: [key.id])
+                        WHERE \(f.sql)
+                        """, arguments: f.arguments)
             else { return nil }
             let t: Int64 = row["started_at_ms"]
             return [
