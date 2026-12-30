@@ -12,7 +12,7 @@ import Synchronization
 actor ArchiveIndexer {
     private let store: DatabaseStore
     private let frames: LiveFrameRing
-    private let decoder = HEVCDecoder()
+    private var decoder = HEVCDecoder()
     private let ocr: any ScreenTextExtracting
     private let speech: any MeetingTranscribing
     private let diarizer: any MeetingDiarizing
@@ -68,7 +68,8 @@ actor ArchiveIndexer {
     private var forceDrainPictures = false
     private var forceDrainAudio = false
     private var forcedAudioMeetingID: Int64?
-    private var picturesActive: Bool { (enabled && picturesEnabled) || forceDrainPictures }
+    private var editingScreens = false
+    private var picturesActive: Bool { !editingScreens && ((enabled && picturesEnabled) || forceDrainPictures) }
     private var audioActive: Bool { enabled || forcedAudioMeetingID != nil || forceDrainAudio }
     private var audioPriority = false
     private var audioWaiters: [CheckedContinuation<Void, Never>] = []
@@ -152,6 +153,26 @@ actor ArchiveIndexer {
                 }
             }
         }
+    }
+
+    /// Discard any decoded GOPs and OCR baselines before the affected files
+    /// change. The archive owns the work queue. Interrupted rows stay pending.
+    func suspendScreenIndexing() async {
+        editingScreens = true
+        pictures?.cancel()
+        await pictures?.value
+        decoder = HEVCDecoder()
+        segmentVisuals.removeAll()
+        fuzzyAnchor = nil
+        appLumaLRU.removeAll()
+        windowHebrewState.removeAll()
+        parentObservations.removeAll()
+        await ocr.releaseMemory()
+    }
+
+    func resumeScreenIndexing() {
+        editingScreens = false
+        schedulePictures()
     }
 
     func schedulePictures() {

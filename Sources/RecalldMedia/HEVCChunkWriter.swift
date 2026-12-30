@@ -215,6 +215,15 @@ public actor HEVCChunkWriter {
         try await endSegment()
     }
 
+    /// A deletion may split or remove either open visit. No later capture may
+    /// append to an old segment ID, including the separate watched-window cursor.
+    package func sealForScreenRemoval() async throws {
+        await gate.enter()
+        defer { gate.leave() }
+        backgroundCursor = SegmentCursor()
+        try await endSegment()
+    }
+
     private func endSegment() async throws {
         cursor = SegmentCursor()
         lastCaptureNS = nil

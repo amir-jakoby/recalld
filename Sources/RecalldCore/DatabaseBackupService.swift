@@ -46,16 +46,29 @@ public struct DatabaseBackupService: Sendable {
             for suffix in ["", "-journal", "-wal", "-shm"] { unsafe unlink(partial.path + suffix) }
         }
         do {
+            let clean = "SELECT mutation_gen FROM maintenance_jobs WHERE slot=1 AND phase='complete'"
+            guard let generation = try store.pool.read({ try Int64.fetchOne($0, sql: clean) })
+            else { throw Failure.notWritable }
             try RecalldPaths.privateFile(partial)
             let copy = try DatabaseQueue(path: partial.path)
             try store.pool.backup(to: copy)
-            let sound = try copy.writeWithoutTransaction { db in
+            let (sound, copiedGeneration) = try copy.writeWithoutTransaction { db in
                 // The copied header still says WAL. One plain file also opens on a read-only disk.
-                try String.fetchOne(db, sql: "PRAGMA journal_mode=DELETE") == "delete"
+                let valid =
+                    try String.fetchOne(db, sql: "PRAGMA journal_mode=DELETE") == "delete"
                     && String.fetchOne(db, sql: "PRAGMA quick_check") == "ok"
+                return (valid, try Int64.fetchOne(db, sql: clean))
             }
             try copy.close()
             guard sound else { throw Failure.damaged }
+            guard copiedGeneration == generation else { throw Failure.notWritable }
+            // A backup must never export a pending unlink job or install an older
+            // view after a screen deletion. Serialize only the final rename.
+            try store.pool.writeWithoutTransaction { db in
+                guard try Int64.fetchOne(db, sql: clean) == generation else { throw Failure.notWritable }
+                // SAFETY: rename borrows these two paths for this call only.
+                guard unsafe rename(partial.path, file.path) == 0 else { throw Failure.notWritable }
+            }
         } catch let error as DatabaseError {
             switch error.resultCode {
             case .SQLITE_FULL: throw Failure.diskFull
@@ -65,7 +78,6 @@ public struct DatabaseBackupService: Sendable {
         } catch is ArchiveError {
             throw Failure.notWritable
         }
-        guard unsafe rename(partial.path, file.path) == 0 else { throw Failure.notWritable }
         let bytes = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value
         return Snapshot(
             file: file, bytes: bytes ?? 0, completedAtMS: nowMS,

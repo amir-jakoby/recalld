@@ -8,6 +8,38 @@ import Testing
 @testable import RecalldCapture
 
 struct CaptureCoordinatorTests {
+    @Test func deleteScreenSelectionEvictsLivePixelsAndCaptureContinuesDuringAMeeting() async throws {
+        let test = try ReplaySession()
+        let capture = test.coordinator
+        let pixels = try capturePixels()
+        try await capture.start()
+        try await capture.setManualMicrophone(true)
+        try await eventually { await capture.status().meetingID == 1 }
+        for index: Int64 in 1...2 {
+            test.clock.advance(2000)
+            await test.screens.send(captureFrame(index, pixels: pixels))
+            try await eventually { capture.liveFrames.latest?.id == index }
+        }
+        let plan = try await ScreenRemoval.preview(in: test.store, range: 14_000..<14_001)
+        #expect(plan.frameCount == 1)
+        let other = try ReplaySession()
+        await #expect(throws: ArchiveError.denied) { try await other.coordinator.deleteScreens(plan) }
+        #expect(try await capture.deleteScreens(plan) == .complete)
+        #expect(capture.liveFrames.snapshot(id: 2) == nil)
+        #expect(capture.liveFrames.latest?.id == 1)
+        #expect(await capture.status().meetingID == 1)
+        #expect(await test.screens.active)
+        test.clock.advance(2000)
+        await test.screens.send(captureFrame(3, pixels: pixels))
+        try await eventually { capture.liveFrames.latest?.id == 3 }
+        #expect(try test.count("SELECT count(*) FROM segments") == 2)
+        #expect(try test.count("SELECT count(*) FROM frames") == 2)
+        #expect(try test.count("SELECT count(*) FROM text_observations WHERE frame_id=2") == 0)
+        #expect(try test.count("SELECT count(*) FROM meetings WHERE ended_at_ms IS NULL") == 1)
+        try await capture.setManualMicrophone(false)
+        try await capture.stop()
+    }
+
     @Test func cancellingPendingMicCannotRestartAnEndedMeeting() async throws {
         let permission = PendingPermissionMic()
         let test = try ReplaySession(microphone: permission)

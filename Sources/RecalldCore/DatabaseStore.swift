@@ -114,6 +114,7 @@ public struct DatabaseStore: Sendable {
     public let paths: RecalldPaths
     public let pool: DatabasePool
     public let thumbs: ThumbsStore?
+    package private(set) var screenCleanupPending = false
 
     public init(_ paths: RecalldPaths, readOnly: Bool = true) throws {
         self.paths = paths
@@ -134,6 +135,9 @@ public struct DatabaseStore: Sendable {
             try Self.migrator.migrate(pool)
         }
         thumbs = readOnly ? nil : try ThumbsStore(paths, writer: pool)
+        if !readOnly {
+            do { try ScreenRemovalJournal.recover(in: self) } catch { screenCleanupPending = true }
+        }
     }
 
     static var migrator: DatabaseMigrator {
@@ -149,6 +153,7 @@ public struct DatabaseStore: Sendable {
         migrator.registerMigration("v8_semantic_retention") { try $0.execute(sql: Schema.v8SemanticRetention) }
         migrator.registerMigration("v9") { try $0.execute(sql: Schema.v9) }
         migrator.registerMigration("v10") { try $0.execute(sql: Schema.v10) }
+        migrator.registerMigration("v11") { try $0.execute(sql: Schema.v11) }
         return migrator
     }
 }
