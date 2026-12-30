@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ./scripts/check-no-network.sh
+python3 -B scripts/test_verify_release_tag.py
 
 # Scope the existing real-time UI exceptions to one call per function. These
 # tests wait for animations, thumbnail races, stale callbacks and run-loop work.
