@@ -43,7 +43,7 @@ package struct ScreenRemoval: Sendable {
 
     package static func preview(in store: DatabaseStore, range: Range<Int64>) async throws -> Self {
         guard store.thumbs != nil else { throw ArchiveError.denied }
-        guard !range.isEmpty, range.lowerBound >= 0, range.upperBound <= Timestamp.now + 1
+        guard !range.isEmpty, range.lowerBound >= 0, range.upperBound - 1 <= Timestamp.now
         else { throw ArchiveError.invalid }
         let targets = try await store.pool.read { db in try selected(db, range) }
         return Self(range: range, store: store, targets: targets, deadline: .now + .seconds(120))
@@ -270,6 +270,31 @@ package struct ScreenRemoval: Sendable {
         }
     }
 
+    /// A visual duplicate can lose its only indexed neighbor when a visit is
+    /// split. Re-read one surviving anchor from its own pixels via the normal
+    /// queue. Never copy a reading from a deleted frame or rescan the visit.
+    private func requeueFirstDuplicate(_ db: Database, segment: Int64) throws {
+        guard
+            let first = try Row.fetchOne(
+                db,
+                sql: """
+                    SELECT f.id,f.captured_at_ms,f.ocr_status
+                    FROM frames f JOIN media_chunks m ON m.id=f.media_chunk_id
+                    LEFT JOIN background_captures b ON b.frame_id=f.id
+                    WHERE f.segment_id=? AND f.captured_at_ms>=?
+                      AND m.status IN ('finalized','recovered')
+                      AND (f.capture_kind='display' OR b.kind='watched_window')
+                      AND coalesce(b.kind,'')!='call_window'
+                    ORDER BY f.captured_at_ms, f.id LIMIT 1
+                    """, arguments: [segment, range.upperBound]),
+            first["ocr_status"] as String == "skipped"
+        else { return }
+        let id: Int64 = first["id"]
+        guard try ArchiveIngest.indexableSegment(db, frameID: id, timeMS: first["captured_at_ms"]) == segment
+        else { return }
+        try db.execute(sql: "UPDATE frames SET ocr_status='pending' WHERE id=?", arguments: [id])
+    }
+
     /// Split a visit that straddled the selection. Never leave an activity bar
     /// or segment-level result claiming the removed minutes still exist.
     private func repair(_ db: Database, segment id: Int64) throws {
@@ -285,6 +310,7 @@ package struct ScreenRemoval: Sendable {
                 arguments: [app, app])
             return
         }
+        if high >= range.upperBound { try requeueFirstDuplicate(db, segment: id) }
         if low < range.lowerBound && high >= range.upperBound {
             try db.execute(
                 sql: """

@@ -123,9 +123,11 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
     }
 
     private func reviewScreenRemoval(in store: DatabaseStore, coordinator: CaptureCoordinator?) {
-        guard screenRemovalTask == nil, case .custom = model.timeRange, let selection = model.timeRangeBounds,
-            selection.lowerBound >= 0, selection.upperBound <= model.now(), selection.upperBound < Int64.max
-        else { return }
+        guard screenRemovalTask == nil, case .custom = model.timeRange, let selection = model.timeRangeBounds else {
+            return
+        }
+        guard selection.lowerBound >= 0, selection.upperBound <= model.now(), selection.upperBound < Int64.max
+        else { return model.showToast("Select a time range in the past.") }
         // The timeline's end is inclusive, even when a handle lands exactly on a frame.
         let range = selection.lowerBound..<(selection.upperBound + 1)
         screenRemovalTask = Task { [weak self] in
@@ -145,7 +147,7 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
                     case .custom = self.model.timeRange, self.model.timeRangeBounds == selection
                 else { return }
                 self.committingScreenRemoval = true
-                self.model.copyTask?.cancel()
+                self.model.prepareForScreenRemoval()
                 self.model.showToast("Deleting selected screens…", succeeded: true)
                 let outcome: ScreenRemoval.Outcome
                 if let coordinator {
@@ -163,6 +165,8 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
             } catch {
                 guard !Task.isCancelled else { return }
                 switch error {
+                case ArchiveError.invalid:
+                    self.model.showToast("Select a time range in the past.")
                 case ArchiveError.expired, ArchiveError.revisionChanged:
                     self.model.showToast("Selection changed or expired. Review it again.")
                 case ArchiveError.pending:

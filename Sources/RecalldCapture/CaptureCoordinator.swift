@@ -455,7 +455,7 @@ public actor CaptureCoordinator {
         let neuralIdle = isLocked || displayAsleep || conditions.userIdleSeconds >= neuralIdleThreshold
         neuralAllowState.state.withLock { $0 = (locked: isLocked, displayAsleep: displayAsleep) }
         let canNeuralIndex =
-            neuralIndexingEnabled && onAC && !conditions.lowPowerMode
+            neuralIndexingEnabled && !editingScreens && onAC && !conditions.lowPowerMode
             && (conditions.thermalState == .nominal || conditions.thermalState == .fair)
             && !sleeping && conditions.pauseReason == nil && !inLiveCall
             && neuralReasonAllowed && neuralIdle
@@ -511,7 +511,9 @@ public actor CaptureCoordinator {
         }
         try Task.checkCancellation()
         try await sealForScreenRemoval()
+        await neuralIndexer?.setEnabled(false)
         await indexer.suspendScreenIndexing()
+        await neuralIndexer?.waitUntilIdle()
         do {
             let outcome = try await plan.commit()
             liveFrames.discard(in: plan.range)

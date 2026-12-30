@@ -292,6 +292,16 @@ public final class HUDViewModel {
         isFullScreen = false
     }
 
+    func prepareForScreenRemoval() {
+        stopScreenPlayback()
+        playback?.pause()
+        copyTask?.cancel()
+        resetScreenText()
+        engine.cancel()
+        companionEngine.cancel()
+        skim(to: nil)
+    }
+
     /// A cut can also replace files and segment IDs on either side. Invalidate
     /// every loaded window, not just the selected frame. Keep the user's query.
     func screensRemoved(_ range: Range<Int64>, reload: Bool) {
@@ -325,7 +335,7 @@ public final class HUDViewModel {
         isSearching = false
         playheadAnimated = false
         playheadMS = range.upperBound
-        notify(.all)
+        notify(reload ? .all : HUDChange.all.subtracting(.playhead))
         if reload {
             runSearch()
             jump(toTime: range.upperBound)

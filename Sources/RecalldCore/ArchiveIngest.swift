@@ -315,12 +315,12 @@ package enum ArchiveIngest {
         return body
     }
 
-    /// Only the app writer publishes an inspected region. Never mark an inspection
-    /// as a completed capture job or promote a partial reading to a duplicate donor.
-    package static func indexScreenText(
-        _ db: Database, frameID: Int64, timeMS: Int64, reading: Observation, now: Int64 = Timestamp.now
-    ) throws -> Bool {
-        guard reading.source != .axLite, !reading.lines.isEmpty, !reading.text.isEmpty,
+    /// Historical OCR must respect the current exclusions and retention policy,
+    /// both for an inspection and for a surviving frame after a timeline cut.
+    package static func indexableSegment(
+        _ db: Database, frameID: Int64, timeMS: Int64, now: Int64 = Timestamp.now
+    ) throws -> Int64? {
+        guard
             let frame = try Row.fetchOne(
                 db,
                 sql: """
@@ -329,15 +329,25 @@ package enum ArchiveIngest {
                     LEFT JOIN retention_policies p ON p.tier='text' AND p.enabled=1
                     WHERE f.id=? AND f.captured_at_ms=?
                     """, arguments: [frameID, timeMS])
-        else { return false }
+        else { return nil }
         if let days: Int64 = frame["max_age_days"], (1...3_650_000).contains(days),
             timeMS < now - days * 86_400_000
         {
-            return false
+            return nil
         }
         guard try !CaptureExclusions.load(db).excludes(bundle: frame["bundle_id"], title: frame["window_title"])
+        else { return nil }
+        return frame["segment_id"]
+    }
+
+    /// Only the app writer publishes an inspected region. Never mark an inspection
+    /// as a completed capture job or promote a partial reading to a duplicate donor.
+    package static func indexScreenText(
+        _ db: Database, frameID: Int64, timeMS: Int64, reading: Observation, now: Int64 = Timestamp.now
+    ) throws -> Bool {
+        guard reading.source != .axLite, !reading.lines.isEmpty, !reading.text.isEmpty,
+            let segment = try indexableSegment(db, frameID: frameID, timeMS: timeMS, now: now)
         else { return false }
-        let segment: Int64 = frame["segment_id"]
         let id = 4 * frameID + Int64(reading.source.rawValue)
         let old = try Row.fetchOne(
             db,

@@ -71,20 +71,18 @@ package struct ScreenRemovalJournal: Codable, Sendable {
             if phase == "published" { try advance(db, from: phase, to: "cleaning") }
             return phase == "published" || phase == "cleaning"
         }
-        // Don't unlink originals while a reader pins the pre-edit snapshot or the
-        // NORMAL-mode transaction could still be lost on an abrupt power failure.
-        try store.pool.writeWithoutTransaction { db in
-            // Don't hold up capture for the five-second busy timeout while
-            // another client still has a pre-cut snapshot open.
-            let pass = try db.checkpoint(.passive)
-            guard pass.walFrameCount >= 0, pass.walFrameCount == pass.checkpointedFrameCount
-            else { throw ArchiveError.unavailable }
-            let barrier = try db.checkpoint(.truncate)
-            guard barrier.walFrameCount == 0 && barrier.checkpointedFrameCount == 0 else {
-                throw ArchiveError.unavailable
-            }
-        }
         if committed {
+            // An old reader must keep its original files. Rollback only discards
+            // unpublished scratch files, so it never needs this checkpoint.
+            try store.pool.writeWithoutTransaction { db in
+                let timeout = try Int.fetchOne(db, sql: "PRAGMA busy_timeout") ?? 5000
+                try db.execute(sql: "PRAGMA busy_timeout=0")
+                defer { try? db.execute(sql: "PRAGMA busy_timeout=\(timeout)") }
+                let barrier = try db.checkpoint(.truncate)
+                guard barrier.walFrameCount == 0 && barrier.checkpointedFrameCount == 0 else {
+                    throw ArchiveError.unavailable
+                }
+            }
             for start in stride(from: 0, to: frameIDs.count, by: 500) {
                 let batch = frameIDs[start..<min(frameIDs.count, start + 500)]
                 try thumbnails.queue.write { db in

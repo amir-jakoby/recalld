@@ -96,6 +96,13 @@ struct ScreenRemovalTests {
         #expect(try await archive.context(frameID: 5) == nil)
         #expect(try await archive.context(frameID: 4) != nil)
         #expect(try await archive.meeting(id: 1) != nil)
+        #expect(model.timelineTask == nil)
+        model.now = { start + 5000 }
+        model.setTimeRange(.custom(startMS: start, endMS: start + 6000))
+        banner.deleteButton.performClick(nil)
+        await controller.screenRemovalTask?.value
+        #expect(confirmations == 3)
+        #expect(model.toast == "Select a time range in the past.")
     }
 
     private func input(_ i: Int, at instant: Int64? = nil) -> CaptureEvent {
@@ -188,6 +195,8 @@ struct ScreenRemovalTests {
         let file = try store.paths.mediaFile("screen-1.heic")
         let plan = try await ScreenRemoval.preview(in: store, range: interval)
         #expect(try await plan.commit() == .cleanupPending)
+        let timeout = try await store.pool.writeWithoutTransaction { try Int.fetchOne($0, sql: "PRAGMA busy_timeout") }
+        #expect(timeout == 5000)
         #expect(try await HUDArchive(store: store).context(frameID: 2) == nil)
         #expect(FileManager.default.fileExists(atPath: file.path))
         #expect(throws: DatabaseBackupService.Failure.notWritable) { try service.run(to: folder) }
@@ -211,7 +220,9 @@ struct ScreenRemovalTests {
                     """)
         }
         let plan = try await ScreenRemoval.preview(in: store, range: interval)
+        let pinned = try store.pool.makeSnapshot()
         await #expect(throws: DatabaseError.self) { try await plan.commit() }
+        try pinned.close()
         let archive = HUDArchive(store: store)
         #expect(try await archive.search(.init(query: "removeEditor"), cursor: nil).results.count == 1)
         #expect(try await archive.context(frameID: 2) != nil)
@@ -275,6 +286,40 @@ struct ScreenRemovalTests {
                 try Int.fetchOne(
                     $0, sql: "SELECT mutation_gen FROM maintenance_jobs WHERE phase='complete' AND manifest IS NULL")
             } == 1)
+    }
+
+    @Test func losingAnOCRDonorOnlyRequeuesTheFirstEligibleSurvivingDuplicate() async throws {
+        for mode in ["eligible", "expired", "excluded", "pruned"] {
+            let store = try scratchStore()
+            try ReplayDriver(store: store).ingest([
+                input(0), .observation(frame: 0, value: Observation(.visionOCR, "oldReading")),
+                input(1), .observation(frame: 1, value: Observation(.visionOCR, "removedReading")),
+                input(2), input(3),
+                input(4), .observation(frame: 4, value: Observation(.visionOCR, "differentLaterReading")),
+            ])
+            try await store.pool.write { db in
+                try db.execute(sql: "UPDATE frames SET ocr_status=CASE WHEN id IN (3,4) THEN 'skipped' ELSE 'done' END")
+                if mode == "expired" {
+                    try db.execute(sql: "UPDATE retention_policies SET enabled=1,max_age_days=1 WHERE tier='text'")
+                } else if mode == "excluded" {
+                    try db.execute(
+                        sql: "INSERT INTO capture_exclusions(rule_type,pattern) VALUES ('bundle_id','example.editor')")
+                } else if mode == "pruned" {
+                    try db.execute(sql: "UPDATE media_chunks SET status='pruned' WHERE id IN (3,4)")
+                }
+            }
+            let plan = try await ScreenRemoval.preview(in: store, range: interval)
+            #expect(try await plan.commit() == .complete)
+            let statuses = try await store.pool.read { db in
+                try String.fetchAll(db, sql: "SELECT ocr_status FROM frames ORDER BY id")
+            }
+            #expect(statuses == ["done", mode == "eligible" ? "pending" : "skipped", "skipped", "done"])
+            if mode == "eligible" {
+                let archive = HUDArchive(store: store)
+                #expect(try await archive.context(frameID: 3)?.text(.visionOCR) == nil)
+                #expect(try await archive.search(.init(query: "removedReading"), cursor: nil).results.isEmpty)
+            }
+        }
     }
 
     @Test func deletingOnlyTheSelectedScreensKeepsBothEdgesAndMeetingTracks() async throws {
