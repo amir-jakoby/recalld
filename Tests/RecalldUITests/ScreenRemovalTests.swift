@@ -322,6 +322,36 @@ struct ScreenRemovalTests {
         }
     }
 
+    @MainActor @Test(arguments: [false, true])
+    func openingAMeetingInsideTheCutStillShowsTheRetainedCallWindow(removeAll: Bool) async throws {
+        let store = try await fixture()
+        let range = removeAll ? start..<(start + 2500) : interval
+        let plan = try await ScreenRemoval.preview(in: store, range: range)
+        #expect(try await plan.commit() == .complete)
+        let model = HUDViewModel(data: HUDArchive(store: store), capture: DetachedCapture())
+        defer { model.deactivate() }
+        model.timelineVisible(start...(start + 3000))
+        await model.timelineTask?.value
+        model.openDeepLink(.meeting(id: 1, offsetMS: 1600, chunkID: nil, isoTimeMS: nil))
+        await model.meetingTask?.value
+        await model.windowTask?.value
+        await model.companionTask?.value
+        #expect(model.meeting?.id == 1)
+        #expect(model.meeting?.callWindowMoments.map(\.id) == [4])
+        #expect(model.currentMoment == nil)
+        #expect(model.frameNote == "Screens deleted")
+        #expect(model.companionMoment?.id == 4)
+        #expect(model.showsDualWindows)
+        model.setMeetingVisualSource(.callWindow)
+        await model.windowTask?.value
+        #expect(model.currentMoment?.id == 4)
+        model.scrub(to: start + 1700, direction: 1)
+        await model.windowTask?.value
+        #expect(model.currentMoment?.id == 4)
+        #expect(model.captureOff == nil)
+        #expect(model.meeting?.id == 1)
+    }
+
     @Test func deletingOnlyTheSelectedScreensKeepsBothEdgesAndMeetingTracks() async throws {
         let store = try await fixture()
         let archive = HUDArchive(store: store)

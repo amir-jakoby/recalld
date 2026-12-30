@@ -187,7 +187,9 @@ final class StageInspectorView: NSView {
         let body: String
         let isPlaceholder: Bool
         if let captureOff {
-            body = "Capture was off during this interval (\(captureOff))"
+            body =
+                captureOff == TimelineGap.removedLabel
+                ? captureOff : "Capture was off during this interval (\(captureOff))"
             isPlaceholder = true
         } else if let merged = context?.mergedOCRText, !merged.body.isEmpty {
             body = merged.body

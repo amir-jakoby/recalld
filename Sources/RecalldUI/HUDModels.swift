@@ -904,6 +904,10 @@ public struct TimelineSegment: Sendable, Equatable {
 }
 
 public struct TimelineGap: Sendable, Equatable {
+    static let screenRemoval = "screens_deleted"
+    static let removedLabel = "Screens deleted"
+    var screensRemoved: Bool { reason == Self.screenRemoval }
+    var displayReason: String { screensRemoved ? Self.removedLabel : reason.replacingOccurrences(of: "_", with: " ") }
     public let startMS: Int64
     /// Nil while the gap is still open.
     public let endMS: Int64?

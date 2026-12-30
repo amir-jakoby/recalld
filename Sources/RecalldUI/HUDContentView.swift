@@ -1747,7 +1747,7 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             place = context.title.isEmpty ? context.url : context.title
             bundle = context.bundleID
         } else if model.captureOff != nil {
-            app = "Capture off"
+            app = model.insideScreenRemoval ? TimelineGap.removedLabel : "Capture off"
         }
         let title = NSMutableAttributedString(
             string: HUDTheme.isolate(app),

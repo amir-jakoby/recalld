@@ -151,6 +151,7 @@ public final class HUDViewModel {
     public private(set) var showTextInspector = false
     /// Set while the playhead rests inside a recorded capture gap.
     public private(set) var captureOff: String?
+    var insideScreenRemoval: Bool { captureOff == TimelineGap.removedLabel }
 
     public private(set) var timeline: TimelineData?
     public private(set) var playheadMS: Int64 = 0
@@ -679,7 +680,7 @@ public final class HUDViewModel {
     /// True when the HUD stage should render BOTH the foreground screen and the background
     /// meeting window side-by-side (or stacked in narrow split panes).
     public var showsDualWindows: Bool {
-        guard captureOff == nil, meetingVisualSource == .both, let companion = companionMoment,
+        guard captureOff == nil || insideScreenRemoval, meetingVisualSource == .both, let companion = companionMoment,
             companion.id != currentMoment?.id
         else { return false }
         return !companionMatchesForegroundWindow
@@ -725,7 +726,7 @@ public final class HUDViewModel {
     }
 
     private func loadCompanion(at timeMS: Int64) {
-        guard captureOff == nil else {
+        guard captureOff == nil || insideScreenRemoval else {
             clearCompanion()
             return
         }
@@ -1030,6 +1031,13 @@ public final class HUDViewModel {
             captureOff = nil
             display = nil
             engine.cancel()
+            if case .time(let time) = anchor {
+                playheadMS = time
+                if let gap = timeline?.gap(at: time, nowMS: now()), gap.screensRemoved {
+                    captureOff = gap.displayReason
+                    loadCompanion(at: time)
+                }
+            }
             refreshOverlay()
             return notify([.frame, .context])
         }
@@ -1070,13 +1078,27 @@ public final class HUDViewModel {
     }
 
     private func gapReason(at timeMS: Int64, after moment: Moment) -> String? {
-        guard timeMS > moment.timeMS else { return nil }
-        return timeline?.gap(at: timeMS, nowMS: now())?.reason.replacingOccurrences(of: "_", with: " ")
+        guard let gap = timeline?.gap(at: timeMS, nowMS: now()) else { return nil }
+        if gap.screensRemoved {
+            // The meeting camera is an independent recording. Never blank its
+            // retained slides while crossing a gap in the display track.
+            if meetingVisualSource == .callWindow { return nil }
+            return gap.displayReason
+        }
+        return timeMS > moment.timeMS ? gap.displayReason : nil
     }
 
     /// Gaps arrive with the timeline, which can load after the frame under the playhead was
     /// chosen. A gap that turns out to cover the playhead takes that frame down.
     private func recheckGap() {
+        if moments.isEmpty, windowTask == nil, !insideScreenRemoval,
+            let gap = timeline?.gap(at: playheadMS, nowMS: now()), gap.screensRemoved
+        {
+            captureOff = gap.displayReason
+            loadCompanion(at: playheadMS)
+            notify([.frame, .context])
+            return
+        }
         guard let index = index(at: playheadMS), gapReason(at: playheadMS, after: moments[index]) != captureOff
         else { return }
         frameTicket = bump()
@@ -1092,14 +1114,13 @@ public final class HUDViewModel {
         selectedLines = []
         staleTask?.cancel()
         if let instant, let off = gapReason(at: instant, after: moment) {
-            // Capture was off here. The last frame before the gap was not on screen, so
-            // nothing is shown rather than something untrue.
+            // A gap in the display track cannot inherit a neighboring image.
             captureOff = off
             currentMoment = nil
             context = nil
             display = nil
             engine.cancel()
-            clearCompanion()
+            if insideScreenRemoval { loadCompanion(at: playheadMS) } else { clearCompanion() }
             return refreshOverlay()
         }
         captureOff = nil
@@ -1426,6 +1447,7 @@ public final class HUDViewModel {
     }
 
     public var frameNote: String? {
+        if insideScreenRemoval { return TimelineGap.removedLabel }
         if let captureOff { return "Capture was off · \(captureOff)" }
         if moments.isEmpty, windowTask == nil { return results.isEmpty && !isSearching ? "Nothing captured yet" : nil }
         switch display?.note {
@@ -1804,7 +1826,8 @@ public final class HUDViewModel {
             // Nothing was on record here, and the viewer would say the same.
             skimWanted = nil
             skimPreview = SkimPreview(
-                timeMS: timeMS, appName: "Capture off", title: gap.reason.replacingOccurrences(of: "_", with: " "),
+                timeMS: timeMS, appName: gap.screensRemoved ? TimelineGap.removedLabel : "Capture off",
+                title: gap.screensRemoved ? "" : gap.displayReason,
                 captureOff: true)
             return notify(.skim)
         }
