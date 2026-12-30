@@ -803,6 +803,13 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             self?.model.setMeetingVisualSource(.both)
         }
         frameView.onCopyLiveText = { [weak self] in self?.model.copyCustomText($0, label: "Copied selection") }
+        let find: (String) -> Void = { [weak self] text in
+            guard let self, self.model.findEverywhere(text) else { return }
+            self.focusField()
+        }
+        frameView.onFindEverywhere = find
+        companionFrameView.onFindEverywhere = find
+        inspector.selectableTextView.onFindEverywhere = find
         frameView.onLiveTextSelectionChange = { [weak self] selected in
             guard let self else { return }
             self.selectionChanged(in: self.frameView, active: selected != nil)

@@ -180,7 +180,7 @@ public struct HUDArchive: HUDDataSource {
 
     public func search(_ request: SearchRequest, cursor: String?) async throws -> SearchPage {
         let trimmed = request.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("@"), trimmed.count >= 2 {
+        if !request.fromSelection, trimmed.hasPrefix("@"), trimmed.count >= 2 {
             let person = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
             if !person.isEmpty {
                 return try searchPerson(person, timeRange: request.timeRange, cursor: cursor)
@@ -192,7 +192,8 @@ public struct HUDArchive: HUDDataSource {
 
         var args: Object = [
             "query": .string(request.query), "mode": .string(request.mode.rawValue),
-            "group_by": .string("segment"), "limit": .int(50), "max_chars": .int(32000),
+            "group_by": .string(request.fromSelection ? "none" : "segment"), "limit": .int(50),
+            "max_chars": .int(32000),
         ]
         if let range = request.timeRange {
             args["start_iso"] = .string(Timestamp.iso(range.lowerBound))

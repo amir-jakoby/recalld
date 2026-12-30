@@ -150,6 +150,36 @@ struct FixtureTests {
         #expect(MeetingPlaybackController.decodeWordTimings(blob, text: text) == words)
     }
 
+    @Test func findEverywhereTreatsHandlesAndLinksAsTextAcrossScreensAndSpeech() async throws {
+        let store = try scratchStore()
+        let start = Timestamp.now - 180_000
+        let link = "recalld://meeting/2?t=501"
+        let frame = Frame(
+            timeMS: start, monotonicNS: 1_000_000_000,
+            display: Display(uuid: "demo", width: 1280, height: 720, scale: 1),
+            bundle: "example.terminal", app: "Test", title: "Shell")
+        try ReplayDriver(store: store).ingest([
+            .frame(frame: frame), .observation(frame: 0, value: Observation(.visionOCR, "@raven \(link)")),
+            .meeting(start: start, end: start + 30_000, title: "Test", bundle: "example.call"),
+            .audio(chunk: AudioChunk(startMS: start, endMS: start + 1000, channel: "system", path: "one.m4a")),
+            .transcript(value: Transcript("raven", language: "en", speaker: "Guest")),
+            .audio(chunk: AudioChunk(startMS: start + 1000, endMS: start + 2000, channel: "mic", path: "two.m4a")),
+            .transcript(value: Transcript("@raven \(link)", language: "en", speaker: "Local")),
+            .audio(chunk: AudioChunk(startMS: start + 2000, endMS: start + 3000, channel: "mic", path: "three.m4a")),
+            .transcript(value: Transcript("@raven \(link)", language: "en", speaker: "Local")),
+        ])
+        try await withArchive(store) { model, _ in
+            for query in ["@raven", link] {
+                #expect(model.findEverywhere(query))
+                await model.searchTask?.value
+                #expect(!model.isLinkQuery)
+                #expect(model.results.map(\.id) == ["t3", "t2", "o4"])
+            }
+            model.setQuery("recalld://frame/3")
+            #expect(model.isLinkQuery)
+        }
+    }
+
     @Test func aMeetingFixtureGetsAudioFilesAndWordTimings() async throws {
         let store = try scratchStore()
         try await HUDFixture.install(Fixtures.load("bilingual-meeting"), into: store)

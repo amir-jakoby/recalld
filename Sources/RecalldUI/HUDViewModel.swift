@@ -113,6 +113,7 @@ public final class HUDViewModel {
     // MARK: State
 
     public private(set) var query = ""
+    private var fromSelection = false
     public private(set) var mode = SearchMode.substring
     public private(set) var source = SourceFilter.all
     public private(set) var language = LanguageFilter.all
@@ -249,6 +250,7 @@ public final class HUDViewModel {
         browsing = false
         isFullScreen = false
         query = ""
+        fromSelection = false
         timelineSpan = nil
         timelineStale = true
         contexts.removeAll()
@@ -310,16 +312,51 @@ public final class HUDViewModel {
     // MARK: Query and filters
 
     var isLinkQuery: Bool {
+        guard !fromSelection else { return false }
         let prefix = query.trimmingCharacters(in: .whitespacesAndNewlines).prefix(14).lowercased()
         return prefix.hasPrefix("recalld://") || prefix.hasPrefix("recalld-dev://")
     }
 
     public func setQuery(_ text: String) {
-        guard text != query else { return }
+        guard text != query || fromSelection else { return }
+        fromSelection = false
         query = text
         browsing = false
         runSearch()
         notify(.query)
+    }
+
+    /// Reveal the results in a single search and keep the inspected frame in place
+    /// until the user chooses another occurrence.
+    func findEverywhere(_ selection: String) -> Bool {
+        let terms = selection.split(whereSeparator: \.isWhitespace)
+        guard !terms.isEmpty else { return false }
+        let text = terms.joined(separator: " ")
+        guard terms.count <= 64, text.utf8.count <= 8192 else {
+            showToast("Select a shorter phrase (up to 64 words and 8 KB)")
+            return false
+        }
+        stopScreenPlayback()
+        playback?.pause()
+        isFullScreen = false
+        sidebarCollapsed = false
+        browsing = false
+        mode = .substring
+        source = .all
+        language = .all
+        timePanelMode = nil
+        if timeRange != .any { timelineSpan = nil }
+        timeRange = .any
+        timeRangeBounds = nil
+        rangeSummaryTask?.cancel()
+        rangeSummaryTask = nil
+        timeRangeSummary = nil
+        query = text
+        fromSelection = true
+        runSearch()
+        navigationTicket = searchTicket
+        notify([.query, .filters, .layout, .timeline, .timePanel])
+        return true
     }
 
     public func setMode(_ next: SearchMode) {
@@ -716,11 +753,19 @@ public final class HUDViewModel {
         inspectViewport(textDetail.viewport)
     }
 
+    private var searchRequest: SearchRequest {
+        var request = SearchRequest(
+            query: query, mode: mode, source: source, language: language, timeRange: resolvedTimeRange)
+        request.fromSelection = fromSelection
+        return request
+    }
+
     private func runSearch() {
         let ticket = bump()
         searchTicket = ticket
         searchTask?.cancel()
         moreTask?.cancel()
+        moreTask = nil
         if isLinkQuery {
             // A pasted local link is an explicit navigation command on Return. Never let a
             // substring search move the player before the user accepts it.
@@ -728,8 +773,7 @@ public final class HUDViewModel {
             finishSearch(.success(SearchPage()), ticket: ticket)
             return
         }
-        let request = SearchRequest(
-            query: query, mode: mode, source: source, language: language, timeRange: resolvedTimeRange)
+        let request = searchRequest
         matcher = QueryMatcher(query, mode: mode)
         // Highlights on the frame already showing follow the query at once.
         refreshOverlay()
@@ -808,13 +852,12 @@ public final class HUDViewModel {
     private func loadMore() {
         guard let cursor = nextCursor, moreTask == nil else { return }
         let ticket = searchTicket
-        let request = SearchRequest(
-            query: query, mode: mode, source: source, language: language, timeRange: resolvedTimeRange)
+        let request = searchRequest
         moreTask = Task { [weak self, data] in
             let page = try? await data.search(request, cursor: cursor)
-            guard let self else { return }
+            guard let self, ticket == self.searchTicket else { return }
             self.moreTask = nil
-            guard ticket == self.searchTicket, let page else { return }
+            guard let page else { return }
             let known = Set(self.results.map(\.id))
             self.results += page.results.filter { !known.contains($0.id) }
             self.nextCursor = page.nextCursor
@@ -1610,6 +1653,7 @@ public final class HUDViewModel {
     private func showSurroundingTimeline() {
         guard currentMoment != nil else { return }
         query = ""
+        fromSelection = false
         runSearch()
         // Newer than the search just started, so its answer cannot move the viewer.
         navigationTicket = bump()

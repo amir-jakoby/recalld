@@ -856,6 +856,9 @@ public struct HUDResult: Sendable, Equatable, Identifiable {
 }
 
 public struct SearchRequest: Sendable, Equatable {
+    /// Selected screen text can look like an @person command or a local link.
+    /// Search every occurrence, including repeated mentions in the same meeting.
+    var fromSelection = false
     public var query: String
     public var mode: SearchMode
     public var source: SourceFilter

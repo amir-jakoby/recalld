@@ -291,6 +291,7 @@ final class StageInspectorView: NSView {
 final class SelectableBilingualTextView: NSTextView {
     var onSelectionChanged: ((Bool) -> Void)?
     var onCopyText: ((String) -> Void)?
+    var onFindEverywhere: ((String) -> Void)?
     private(set) var isTrackingSelection = false
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -308,6 +309,26 @@ final class SelectableBilingualTextView: NSTextView {
         if hadSelection != hasSelection || (wasTracking && !isTrackingSelection && !hasSelection) {
             onSelectionChanged?(hasSelection)
         }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        // NSTextView may select the word under the secondary click while
+        // constructing its menu. Keep both Copy and Find on the original drag.
+        let range = selectedRange()
+        let native = super.menu(for: event)
+        guard range.length > 0, onFindEverywhere != nil else { return native }
+        if selectedRange() != range { setSelectedRange(range) }
+        let menu = native?.copy() as? NSMenu ?? NSMenu(title: "Text")
+        let item = NSMenuItem(title: "Find Everywhere", action: #selector(findEverywhere(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = (string as NSString).substring(with: range)
+        item.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
+        menu.insertItem(item, at: 0)
+        return menu
+    }
+
+    @objc private func findEverywhere(_ sender: NSMenuItem) {
+        if let text = sender.representedObject as? String { onFindEverywhere?(text) }
     }
 
     override func copy(_ sender: Any?) {
