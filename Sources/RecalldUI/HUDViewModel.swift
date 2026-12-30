@@ -1153,31 +1153,32 @@ public final class HUDViewModel {
             do { try await Task.sleep(for: .milliseconds(260)) } catch { return }
             guard let self, !Task.isCancelled else { return }
             defer { if !Task.isCancelled { self.textDetail.inFlight = [] } }
-            let deadline = ContinuousClock.now + .seconds(6)
             let hebrew = ScreenTextDetail.hebrewRegions(in: context)
-            var observations: [Observation] = []
-            var finished: [CGRect] = []
-            for crop in remaining {
-                guard self.canInspect(context.frameID), ContinuousClock.now < deadline else { break }
-                guard let tile = image.cropping(to: crop) else { continue }
-                let region = CGRect(
-                    x: crop.minX / CGFloat(image.width), y: crop.minY / CGFloat(image.height),
-                    width: crop.width / CGFloat(image.width), height: crop.height / CGFloat(image.height))
-                let texts = await data.recognizeTextDetail(
-                    tile, includeHebrew: hebrew.contains { $0.intersects(region) })
-                guard self.canInspect(context.frameID) else { return }
-                for text in texts where !text.lines.isEmpty {
-                    let local = Observation(text.source, text.body, lines: text.lines)
-                    observations.append(.mergingROI(local, roiRect: region, into: nil))
+            // Locate words across the entire viewport before loading the second
+            // model. Bound the work by region count so a cold start can't drop rows.
+            for source in [TextSource.visionOCR, .paddleOCRHe] {
+                var observations: [Observation] = []
+                for crop in remaining {
+                    guard self.canInspect(context.frameID) else { return }
+                    let region = CGRect(
+                        x: crop.minX / CGFloat(image.width), y: crop.minY / CGFloat(image.height),
+                        width: crop.width / CGFloat(image.width), height: crop.height / CGFloat(image.height))
+                    if source == .paddleOCRHe && !hebrew.contains(where: { $0.intersects(region) }) { continue }
+                    guard let tile = image.cropping(to: crop) else { continue }
+                    let texts = await data.recognizeTextDetail(tile, source: source)
+                    guard self.canInspect(context.frameID) else { return }
+                    for text in texts where !text.lines.isEmpty {
+                        let local = Observation(text.source, text.body, lines: text.lines)
+                        observations.append(.mergingROI(local, roiRect: region, into: nil))
+                    }
                 }
-                finished.append(crop)
+                guard !observations.isEmpty, let latest = self.textDetail.pending ?? self.context else { continue }
+                let updated = await ScreenTextDetail.adding(observations, to: latest)
+                guard self.canInspect(context.frameID) else { return }
+                self.textDetail.pending = updated
+                self.applyPendingScreenText()
             }
-            guard let latest = self.textDetail.pending ?? self.context, self.canInspect(context.frameID) else { return }
-            let updated = await ScreenTextDetail.adding(observations, to: latest)
-            guard self.canInspect(context.frameID) else { return }
-            self.textDetail.completed.formUnion(finished)
-            self.textDetail.pending = updated
-            self.applyPendingScreenText()
+            if self.canInspect(context.frameID) { self.textDetail.completed.formUnion(remaining) }
         }
     }
 

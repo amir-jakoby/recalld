@@ -51,6 +51,24 @@ public struct LiveTextEngine {
         public let direction: TextDirection
         fileprivate let ctLine: CTLine
         fileprivate let typographicWidth: CGFloat
+        /// Each point pairs a captured word boundary (x) with its position in
+        /// Core Text (y). Both axes run from 0 to 1 within the line.
+        fileprivate let wordAnchors: [CGPoint]
+
+        fileprivate func mapFraction(_ fraction: CGFloat, toScreen: Bool) -> CGFloat {
+            guard !wordAnchors.isEmpty else { return fraction }
+            var previous = CGPoint.zero
+            for boundary in wordAnchors {
+                let next = toScreen ? CGPoint(x: boundary.y, y: boundary.x) : boundary
+                guard next.x > previous.x, next.y >= previous.y else { continue }
+                if fraction <= next.x {
+                    let t = (fraction - previous.x) / (next.x - previous.x)
+                    return previous.y + t * (next.y - previous.y)
+                }
+                previous = next
+            }
+            return 1
+        }
     }
 
     public let lines: [Line]
@@ -81,10 +99,26 @@ public struct LiveTextEngine {
                 y: Double(box.minY) / 65535.0,
                 width: max(0, Double(box.maxX) - Double(box.minX)) / 65535.0,
                 height: max(0, Double(box.maxY) - Double(box.minY)) / 65535.0)
+            var anchors: [CGPoint] = []
+            if dir == .leftToRight, let rects = geometry.wordRects[box.start], rects.count > 1, norm.width > 0 {
+                let tokens = text.split(separator: " ")
+                if tokens.count == rects.count {
+                    for (word, rect) in zip(tokens, rects) {
+                        let lo = word.startIndex.utf16Offset(in: text)
+                        let hi = word.endIndex.utf16Offset(in: text)
+                        for (x, offset) in [(rect.minX, lo), (rect.maxX, hi)] {
+                            anchors.append(
+                                CGPoint(
+                                    x: min(1, max(0, (x - norm.minX) / norm.width)),
+                                    y: CTLineGetOffsetForStringIndex(ctLine, offset, nil) / width))
+                        }
+                    }
+                }
+            }
             built.append(
                 Line(
                     index: idx, text: text, utf16Count: text.utf16.count,
-                    normalized: norm, direction: dir, ctLine: ctLine, typographicWidth: width))
+                    normalized: norm, direction: dir, ctLine: ctLine, typographicWidth: width, wordAnchors: anchors))
         }
         self.lines = built
     }
@@ -147,7 +181,7 @@ public struct LiveTextEngine {
     private func utf16Offset(in line: Line, atX x: CGFloat, rect: CGRect) -> Int {
         guard rect.width > 0 else { return 0 }
         let frac = min(1, max(0, (x - rect.minX) / rect.width))
-        let ctX = frac * line.typographicWidth
+        let ctX = line.mapFraction(frac, toScreen: false) * line.typographicWidth
         let idx = CTLineGetStringIndexForPosition(line.ctLine, CGPoint(x: ctX, y: 0))
         if idx == kCFNotFound { return line.utf16Count }
         return min(line.utf16Count, max(0, idx))
@@ -244,9 +278,11 @@ public struct LiveTextEngine {
                     continue
                 }
             }
-            let x0 = CTLineGetOffsetForStringIndex(line.ctLine, lo, nil)
-            let x1 = CTLineGetOffsetForStringIndex(line.ctLine, hi, nil)
-            let scale = lineRect.width / line.typographicWidth
+            let x0 = line.mapFraction(
+                CTLineGetOffsetForStringIndex(line.ctLine, lo, nil) / line.typographicWidth, toScreen: true)
+            let x1 = line.mapFraction(
+                CTLineGetOffsetForStringIndex(line.ctLine, hi, nil) / line.typographicWidth, toScreen: true)
+            let scale = lineRect.width
             let left = lineRect.minX + min(x0, x1) * scale
             let width = max(3, abs(x1 - x0) * scale)
             rects.append(CGRect(x: left, y: lineRect.minY - 1, width: width, height: lineRect.height + 2))

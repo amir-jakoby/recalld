@@ -112,8 +112,8 @@ final class FakeData: HUDDataSource {
         return await read?(image) ?? []
     }
 
-    func recognizeTextDetail(_ image: CGImage, includeHebrew: Bool) async -> [FrameText] {
-        state.withLock { $0.detailLanguages.append(includeHebrew) }
+    func recognizeTextDetail(_ image: CGImage, source: TextSource) async -> [FrameText] {
+        state.withLock { $0.detailLanguages.append(source == .paddleOCRHe) }
         let read = state.withLock { $0.readText }
         return await read?(image) ?? []
     }

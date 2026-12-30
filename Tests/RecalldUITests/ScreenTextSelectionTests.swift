@@ -75,7 +75,20 @@ struct ScreenTextSelectionTests {
     }
 
     @Test func readsHebrewWhereItWasSeenAndAvoidsTheExtraModelForEnglishTiles() async throws {
+        let gate = Mutex<CheckedContinuation<[FrameText], Never>?>(nil)
         let data = FakeData()
+        data.state.withLock { state in
+            state.readText = { [weak data] _ in
+                if data?.state.withLock({ $0.detailLanguages.last }) == true {
+                    return await withCheckedContinuation { continuation in gate.withLock { $0 = continuation } }
+                }
+                return [
+                    FrameText(
+                        source: .visionOCR, body: "word",
+                        lines: [LineBox(start: 0, length: 4, minX: 0.2, minY: 0.45, maxX: 0.4, maxY: 0.5)])
+                ]
+            }
+        }
         let hebrew = FrameText(
             source: .paddleOCRHe, body: "שלום",
             lines: [
@@ -84,8 +97,14 @@ struct ScreenTextSelectionTests {
         let model = try await inspectWideScreen(data, extra: [hebrew])
         defer { model.deactivate() }
         model.setTextInspector(true)
+        try await eventually { gate.withLock { $0 != nil } }
+        // Starting the second model can be slow. Already located text must be
+        // selectable on both halves of the screen while the model loads.
+        #expect(model.context?.geometry?.body.split(separator: "\n").filter { $0 == "word" }.count == 2)
+        #expect(model.context?.geometry?.body.contains("שלום") == true)
+        gate.withLock { $0 }?.resume(returning: [])
         await model.liveOCRTask?.value
-        #expect(data.state.withLock { $0.detailLanguages } == [false, true])
+        #expect(data.state.withLock { $0.detailLanguages } == [false, false, true])
         #expect(model.context?.geometry?.body.contains("שלום") == true)
     }
 
@@ -218,6 +237,49 @@ struct ScreenTextSelectionTests {
         }
     }
 
+    @Test func adjacentWordsFormOneSelectableLineAcrossOverlappingCrops() async throws {
+        let initial = FrameContext(frameID: 1, timeMS: 1000, texts: [])
+        func word(_ text: String, _ x: Double, _ end: Double) -> Observation {
+            Observation(
+                .visionOCR, text,
+                lines: [
+                    LineBox(start: 0, length: UInt32(text.utf8.count), minX: x, minY: 0.2, maxX: end, maxY: 0.22)
+                ])
+        }
+        let left = await ScreenTextDetail.adding(
+            [word("iiiiiiiiiiii", 0.1, 0.34), word("output", 0.36, 0.48), word("trans", 0.50, 0.60)],
+            to: initial)
+        let result = await ScreenTextDetail.adding(
+            [word("transport", 0.50, 0.68), word("WWWWWW", 0.70, 0.82)],
+            to: left)
+        let line = try #require(result.geometry)
+        #expect(line.body == "iiiiiiiiiiii output transport WWWWWW")
+        #expect(line.lines.count == 1)
+        let engine = LiveTextEngine(geometry: line)
+        let fitted = CGRect(x: 0, y: 0, width: 1000, height: 500)
+        func position(_ x: CGFloat) throws -> LiveTextPosition {
+            try #require(engine.position(at: CGPoint(x: x, y: 395), in: fitted, allowNearest: false))
+        }
+        let from = try position(359), to = try position(681)
+        let selection = LiveTextSelection(anchor: to, extent: from)
+        #expect(engine.text(for: selection) == "output transport")
+        let rect = try #require(engine.highlightRects(for: selection, in: fitted).first)
+        #expect(abs(rect.minX - 360) < 3 && abs(rect.maxX - 680) < 3)
+        #expect(engine.lineSelection(at: from).map { engine.text(for: $0) } == line.body)
+    }
+
+    @Test func zoomIncludesTheWordsUnderThePointerAtBothEdgesOfAWideScreen() throws {
+        let bounds = CGSize(width: 7680, height: 3240)
+        let visible = CGRect(x: 1280, y: 600, width: 5120, height: 2040)
+        let crops = ScreenTextDetail.crops(size: bounds, viewport: visible)
+        #expect(crops.count <= 6)
+        for corner in [CGPoint(x: 1300, y: 640), CGPoint(x: 6200, y: 2420)] {
+            #expect(crops.contains(where: { $0.contains(corner) }))
+        }
+        let corner = ScreenTextDetail.crops(size: bounds, viewport: CGRect(x: 100, y: 80, width: 880, height: 430))
+        #expect(corner.count == 1)
+    }
+
     @Test func previewAndAnotherFrameCannotInheritADrag() throws {
         let geometry = FrameText(
             source: .visionOCR, body: "output",
@@ -314,15 +376,16 @@ struct ScreenTextSelectionTests {
         frame.setZoom(1.64)
         #expect(frame.selectAllLiveText())
         await model.liveOCRTask?.value
-        #expect(reads.withLock { $0 } == 2)
-        #expect(data.state.withLock { $0.detailLanguages } == [false, false])
+        // At 164% the middle and both flanking regions are still partly visible.
+        #expect(reads.withLock { $0 } == 3)
+        #expect(data.state.withLock { $0.detailLanguages } == [false, false, false])
         #expect(frame.selectedLiveText == "heading")
         frame.clearLiveSelection()
         await Task.yield()
         #expect(model.context?.geometry?.body.contains("tiny") == true)
         frame.setZoom(1.65)
         await model.liveOCRTask?.value
-        #expect(reads.withLock { $0 } == 2)
+        #expect(reads.withLock { $0 } == 3)
     }
 
     @Test func movingToANewMomentCancelsTheRemainingCropsAndDiscardsOldText() async throws {

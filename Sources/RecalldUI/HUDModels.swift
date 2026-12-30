@@ -655,6 +655,8 @@ public struct FrameText: Sendable, Equatable {
     public let source: TextSource
     public let body: String
     public let lines: [LineBox]
+    /// Word locations for the paused viewer only, keyed by the line's UTF-8 start.
+    var wordRects: [UInt32: [CGRect]] = [:]
     public init(source: TextSource, body: String, lines: [LineBox] = []) {
         self.source = source
         self.body = body
@@ -732,6 +734,7 @@ public struct FrameContext: Sendable, Equatable {
             let text: String
             let rect: CGRect
             let isHebrew: Bool
+            var words: [CGRect]?
         }
         func rect(of box: LineBox) -> CGRect {
             CGRect(
@@ -758,7 +761,7 @@ public struct FrameContext: Sendable, Equatable {
             guard let t = vision.text(of: box)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else {
                 return nil
             }
-            return Entry(text: t, rect: rect(of: box), isHebrew: false)
+            return Entry(text: t, rect: rect(of: box), isHebrew: false, words: vision.wordRects[box.start])
         }
 
         // Keep genuine Hebrew lines from Rivok (winning over garbled Vision boxes at the same spot),
@@ -788,12 +791,14 @@ public struct FrameContext: Sendable, Equatable {
         var body = ""
         var boxes: [LineBox] = []
         var offset: UInt32 = 0
+        var words: [UInt32: [CGRect]] = [:]
         for item in merged {
             if !boxes.isEmpty {
                 body.append("\n")
                 offset += 1
             }
             let len = UInt32(item.text.utf8.count)
+            if let locations = item.words { words[offset] = locations }
             boxes.append(
                 LineBox(
                     start: offset, length: len,
@@ -803,7 +808,9 @@ public struct FrameContext: Sendable, Equatable {
             offset += len
         }
         let source: TextSource = realHe.isEmpty ? .visionOCR : .paddleOCRHe
-        return FrameText(source: source, body: body, lines: boxes)
+        var result = FrameText(source: source, body: body, lines: boxes)
+        result.wordRects = words
+        return result
     }
 
     private static func containsHebrew(_ text: String) -> Bool {

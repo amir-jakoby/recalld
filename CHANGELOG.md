@@ -13,7 +13,7 @@ Selecting small text in a recorded screen is easier, especially on wide displays
 
 ### Fixed
 
-- Drag across a dense terminal row without grabbing the shorter line above it. A sharper image of the same frame can arrive without erasing your selection.
+- Drag directly over words in a dense terminal row without grabbing the shorter line above it. Selection follows the positions of the words on screen and survives a sharper redraw of the same frame.
 - Zoom in or open **Select text** on a paused, high-resolution frame to recover small print missed by the index. Recalld reads overlapping regions on device and keeps the extra text in memory.
 - The text pane accepts the first drag. `⌘C` follows your selection across the image, the second window and the text pane. `⌘A` in the pane selects its text.
 

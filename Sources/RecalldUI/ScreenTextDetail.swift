@@ -25,8 +25,8 @@ struct ScreenTextDetail {
     }
 
     /// Recognition of a whole ultrawide display downsamples small type beyond recognition.
-    /// Split the original pixels into at most six overlapping crops. Zoom alone reads only
-    /// the two nearest visible crops. The text drawer requests the whole document.
+    /// Split the original pixels into at most six overlapping crops. Zoom reads the
+    /// visible ones, closest first. The text drawer requests the whole document.
     static func crops(size: CGSize, viewport: CGRect?) -> [CGRect] {
         guard size.width > 2560 || size.height > 2160 else { return [] }
         let bounds = CGRect(origin: .zero, size: size)
@@ -45,7 +45,7 @@ struct ScreenTextDetail {
         }
         guard let viewport else { return result }
         func distance(_ box: CGRect) -> CGFloat { hypot(box.midX - viewport.midX, box.midY - viewport.midY) }
-        return Array(result.sorted { distance($0) < distance($1) }.prefix(2))
+        return result.sorted { distance($0) < distance($1) }
     }
 
     /// Map both readers back to the full image. Keep the indexed lines, including those
@@ -63,35 +63,34 @@ struct ScreenTextDetail {
             let index = texts.firstIndex { $0.source == source && !$0.lines.isEmpty }
             // Take the detailed spelling at a matching box even if the coarse reading
             // was garbled. A shorter seam fragment must not replace a longer line.
-            let previous = index.map { rows(texts[$0]) } ?? []
+            let prior = index.map { rows(texts[$0]) } ?? []
+            let previous = prior.filter { $0.words.isEmpty }
+            for row in prior where !row.words.isEmpty {
+                for (text, rect) in zip(row.text.split(separator: " "), row.words) {
+                    extra.append(Row(text: String(text), box: rect))
+                }
+            }
             var lines: [Row] = []
-            for row in extra.sorted(by: { $0.box.width > $1.box.width }) {
-                if lines.contains(where: { $0.covers(row) }) { continue }
+            for row in assemble(extra, joinWords: source == .visionOCR) {
                 if previous.contains(where: { $0.covers(row) && !row.covers($0) }) { continue }
                 lines.append(row)
             }
             guard !lines.isEmpty else { continue }
             lines += previous.filter { old in !lines.contains { $0.covers(old) } }
-            lines.sort { $0.box.midY < $1.box.midY }
-            var start = 0
-            while start < lines.count {
-                let first = lines[start].box
-                var end = start + 1
-                while end < lines.count, lines[end].box.midY - first.midY < first.height * 0.5 { end += 1 }
-                lines[start..<end].sort { $0.box.minX < $1.box.minX }
-                start = end
-            }
             var body = ""
             var boxes: [LineBox] = []
-            for row in lines {
+            var words: [UInt32: [CGRect]] = [:]
+            for row in assemble(lines, joinWords: false) {
                 if !body.isEmpty { body.append("\n") }
+                if !row.words.isEmpty { words[UInt32(body.utf8.count)] = row.words }
                 boxes.append(
                     LineBox(
                         start: UInt32(body.utf8.count), length: UInt32(row.text.utf8.count),
                         minX: row.box.minX, minY: row.box.minY, maxX: row.box.maxX, maxY: row.box.maxY))
                 body.append(row.text)
             }
-            let updated = FrameText(source: source, body: body, lines: boxes)
+            var updated = FrameText(source: source, body: body, lines: boxes)
+            updated.wordRects = words
             if let index { texts[index] = updated } else { texts.append(updated) }
         }
         return FrameContext(
@@ -100,9 +99,53 @@ struct ScreenTextDetail {
             pixelWidth: context.pixelWidth, pixelHeight: context.pixelHeight, texts: texts)
     }
 
+    /// Keep separate columns separate. Join neighboring words on the same baseline
+    /// only after dropping duplicate and clipped copies at overlapping crop edges.
+    private static func assemble(_ input: [Row], joinWords: Bool) -> [Row] {
+        let ordered = input.sorted { $0.box.midY < $1.box.midY }
+        var result: [Row] = []
+        var start = 0
+        while start < ordered.count {
+            let first = ordered[start].box
+            var end = start + 1
+            while end < ordered.count,
+                ordered[end].box.midY - first.midY < max(first.height, ordered[end].box.height) * 0.55
+            {
+                end += 1
+            }
+            var band: [Row] = []
+            for item in ordered[start..<end].sorted(by: { $0.box.width > $1.box.width }) {
+                if !band.contains(where: { $0.covers(item) }) { band.append(item) }
+            }
+            var line: Row?
+            for var item in band.sorted(by: { $0.box.minX < $1.box.minX }) {
+                if joinWords && !item.text.contains(where: \.isWhitespace) {
+                    item.words = [item.box]
+                    if var current = line, !current.words.isEmpty {
+                        let advance = current.box.width / CGFloat(current.text.count)
+                        let gap = item.box.minX - current.box.maxX
+                        if gap >= -advance * 0.5, gap < advance * 2.5 {
+                            current.text += " " + item.text
+                            current.words.append(item.box)
+                            current.box = current.box.union(item.box)
+                            line = current
+                            continue
+                        }
+                    }
+                }
+                if let line { result.append(line) }
+                line = item
+            }
+            if let line { result.append(line) }
+            start = end
+        }
+        return result
+    }
+
     private struct Row {
-        let text: String
-        let box: CGRect
+        var text: String
+        var box: CGRect
+        var words: [CGRect] = []
 
         func covers(_ other: Row) -> Bool {
             let common = box.intersection(other.box)
@@ -116,7 +159,7 @@ struct ScreenTextDetail {
         return text.lines.compactMap {
             let box = FrameGeometry.rect(for: $0, in: unit, flipped: true)
             guard !box.isEmpty, let line = text.text(of: $0), !line.isEmpty else { return nil }
-            return Row(text: line, box: box)
+            return Row(text: line, box: box, words: text.wordRects[$0.start] ?? [])
         }
     }
 }
