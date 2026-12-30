@@ -143,7 +143,13 @@ RECALLD_HOME="$(mktemp -d)" .build/debug/Recalld --hud-fixture demo
 
 Inside the demo HUD, try searching `error[E0382]`, `שלום`, or `ה-deploy`, scrub the timeline with two fingers, click into the recorded meeting to play synchronized audio, or drag across any screenshot to select and copy text.
 
-For small print, pause on a screen and zoom in or click **Select text**. On high-resolution screens Recalld rereads smaller regions locally. Drag over the image or highlight a phrase in the pane below, then press `⌘C`. If a word is still missing, hold Option and drag a box around it to open the crop menu.
+For small print, pause on a screen and zoom in or click **Select text**. Recalld reads the smaller regions locally and saves newly recognized text on that frame so you can search for it later. Drag over the image or highlight a phrase in the pane below. Press `⌘C` to copy, or right-click and choose **Find Everywhere** to search all your screens and meetings. If a word is still missing, hold Option and drag a box around it to open the crop menu.
+
+### Delete part of your screen history
+
+Shift-drag across the timeline and drag either edge to adjust the selection. Click the trash icon beside **Clear**, or right-click the timeline and choose **Delete Screens in Selection…**. Check both times and the frame count before clicking **Delete Screens**. **Clear** only removes the time filter.
+
+Deletion applies to **all apps**, even with a filter on. It removes recorded screens and watched windows, their thumbnails and indexed text. It keeps meeting recordings, call windows, transcripts and summaries. You can’t undo a deletion. Existing backups, copies you sent elsewhere and system snapshots are unaffected.
 
 ---
 
