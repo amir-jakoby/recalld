@@ -76,3 +76,38 @@ If you changed concurrency, maintenance journal, or capture lifecycle state mach
 - Keep pull requests focused and include a clear summary of why the change is needed and how it was verified.
 - All required CI checks (`Fast Checks`, `Verify macOS (Xcode 27)`, `Formal TLA+ & DST`, `Workflow Security (zizmor)`, `Secret Scan (gitleaks)`, and `Dependency Review`) must pass before merging into `main`.
 - Contributions are licensed under the [Apache License 2.0](LICENSE).
+
+## Publishing a release
+
+Start from the reviewed commit on `main`. Update the example tag and run these commands
+with Git, GPG, Python 3, and `gh` authenticated as the signer.
+
+```bash
+TAG=v1.2.3
+git tag -s "$TAG" -m "Recalld $TAG" HEAD &&
+  oid=$(python3 -B scripts/verify_release_tag.py local "$TAG") &&
+  git push --no-follow-tags origin "$oid:refs/tags/$TAG"
+```
+
+The local check verifies the signed tag, then checks its tagger email and signing
+subkey against the public GPG key registered on GitHub. If the repo uses a GitHub
+noreply address, [add that identity to the signing key](https://docs.github.com/en/authentication/managing-commit-signature-verification/associating-an-email-with-your-gpg-key)
+and refresh the public key on GitHub. Keep the private address out of the tag.
+Recheck the existing tag before pushing. Never replace a published tag.
+
+For tag pushes, Release requires GitHub to verify the annotated tag on the exact
+build commit before the signing job starts. It checks the same tag object again
+before creating the draft and before publishing. After fixing an identity or
+transient API failure, rerun the failed job. Review any existing draft before
+retrying. Manual dry runs stay unsigned and never publish.
+
+To catch accidental direct tag pushes in this clone, optionally install the same
+check as a Git pre-push hook. The copy stays independent of the checked-out branch.
+It skips branches, non-release tags and deletions. Keep any existing hook in place.
+
+```bash
+hook=$(git rev-parse --git-path hooks/pre-push)
+if ! git config --get core.hooksPath >/dev/null && [ ! -e "$hook" ] && [ ! -L "$hook" ]; then
+  install -m 755 scripts/verify_release_tag.py "$hook"
+fi
+```

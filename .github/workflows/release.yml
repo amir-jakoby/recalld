@@ -75,10 +75,43 @@ jobs:
           done
           RECALLD_HOME="$(mktemp -d)" RECALLD_E2E_BUNDLE="$stage_app" swift test --filter RecalldBlackBoxE2ETests
 
+  # Check GitHub's view of the tag before entering the release environment.
+  verify-tag:
+    name: Verify release tag on GitHub
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      oid: ${{ steps.verify.outputs.oid }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require a verified annotated tag on the build commit
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_TYPE" = tag
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          oid=$(python3 -B scripts/verify_release_tag.py github "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$GITHUB_SHA")
+          echo "oid=$oid" >> "$GITHUB_OUTPUT"
+
   # Privileged tag release: runs ONLY on pushed v* tags inside the protected `release` environment,
   # and fails closed unless all Apple Developer ID signing and notarization secrets are configured.
   publish:
     name: Build, Sign, Notarize & Publish macOS Release
+    needs: verify-tag
     if: github.event_name == 'push'
     runs-on: xcode-27
     environment: release
@@ -225,8 +258,14 @@ jobs:
       - name: Publish immutable-safe GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERIFIED_TAG_OID: ${{ needs.verify-tag.outputs.oid }}
         run: |
           set -euo pipefail
+          verify_tag() {
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+            python3 -B scripts/verify_release_tag.py github "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$GITHUB_SHA" \
+              --expected-tag "$VERIFIED_TAG_OID"
+          }
           VERSION="${RELEASE_TAG#v}"
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
           /usr/bin/python3 - "$VERSION" "$NOTES_FILE" <<'PY'
@@ -260,10 +299,13 @@ jobs:
           )
           out_path.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
           PY
+          verify_tag
           gh release create "$RELEASE_TAG" \
             dist/Recalld-*.dmg dist/Recalld-*.zip dist/SHA256SUMS.txt \
+            --verify-tag \
             --title "Recalld ${RELEASE_TAG}" \
             --notes-file "$NOTES_FILE" \
             --generate-notes \
             --draft
+          verify_tag
           gh release edit "$RELEASE_TAG" --draft=false
