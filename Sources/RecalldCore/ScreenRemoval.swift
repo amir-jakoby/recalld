@@ -78,8 +78,13 @@ package struct ScreenRemovalJournal: Codable, Sendable {
                 let timeout = try Int.fetchOne(db, sql: "PRAGMA busy_timeout") ?? 5000
                 try db.execute(sql: "PRAGMA busy_timeout=0")
                 defer { try? db.execute(sql: "PRAGMA busy_timeout=\(timeout)") }
-                let barrier = try db.checkpoint(.truncate)
-                guard barrier.walFrameCount == 0 && barrier.checkpointedFrameCount == 0 else {
+                do {
+                    let barrier = try db.checkpoint(.truncate)
+                    guard barrier.walFrameCount == 0 && barrier.checkpointedFrameCount == 0 else {
+                        throw ArchiveError.unavailable
+                    }
+                } catch let error as DatabaseError where error.resultCode == .SQLITE_BUSY {
+                    // A pinned snapshot defers unlinking until the next maintenance pass.
                     throw ArchiveError.unavailable
                 }
             }

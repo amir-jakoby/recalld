@@ -128,8 +128,10 @@ struct BacklogParityTests {
             let writer = try DatabaseStore(paths, readOnly: false)
             #expect(try await writer.backlog() == before)
             #expect(try await reader.backlog() == before)
-            #expect(
-                try await reader.pool.read { try Int.fetchOne($0, sql: "SELECT count(*) FROM grdb_migrations") } == 11)
+            let applied = try await reader.pool.read {
+                try String.fetchAll($0, sql: "SELECT identifier FROM grdb_migrations ORDER BY rowid")
+            }
+            #expect(applied == DatabaseStore.migrator.migrations)
             #expect(try reader.verifyIntegrity().isOK)
         }
     }

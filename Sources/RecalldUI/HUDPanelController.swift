@@ -169,7 +169,7 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
                     self.model.showToast("Select a time range in the past.")
                 case ArchiveError.expired, ArchiveError.revisionChanged:
                     self.model.showToast("Selection changed or expired. Review it again.")
-                case ArchiveError.pending:
+                case ArchiveError.pending, ArchiveError.unavailable:
                     self.model.showToast("Screen files are busy. Try again shortly.")
                 default:
                     self.model.showToast("Couldn’t delete screens. Selection kept.")

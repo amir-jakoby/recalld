@@ -195,6 +195,7 @@ struct ScreenRemovalTests {
         let file = try store.paths.mediaFile("screen-1.heic")
         let plan = try await ScreenRemoval.preview(in: store, range: interval)
         #expect(try await plan.commit() == .cleanupPending)
+        #expect(throws: ArchiveError.unavailable) { try ScreenRemovalJournal.recover(in: store) }
         let timeout = try await store.pool.writeWithoutTransaction { try Int.fetchOne($0, sql: "PRAGMA busy_timeout") }
         #expect(timeout == 5000)
         #expect(try await HUDArchive(store: store).context(frameID: 2) == nil)
