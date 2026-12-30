@@ -634,10 +634,16 @@ actor ArchiveIndexer {
                                 db, sql: "SELECT ocr_status FROM frames WHERE id=?",
                                 arguments: [job.id]) == "pending"
                         else { continue }
+                        var merged = false
                         for observation in extraction.observations where observation.source != .axLite {
-                            try ArchiveIngest.finishCaptureOCR(db, frameID: job.id, observation: observation)
+                            if try ArchiveIngest.finishCaptureOCR(db, frameID: job.id, observation: observation) {
+                                merged = true
+                            }
                         }
-                        if let bestText = extraction.observations.first(where: { !$0.text.isEmpty })?.text {
+                        if merged {
+                            try ArchiveIngest.upsertFrameSemanticVector(
+                                db, frameID: job.id, capturedAtMS: job.capturedAtMS)
+                        } else if let bestText = extraction.observations.first(where: { !$0.text.isEmpty })?.text {
                             ArchiveIngest.upsertSemanticVector(
                                 in: db, kind: "frame", itemID: job.id, capturedAtMS: job.capturedAtMS, text: bestText)
                         }
@@ -1133,10 +1139,15 @@ actor ArchiveIndexer {
                     try String.fetchOne(
                         db, sql: "SELECT ocr_status FROM frames WHERE id=?", arguments: [job.id]) == "pending"
                 else { continue }
+                var merged = false
                 for observation in outcome.observations where observation.source != .axLite {
-                    try ArchiveIngest.finishCaptureOCR(db, frameID: job.id, observation: observation)
+                    if try ArchiveIngest.finishCaptureOCR(db, frameID: job.id, observation: observation) {
+                        merged = true
+                    }
                 }
-                if let bestText = outcome.observations.first(where: { !$0.text.isEmpty })?.text {
+                if merged {
+                    try ArchiveIngest.upsertFrameSemanticVector(db, frameID: job.id, capturedAtMS: job.capturedAtMS)
+                } else if let bestText = outcome.observations.first(where: { !$0.text.isEmpty })?.text {
                     ArchiveIngest.upsertSemanticVector(
                         in: db, kind: "frame", itemID: job.id, capturedAtMS: job.capturedAtMS, text: bestText)
                 }

@@ -1298,11 +1298,15 @@ public final class HUDViewModel {
     func applyPendingScreenText() {
         guard let ready = textDetail.pending, canInspect(ready.frameID), !isSelectingScreenText() else { return }
         textDetail.pending = nil
-        guard context != ready else { return }
-        context = ready
-        remember(ready)
-        refreshOverlay()
-        notify(.context)
+        if context != ready {
+            context = ready
+            remember(ready)
+            refreshOverlay()
+            notify(.context)
+        }
+        if !textDetail.completed.isEmpty, contexts[ready.frameID] != nil {
+            inspectedCrops[ready.frameID] = textDetail.completed
+        }
     }
 
     /// If the user is viewing a live/unindexed exact frame (e.g. captured 1s ago before

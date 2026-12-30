@@ -171,20 +171,138 @@ package enum ArchiveIngest {
                 """, arguments: [source, source, try nextSequence(db), content, observation.text, frameID])
     }
 
-    /// The normal path still does one existence check. When an inspection won
+    private struct LocatedLine {
+        let text: String
+        let box: LineBox
+
+        var midY: Int { Int(box.minY) + Int(box.maxY) }
+        var height: Int { Int(box.maxY) - Int(box.minY) }
+
+        func covers(_ other: LocatedLine) -> Bool {
+            let minX = max(Int(box.minX), Int(other.box.minX))
+            let maxX = min(Int(box.maxX), Int(other.box.maxX))
+            let minY = max(Int(box.minY), Int(other.box.minY))
+            let maxY = min(Int(box.maxY), Int(other.box.maxY))
+            guard maxX > minX, maxY > minY else { return false }
+            let h1 = height
+            let h2 = other.height
+            let w2 = Int(other.box.maxX) - Int(other.box.minX)
+            guard h1 > 0, h2 > 0, w2 > 0 else { return false }
+            return (maxY - minY) * 2 >= min(h1, h2) && (maxX - minX) * 5 >= w2 * 3
+        }
+    }
+
+    private static func locatedLines(body: String, lines: [LineBox]) -> [LocatedLine] {
+        let utf8 = body.utf8
+        let count = utf8.count
+        return lines.compactMap { box in
+            let start = Int(box.start)
+            let end = start + Int(box.length)
+            guard box.length > 0, end <= count, box.minX < box.maxX, box.minY < box.maxY else { return nil }
+            let lo = utf8.index(utf8.startIndex, offsetBy: start)
+            let hi = utf8.index(utf8.startIndex, offsetBy: end)
+            guard let text = String(utf8[lo..<hi]), !text.isEmpty else { return nil }
+            return LocatedLine(text: text, box: box)
+        }
+    }
+
+    /// Keep all located lines from `preferred`, adding non-overlapping located lines from
+    /// `fallback` in reading order. Returns nil when `fallback` adds no uncovered lines.
+    private static func mergingLocated(
+        source: TextSource, preferred: Observation, fallback: Observation
+    ) -> Observation? {
+        let kept = locatedLines(body: preferred.text, lines: preferred.lines)
+        let extra = locatedLines(body: fallback.text, lines: fallback.lines).filter { candidate in
+            !kept.contains { $0.covers(candidate) }
+        }
+        guard !extra.isEmpty else { return nil }
+        let ordered = (kept + extra).sorted {
+            ($0.midY, $0.box.minX, $0.box.maxX) < ($1.midY, $1.box.minX, $1.box.maxX)
+        }
+        var arranged: [LocatedLine] = []
+        arranged.reserveCapacity(ordered.count)
+        var start = 0
+        while start < ordered.count {
+            let first = ordered[start]
+            var end = start + 1
+            while end < ordered.count,
+                (ordered[end].midY - first.midY) * 10 < max(first.height, ordered[end].height) * 11
+            {
+                end += 1
+            }
+            arranged += ordered[start..<end].sorted { ($0.box.minX, $0.midY) < ($1.box.minX, $1.midY) }
+            start = end
+        }
+        var body = ""
+        var boxes: [LineBox] = []
+        boxes.reserveCapacity(arranged.count)
+        for item in arranged {
+            if !body.isEmpty { body.append("\n") }
+            let offset = UInt32(body.utf8.count)
+            let length = UInt32(item.text.utf8.count)
+            body.append(item.text)
+            boxes.append(
+                LineBox(
+                    start: offset, length: length,
+                    minX: Double(item.box.minX) / 65535.0, minY: Double(item.box.minY) / 65535.0,
+                    maxX: Double(item.box.maxX) / 65535.0, maxY: Double(item.box.maxY) / 65535.0))
+        }
+        return Observation(source, body, lines: boxes)
+    }
+
+    private static func deleteOrphanContent(_ db: Database, id: Int64) throws {
+        try db.execute(
+            sql: """
+                DELETE FROM text_contents WHERE id=? AND NOT EXISTS
+                    (SELECT 1 FROM text_observations WHERE text_content_id=?)
+                """, arguments: [id, id])
+    }
+
+    /// The normal path still does one primary-key probe. When an inspection won
     /// the race, add the rest of the screen without replacing its finer locations.
-    package static func finishCaptureOCR(_ db: Database, frameID: Int64, observation: Observation) throws {
+    /// Returns true when an existing observation was already present for this source.
+    @discardableResult
+    package static func finishCaptureOCR(_ db: Database, frameID: Int64, observation: Observation) throws -> Bool {
         let id = 4 * frameID + Int64(observation.source.rawValue)
         guard
-            let text = try String.fetchOne(
-                db, sql: "SELECT body FROM text_observations WHERE id=?", arguments: [id])
-        else { return try publish(db, frameID: frameID, observation: observation) }
-        guard !text.utf8.elementsEqual(observation.text.utf8) else { return }
-        let body = preservingLines(of: observation.text, after: text)
-        guard body.utf8.count > text.utf8.count else { return }
-        try db.execute(
-            sql: "UPDATE text_observations SET body=?, published_seq=? WHERE id=?",
-            arguments: [body, try nextSequence(db), id])
+            let old = try Row.fetchOne(
+                db,
+                sql: """
+                    SELECT o.body, o.text_content_id, o.segment_id, t.body AS content_body, t.layout_blob
+                    FROM text_observations o JOIN text_contents t ON t.id=o.text_content_id
+                    WHERE o.id=?
+                    """, arguments: [id])
+        else {
+            try publish(db, frameID: frameID, observation: observation)
+            return false
+        }
+        let priorBody: String = old["body"]
+        let previousContent: Int64 = old["text_content_id"]
+        let segment: Int64 = old["segment_id"]
+        let priorContentBody: String = old["content_body"]
+        let priorLines = (try? RCL1Codec.decode(old["layout_blob"])) ?? []
+        let priorContent = Observation(observation.source, priorContentBody, lines: priorLines)
+        let mergedContent = mergingLocated(source: observation.source, preferred: priorContent, fallback: observation)
+        let body = preservingLines(of: observation.text, after: priorBody)
+        let bodyChanged = body.utf8.count > priorBody.utf8.count
+        if let mergedContent {
+            let content = try contentID(db, segment: segment, observation: mergedContent)
+            if bodyChanged {
+                try db.execute(
+                    sql: "UPDATE text_observations SET body=?, text_content_id=?, published_seq=? WHERE id=?",
+                    arguments: [body, content, try nextSequence(db), id])
+            } else {
+                try db.execute(
+                    sql: "UPDATE text_observations SET text_content_id=? WHERE id=?",
+                    arguments: [content, id])
+            }
+            try deleteOrphanContent(db, id: previousContent)
+        } else if bodyChanged {
+            try db.execute(
+                sql: "UPDATE text_observations SET body=?, published_seq=? WHERE id=?",
+                arguments: [body, try nextSequence(db), id])
+        }
+        return true
     }
 
     private static func preservingLines(of prior: String, after text: String) -> String {
@@ -222,36 +340,58 @@ package enum ArchiveIngest {
         let segment: Int64 = frame["segment_id"]
         let id = 4 * frameID + Int64(reading.source.rawValue)
         let old = try Row.fetchOne(
-            db, sql: "SELECT body,text_content_id FROM text_observations WHERE id=?", arguments: [id])
+            db,
+            sql: """
+                SELECT o.body, o.text_content_id, t.body AS content_body, t.layout_blob
+                FROM text_observations o JOIN text_contents t ON t.id=o.text_content_id
+                WHERE o.id=?
+                """, arguments: [id])
+        var textChanged = true
         if let old {
             // Keep the visible text and RCL1 offsets together. Preserve older spellings
             // in the searchable snapshot without displaying duplicate lines on the image.
             let prior: String = old["body"]
+            let priorContentBody: String = old["content_body"]
+            let priorLines = (try? RCL1Codec.decode(old["layout_blob"])) ?? []
+            let priorContent = Observation(reading.source, priorContentBody, lines: priorLines)
+            let mergedContent =
+                mergingLocated(source: reading.source, preferred: reading, fallback: priorContent) ?? reading
             let indexed = Set(prior.split(separator: "\n").map { Data($0.utf8) })
-            guard reading.text.split(separator: "\n").contains(where: { !indexed.contains(Data($0.utf8)) })
-            else { return false }
-            let body = preservingLines(of: prior, after: reading.text)
-            let content = try contentID(db, segment: segment, observation: reading)
-            try db.execute(
-                sql: "UPDATE text_observations SET body=?, text_content_id=?, published_seq=? WHERE id=?",
-                arguments: [body, content, try nextSequence(db), id])
-            let previous: Int64 = old["text_content_id"]
-            try db.execute(
-                sql: """
-                    DELETE FROM text_contents WHERE id=? AND NOT EXISTS
-                        (SELECT 1 FROM text_observations WHERE text_content_id=?)
-                    """, arguments: [previous, previous])
+            let hasNewText = mergedContent.text.split(separator: "\n").contains { !indexed.contains(Data($0.utf8)) }
+            let priorContentSet = Set(priorContentBody.split(separator: "\n").map { Data($0.utf8) })
+            let readingSet = Set(mergedContent.text.split(separator: "\n").map { Data($0.utf8) })
+            let recoversLayout = priorLines.isEmpty && priorContentSet.isSubset(of: readingSet)
+            guard hasNewText || recoversLayout else { return false }
+            let content = try contentID(db, segment: segment, observation: mergedContent)
+            if hasNewText {
+                let body = preservingLines(of: prior, after: mergedContent.text)
+                try db.execute(
+                    sql: "UPDATE text_observations SET body=?, text_content_id=?, published_seq=? WHERE id=?",
+                    arguments: [body, content, try nextSequence(db), id])
+            } else {
+                textChanged = false
+                try db.execute(
+                    sql: "UPDATE text_observations SET text_content_id=? WHERE id=?",
+                    arguments: [content, id])
+            }
+            try deleteOrphanContent(db, id: old["text_content_id"])
         } else {
             try insert(db, segment: segment, frameID: frameID, observation: reading)
         }
-        // Updating an observation invalidates derived vectors. Rebuild only
-        // this frame's compact vector, using the same path as the app indexer.
+        if textChanged {
+            // Updating an observation invalidates derived vectors. Rebuild only
+            // this frame's compact vector, using the same path as the app indexer.
+            try upsertFrameSemanticVector(db, frameID: frameID, capturedAtMS: timeMS)
+        }
+        return true
+    }
+
+    package static func upsertFrameSemanticVector(_ db: Database, frameID: Int64, capturedAtMS: Int64) throws {
         let text = try String.fetchAll(
             db, sql: "SELECT substr(body,1,1200) FROM text_observations WHERE id IN (?,?) ORDER BY id",
             arguments: [4 * frameID, 4 * frameID + 2]
         ).joined(separator: "\n")
-        upsertSemanticVector(in: db, kind: "frame", itemID: frameID, capturedAtMS: timeMS, text: text)
-        return true
+        upsertSemanticVector(in: db, kind: "frame", itemID: frameID, capturedAtMS: capturedAtMS, text: text)
     }
 
     package static func upsertSemanticVector(

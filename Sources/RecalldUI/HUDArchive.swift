@@ -596,13 +596,12 @@ public struct HUDArchive: HUDDataSource {
             }
             var texts = try fetchTexts(for: frameID)
             let ocrStatus: String = row["ocr_status"] ?? ""
-            let hasOCRGeometry = texts.contains {
-                ($0.source == .visionOCR || $0.source == .paddleOCRHe) && !$0.lines.isEmpty
-            }
+            let locatedSources = Set(texts.filter { !$0.lines.isEmpty }.map(\.source))
+            let needsDonorOCR = !locatedSources.contains(.visionOCR) || !locatedSources.contains(.paddleOCRHe)
             // A `skipped` frame is a visual duplicate of a recently indexed frame in the same app/segment.
-            // Inherit the nearest indexed frame's OCR geometry so Live Text selection and Copy Text work
-            // seamlessly on every single frame of the timeline — even the deduplicated ones!
-            if !hasOCRGeometry, ocrStatus == "skipped" {
+            // Inherit the nearest indexed frame's missing OCR sources so Live Text selection and Copy Text
+            // work seamlessly on every frame — even when one source was already inspected on this frame.
+            if needsDonorOCR, ocrStatus == "skipped" {
                 let segmentID: Int64 = row["segment_id"]
                 let capturedAtMS: Int64 = row["captured_at_ms"]
                 let bundleID: String = row["bundle_id"]
