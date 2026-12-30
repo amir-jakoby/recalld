@@ -542,6 +542,8 @@ public final class TimelineScrubView: NSView {
     public var onPlayheadBadgeClick: (() -> Void)?
     /// Fired when the user Shift+drags a time window on the timeline strip or drags a range bracket handle.
     public var onBrushRange: ((ClosedRange<Int64>) -> Void)?
+    var onEditTimeRange: (() -> Void)?
+    var onDeleteRange: (() -> Void)?
     /// When narrowed by a HUD time filter, dims outside the range and brackets its edges.
     public var highlightedRange: ClosedRange<Int64>? {
         didSet {
@@ -623,6 +625,7 @@ public final class TimelineScrubView: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.slider)
         setAccessibilityLabel("Timeline")
+        toolTip = "Shift-drag to select a time range. Drag either edge to adjust, then right-click to delete screens."
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleTimeZoneChange), name: .NSSystemTimeZoneDidChange, object: nil)
         viewDidChangeEffectiveAppearance()
@@ -940,18 +943,37 @@ public final class TimelineScrubView: NSView {
         smartZoom(atX: anchorX(for: event))
     }
 
+    public override func menu(for event: NSEvent) -> NSMenu? {
+        guard onEditTimeRange != nil else { return super.menu(for: event) }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let edit = menu.addItem(withTitle: "Set Time Range…", action: #selector(editRange), keyEquivalent: "")
+        edit.target = self
+        if onDeleteRange != nil {
+            let remove = menu.addItem(
+                withTitle: "Delete Screens in Selection…", action: #selector(reviewRemoval), keyEquivalent: "")
+            remove.target = self
+        } else {
+            menu.addItem(withTitle: "Shift-drag to select screens", action: nil, keyEquivalent: "").isEnabled = false
+        }
+        return menu
+    }
+
+    @objc private func editRange() { onEditTimeRange?() }
+    @objc private func reviewRemoval() { onDeleteRange?() }
+
     public override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         let now = nowMS()
         let currentCaption = caption(gap: data?.gap(at: Int64(layout.centerMS), nowMS: now))
-        if currentCaption.bubble.insetBy(dx: -4, dy: -2).contains(point) {
+        if !event.modifierFlags.contains(.shift), currentCaption.bubble.insetBy(dx: -4, dy: -2).contains(point) {
             dragOrigin = nil
             dragged = false
             dragMode = .scrub
             onPlayheadBadgeClick?()
             return
         }
-        if let range = highlightedRange, let handle = hitRangeHandle(at: point) {
+        if !event.modifierFlags.contains(.shift), let range = highlightedRange, let handle = hitRangeHandle(at: point) {
             dragOrigin = point.x
             dragged = true
             skim(toX: nil)
@@ -1011,7 +1033,9 @@ public final class TimelineScrubView: NSView {
         }
         switch dragMode {
         case .brush, .resizeStart, .resizeEnd:
-            if let range = brushPreviewRange, range.upperBound - range.lowerBound >= 5_000 {
+            if let range = brushPreviewRange, range.upperBound > range.lowerBound,
+                let origin = dragOrigin, abs(convert(event.locationInWindow, from: nil).x - origin) >= 3
+            {
                 onBrushRange?(range)
             }
             return

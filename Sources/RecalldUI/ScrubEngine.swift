@@ -62,7 +62,7 @@ public final class ScrubEngine {
     }
 
     public var onDisplay: ((FrameDisplay, UInt64) -> Void)?
-    private let sources: Sources
+    private var sources: Sources
     private let settle: Duration
     private var current: Task<Void, Never>?
     private var prefetch: (key: PrefetchKey, task: Task<Void, Never>)?
@@ -150,6 +150,11 @@ public final class ScrubEngine {
         if !media.isMovie { return try? await sources.still(media.file) }
         return try? await sources.decoder.image(
             file: media.file, frameIndex: media.frameIndex, resolution: .full, precedingSync: media.syncPoint)
+    }
+
+    func purgeDecodedScreens() {
+        cancel()
+        if sources.decoder is HEVCDecoder { sources.decoder = HEVCDecoder() }
     }
 
     public func cancel() {

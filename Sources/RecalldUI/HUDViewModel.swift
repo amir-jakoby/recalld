@@ -292,6 +292,46 @@ public final class HUDViewModel {
         isFullScreen = false
     }
 
+    /// A cut can also replace files and segment IDs on either side. Invalidate
+    /// every loaded window, not just the selected frame. Keep the user's query.
+    func screensRemoved(_ range: Range<Int64>, reload: Bool) {
+        deactivate()
+        engine.purgeDecodedScreens()
+        companionEngine.purgeDecodedScreens()
+        currentMoment = nil
+        momentIndex = nil
+        display = nil
+        context = nil
+        lastPrimaryDisplay = nil
+        lastPrimaryContext = nil
+        captureOff = nil
+        moments.removeAll()
+        contexts.removeAll()
+        contextOrder.removeAll()
+        inspectedCrops.removeAll()
+        selectedLine = nil
+        selectedLines = []
+        overlay = HistoricalFrameView.Overlay()
+        lastCopy = nil
+        timeline = nil
+        timelineStale = true
+        timeRange = .any
+        timeRangeBounds = nil
+        timeRangeSummary = nil
+        timelineSpan = nil
+        results = []
+        selectedResult = nil
+        nextCursor = nil
+        isSearching = false
+        playheadAnimated = false
+        playheadMS = range.upperBound
+        notify(.all)
+        if reload {
+            runSearch()
+            jump(toTime: range.upperBound)
+        }
+    }
+
     private func showLiveEdge() {
         guard let live = capture.liveFrames.latest, let image = try? live.pixels.cgImage() else { return }
         frameTicket = bump()
@@ -2398,7 +2438,7 @@ public final class HUDViewModel {
         return true
     }
 
-    private func showToast(_ text: String, succeeded: Bool = false) {
+    func showToast(_ text: String, succeeded: Bool = false) {
         toast = text
         toastSucceeded = succeeded
         notify(.toast)

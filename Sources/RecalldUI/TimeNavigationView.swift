@@ -25,7 +25,7 @@ final class TimeFilterButton: NSView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        toolTip = "Time range & Go to Time (⌘T / ⌘G · Shift+drag timeline to brush)"
+        toolTip = "Time range & Go to Time (⌘T / ⌘G). Shift-drag the timeline to select screens for deletion."
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityLabel("Time filter: All time")
@@ -313,6 +313,7 @@ final class RailRangeBannerView: NSView {
     static let preferredHeight: CGFloat = 40
     var onEdit: (() -> Void)?
     var onClear: (() -> Void)?
+    let deleteButton = HUDButton(symbol: "trash", tip: "Delete screens in selection…", pointSize: 12)
 
     private let titleLabel = hudLabel(11, .semibold, color: HUDTheme.accent)
     private let spanLabel = hudLabel(10.5, .medium, color: HUDTheme.secondaryText, digits: true)
@@ -328,7 +329,8 @@ final class RailRangeBannerView: NSView {
             string: "Clear",
             attributes: [.font: HUDTheme.font(10.5, .medium), .foregroundColor: HUDTheme.secondaryText])
         clearBtn.onClick = { [weak self] in self?.onClear?() }
-        for v: NSView in [titleLabel, spanLabel, metaLabel, clearBtn, rule] { addSubview(v) }
+        deleteButton.isHidden = true
+        for v: NSView in [titleLabel, spanLabel, metaLabel, clearBtn, deleteButton, rule] { addSubview(v) }
         applyTheme()
     }
 
@@ -341,14 +343,23 @@ final class RailRangeBannerView: NSView {
         filter: TimeRangeFilter, bounds: ClosedRange<Int64>, summary: TimeRangeSummary?, resultCount: Int,
         nowMS: Int64
     ) {
-        let span = TimeRangeFilter.compactSpanLabel(startMS: bounds.lowerBound, endMS: bounds.upperBound, nowMS: nowMS)
-        let dur = TimeRangeFilter.formatDuration(bounds.upperBound - bounds.lowerBound)
         if case .custom = filter {
-            titleLabel.stringValue = "Window · \(dur)"
+            deleteButton.isHidden = deleteButton.onClick == nil
+            titleLabel.stringValue = HUDTheme.selectionSpan(bounds)
+            let duration = bounds.upperBound - bounds.lowerBound
+            if duration < 1000 {
+                spanLabel.stringValue = "\(duration) ms"
+            } else if duration < 10_000, duration % 1000 != 0 {
+                spanLabel.stringValue = String(format: "%.2fs", Double(duration) / 1000)
+            } else {
+                spanLabel.stringValue = TimeRangeFilter.formatDuration(duration)
+            }
         } else {
+            deleteButton.isHidden = true
             titleLabel.stringValue = filter.presetTitle
+            spanLabel.stringValue = TimeRangeFilter.compactSpanLabel(
+                startMS: bounds.lowerBound, endMS: bounds.upperBound, nowMS: nowMS)
         }
-        spanLabel.stringValue = span
         if let summary {
             var parts = ["\(summary.frameCount) frames"]
             if resultCount > 0 {
@@ -368,7 +379,7 @@ final class RailRangeBannerView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        if self.bounds.contains(pt), !clearBtn.frame.contains(pt) {
+        if self.bounds.contains(pt), !clearBtn.frame.contains(pt), !deleteButton.frame.contains(pt) {
             onEdit?()
         }
     }
@@ -389,12 +400,15 @@ final class RailRangeBannerView: NSView {
         super.layout()
         let w = bounds.width
         clearBtn.frame = CGRect(x: w - 46, y: 8, width: 38, height: 22)
-        let titleW = min(titleLabel.textWidth, w - 120)
+        deleteButton.frame = deleteButton.isHidden ? .zero : CGRect(x: w - 74, y: 7, width: 26, height: 26)
+        let controlsX = deleteButton.isHidden ? clearBtn.frame.minX : deleteButton.frame.minX
+        let titleW = min(titleLabel.textWidth, max(0, controlsX - 18))
         titleLabel.frame = CGRect(x: 14, y: 5, width: titleW, height: 14)
         spanLabel.frame = CGRect(
-            x: titleLabel.frame.maxX + 6, y: 5, width: max(0, clearBtn.frame.minX - titleLabel.frame.maxX - 10),
+            x: titleLabel.frame.maxX + 6, y: 5, width: max(0, controlsX - titleLabel.frame.maxX - 10),
             height: 14)
-        metaLabel.frame = CGRect(x: 14, y: 21, width: max(0, clearBtn.frame.minX - 18), height: 13)
+        spanLabel.isHidden = !deleteButton.isHidden && spanLabel.textWidth > spanLabel.frame.width
+        metaLabel.frame = CGRect(x: 14, y: 21, width: max(0, controlsX - 18), height: 13)
         rule.frame = CGRect(x: 0, y: bounds.height - 1, width: w, height: 1)
     }
 }
