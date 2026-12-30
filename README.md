@@ -143,6 +143,8 @@ RECALLD_HOME="$(mktemp -d)" .build/debug/Recalld --hud-fixture demo
 
 Inside the demo HUD, try searching `error[E0382]`, `שלום`, or `ה-deploy`, scrub the timeline with two fingers, click into the recorded meeting to play synchronized audio, or drag across any screenshot to select and copy text.
 
+For small print, pause on a screen and zoom in or click **Select text**. On high-resolution screens Recalld rereads smaller regions locally. Drag over the image or highlight a phrase in the pane below, then press `⌘C`. If a word is still missing, hold Option and drag a box around it to open the crop menu.
+
 ---
 
 ## MCP for Claude Code, Codex & Cursor

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-30
+
+Selecting small text in a recorded screen is easier, especially on wide displays.
+
+### Fixed
+
+- Drag across a dense terminal row without grabbing the shorter line above it. A sharper image of the same frame can arrive without erasing your selection.
+- Zoom in or open **Select text** on a paused, high-resolution frame to recover small print missed by the index. Recalld reads overlapping regions on device and keeps the extra text in memory.
+- The text pane accepts the first drag. `⌘C` follows your selection across the image, the second window and the text pane. `⌘A` in the pane selects its text.
+
+Upgrading from 0.1.9 also brings the [meeting links and speaker corrections in 0.1.10](https://github.com/amir-jakoby/recalld/releases/tag/v0.1.10).
+
 ## [0.1.10] - 2026-12-29
 
 Open a meeting link at the moment you wanted, then check who was speaking before you change a name.

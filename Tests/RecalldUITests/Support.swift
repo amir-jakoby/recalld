@@ -52,6 +52,8 @@ final class FakeData: HUDDataSource {
         var contexts: [Int64: FrameContext] = [:]
         var meetings: [Int64: MeetingDetail] = [:]
         var thumbnails: [Int64: CGImage] = [:]
+        var readText: (@Sendable (CGImage) async -> [FrameText])?
+        var detailLanguages: [Bool] = []
         var gaps: [TimelineGap] = []
         var timelineMeetings: [TimelineMeeting] = []
         var windowReads = 0
@@ -103,6 +105,18 @@ final class FakeData: HUDDataSource {
         }
     }
     func context(frameID: Int64) async throws -> FrameContext? { state.withLock { $0.contexts[frameID] } }
+
+    func recognizeLiveImage(_ image: CGImage) async -> [FrameText] {
+        state.withLock { $0.detailLanguages.append(true) }
+        let read = state.withLock { $0.readText }
+        return await read?(image) ?? []
+    }
+
+    func recognizeTextDetail(_ image: CGImage, includeHebrew: Bool) async -> [FrameText] {
+        state.withLock { $0.detailLanguages.append(includeHebrew) }
+        let read = state.withLock { $0.readText }
+        return await read?(image) ?? []
+    }
 
     func moments(around anchor: MomentAnchor, radius: Int) async throws -> MomentWindow {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in

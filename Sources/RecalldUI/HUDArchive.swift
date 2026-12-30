@@ -60,6 +60,8 @@ public protocol HUDDataSource: Sendable {
         -> Bool
     /// Runs on-demand bilingual OCR on a displayed or cropped image using a cached local pipeline.
     func recognizeLiveImage(_ image: CGImage) async -> [FrameText]
+    /// Read a high-resolution region for the viewer. Skip the second reader on English-only regions.
+    func recognizeTextDetail(_ image: CGImage, includeHebrew: Bool) async -> [FrameText]
     /// Releases any cached on-demand OCR pipeline resources when the HUD hides.
     func releaseLiveOCR() async
 }
@@ -93,6 +95,9 @@ public extension HUDDataSource {
         false
     }
     func recognizeLiveImage(_ image: CGImage) async -> [FrameText] { [] }
+    func recognizeTextDetail(_ image: CGImage, includeHebrew: Bool) async -> [FrameText] {
+        await recognizeLiveImage(image)
+    }
     func releaseLiveOCR() async {}
 }
 
@@ -105,9 +110,9 @@ private actor HUDLiveOCRCache {
 
     init(paths: RecalldPaths) { self.paths = paths }
 
-    func recognize(_ image: CGImage) async -> [FrameText] {
+    func recognize(_ image: CGImage, includeHebrew: Bool = true) async -> [FrameText] {
         let models = LocalModels(paths: paths)
-        if models.rivokReady {
+        if includeHebrew && models.rivokReady {
             let active = pipeline ?? BilingualOCRPipeline(models: models)
             pipeline = active
             let extracted = await active.recognize(image, hints: OCRHints(hebrewApp: true, alwaysBilingual: true))
@@ -149,6 +154,10 @@ public struct HUDArchive: HUDDataSource {
 
     public func recognizeLiveImage(_ image: CGImage) async -> [FrameText] {
         await liveOCR.recognize(image)
+    }
+
+    public func recognizeTextDetail(_ image: CGImage, includeHebrew: Bool) async -> [FrameText] {
+        await liveOCR.recognize(image, includeHebrew: includeHebrew)
     }
 
     public func releaseLiveOCR() async {

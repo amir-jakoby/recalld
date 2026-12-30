@@ -98,12 +98,18 @@ public struct LiveTextEngine {
 
     /// Returns the line directly under `point` (for I-beam cursor & click hit-testing).
     public func hitTestLine(at point: CGPoint, in fitted: CGRect, slop: CGFloat = 6) -> Line? {
-        var best: (line: Line, area: CGFloat)?
+        var best: (line: Line, distance: CGFloat, area: CGFloat)?
         for line in lines {
             let r = viewRect(for: line, in: fitted)
-            guard r.insetBy(dx: -slop, dy: -slop).contains(point) else { continue }
+            guard !r.isEmpty, r.insetBy(dx: -slop, dy: -slop).contains(point) else { continue }
+            // On dense screens the hit padding spans several rows. A shorter line in
+            // the padding must never win over the actual glyphs under the pointer.
+            let dx = max(0, r.minX - point.x, point.x - r.maxX)
+            let dy = max(0, r.minY - point.y, point.y - r.maxY)
+            let distance = dx * dx + dy * dy
             let area = r.width * r.height
-            if best.map({ area < $0.area }) ?? true { best = (line, area) }
+            if let best, (best.distance, best.area) <= (distance, area) { continue }
+            best = (line, distance, area)
         }
         return best?.line
     }

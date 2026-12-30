@@ -256,12 +256,10 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
             }
         }
         if held == .command, let ch = event.characters(byApplyingModifiers: .command)?.lowercased() {
-            if ch == "c", let liveText = content.frameView.selectedLiveText {
-                model.copyCustomText(liveText, label: "Copied selection")
-                return true
-            }
-            if ch == "c", content.inspector.hasTextSelection {
-                content.inspector.copyCurrentSelection()
+            if ch == "c", (content.field.currentEditor()?.selectedRange.length ?? 0) > 0 { return false }
+            if ch == "c", content.copyScreenSelection() { return true }
+            if ch == "a", content.inspector.textHasFocus {
+                content.inspector.selectableTextView.selectAll(nil)
                 return true
             }
             if ch == "a", !content.frameView.isHidden, content.field.stringValue.isEmpty,

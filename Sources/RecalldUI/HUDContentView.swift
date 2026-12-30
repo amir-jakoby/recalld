@@ -739,11 +739,8 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         zoomInBtn.onClick = { [weak self] in self?.frameView.zoomBy(factor: 1.35) }
         screenTextBtn.onClick = { [weak self] in self?.model.toggleTextInspector() }
         screenCopyBtn.onClick = { [weak self] in
-            if let live = self?.frameView.selectedLiveText ?? self?.companionFrameView.selectedLiveText {
-                self?.model.copyCustomText(live, label: "Copied selection")
-            } else {
-                self?.model.copyFrameText()
-            }
+            guard let self, !self.copyScreenSelection() else { return }
+            self.model.copyFrameText()
         }
         screenVisualSourceChips.onSelect = { [weak self] idx in
             if HUDMeetingVisualSource.allCases.indices.contains(idx) {
@@ -752,8 +749,8 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         }
         companionFrameView.onCopyLiveText = { [weak self] in self?.model.copyCustomText($0, label: "Copied selection") }
         companionFrameView.onLiveTextSelectionChange = { [weak self] selected in
-            self?.updateCopyButtonTitle(
-                hasLiveSelection: selected != nil || self?.frameView.hasLiveTextSelection == true)
+            guard let self else { return }
+            self.selectionChanged(in: self.companionFrameView, active: selected != nil)
         }
         companionFrameView.onCropImage = { [weak self] in self?.model.copyCroppedImage($0) }
         companionFrameView.onCropText = { [weak self] img, rect in
@@ -807,10 +804,22 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         }
         frameView.onCopyLiveText = { [weak self] in self?.model.copyCustomText($0, label: "Copied selection") }
         frameView.onLiveTextSelectionChange = { [weak self] selected in
-            self?.updateCopyButtonTitle(hasLiveSelection: selected != nil)
+            guard let self else { return }
+            self.selectionChanged(in: self.frameView, active: selected != nil)
+        }
+        inspector.onTextSelectionChange = { [weak self] active in
+            guard let self else { return }
+            self.selectionChanged(in: self.inspector, active: active)
         }
         frameView.onZoomChange = { [weak self] scale in
-            self?.updateZoomControls(scale: scale)
+            guard let self else { return }
+            self.updateZoomControls(scale: scale)
+            self.model.inspectViewport(self.frameView.visibleImagePixels)
+        }
+        model.isSelectingScreenText = { [weak self] in
+            self?.frameView.liveSelection != nil || self?.companionFrameView.liveSelection != nil
+                || self?.inspector.hasTextSelection == true
+                || self?.inspector.selectableTextView.isTrackingSelection == true
         }
         frameView.onCropImage = { [weak self] in self?.model.copyCroppedImage($0) }
         frameView.onCropText = { [weak self] img, rect in self?.model.copyCroppedText(image: img, normalizedRect: rect)
@@ -1274,7 +1283,7 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             right = exitFullScreenBtn.frame.minX - 8
         }
         if !screenCopyBtn.isHidden {
-            let copyW: CGFloat = frameView.hasLiveTextSelection ? 102 : 80
+            let copyW: CGFloat = hasScreenSelection ? 102 : 80
             screenCopyBtn.frame = CGRect(x: right - copyW, y: bar.minY + 7, width: copyW, height: 24)
             right = screenCopyBtn.frame.minX - 6
         }
@@ -1318,7 +1327,36 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             x: left, y: bar.minY + 10, width: max(0, screenHeaderTime.frame.minX - 10 - left), height: 18)
     }
 
-    private func updateCopyButtonTitle(hasLiveSelection: Bool) {
+    private var hasScreenSelection: Bool {
+        inspector.hasTextSelection || (!frameView.isHidden && frameView.hasLiveTextSelection)
+            || (!companionFrameView.isHidden && companionFrameView.hasLiveTextSelection)
+    }
+
+    func copyScreenSelection() -> Bool {
+        if inspector.hasTextSelection {
+            inspector.copyCurrentSelection()
+            return true
+        }
+        for view in [frameView, companionFrameView] where !view.isHidden {
+            if let text = view.selectedLiveText {
+                model.copyCustomText(text)
+                return true
+            }
+        }
+        return false
+    }
+
+    private func selectionChanged(in source: NSView, active: Bool) {
+        if active {
+            if let editor = field.currentEditor(), editor.selectedRange.length > 0 {
+                editor.selectedRange = NSRange(location: NSMaxRange(editor.selectedRange), length: 0)
+            }
+            if source !== frameView { frameView.clearLiveSelection(notify: false) }
+            if source !== companionFrameView { companionFrameView.clearLiveSelection(notify: false) }
+            if source !== inspector { inspector.clearTextSelection() }
+        }
+        let hasLiveSelection = hasScreenSelection
+        if !hasLiveSelection { model.applyPendingScreenText() }
         screenCopyBtn.title = hasLiveSelection ? "Copy selection" : "Copy text"
         screenCopyBtn.contentTintColor = hasLiveSelection ? HUDTheme.accent : HUDTheme.secondaryText
         needsLayout = true
@@ -1406,8 +1444,7 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
     }
 
     var fieldHasSelection: Bool {
-        (field.currentEditor()?.selectedRange.length ?? 0) > 0 || inspector.hasTextSelection
-            || frameView.hasLiveTextSelection
+        (field.currentEditor()?.selectedRange.length ?? 0) > 0 || hasScreenSelection
     }
     var isComposing: Bool {
         (field.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
@@ -1541,11 +1578,14 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         if !change.isDisjoint(with: [.frame, .context]) {
             frameView.show(
                 image: model.display?.image, pixelSize: model.framePixelSize,
-                fidelity: model.display?.fidelity ?? .exact, note: model.frameNote)
+                fidelity: model.display?.fidelity ?? .exact, note: model.frameNote, frameID: model.display?.frameID)
+            if change.contains(.frame), frameView.isZoomed, model.display?.fidelity == .exact {
+                model.inspectViewport(frameView.visibleImagePixels)
+            }
             frameView.setOverlay(model.overlay)
             let exactGeometry: FrameText? =
                 if let ctx = model.context, ctx.frameID == model.currentMoment?.id,
-                    model.display?.fidelity != .approximate
+                    model.display?.frameID == ctx.frameID, model.display?.fidelity != .approximate
                 {
                     ctx.geometry
                 } else {
@@ -1554,10 +1594,11 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             frameView.setGeometry(exactGeometry)
             companionFrameView.show(
                 image: model.companionDisplay?.image, pixelSize: model.companionPixelSize,
-                fidelity: model.companionDisplay?.fidelity ?? .exact, note: nil)
+                fidelity: model.companionDisplay?.fidelity ?? .exact, note: nil,
+                frameID: model.companionDisplay?.frameID)
             let companionGeometry: FrameText? =
                 if let ctx = model.companionContext, ctx.frameID == model.companionMoment?.id,
-                    model.companionDisplay?.fidelity != .approximate
+                    model.companionDisplay?.frameID == ctx.frameID, model.companionDisplay?.fidelity != .approximate
                 {
                     ctx.geometry
                 } else {
