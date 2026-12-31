@@ -69,12 +69,12 @@ public final class BekkoEncoder: Sendable {
         let buffer: UnsafeMutablePointer<Float>
         let capacity: Int
 
-        init(maxSeq: Int, hiddenDim: Int, ffnDim: Int) {
-            // Layout: x (m*D) + norm (m*D) + up (m*max(3*D, 2*FFN)) + ff (max(m*m, m*FFN)) + extra (m*FFN)
+        init(maxSeq: Int, hiddenDim: Int, ffnDim: Int, exactGELU: Bool) {
+            // Only the approximate activation needs a separate buffer for vvtanhf.
             let b = maxSeq * hiddenDim
             let upSize = maxSeq * max(3 * hiddenDim, 2 * ffnDim)
             let ffSize = max(maxSeq * maxSeq, maxSeq * ffnDim)
-            let extraSize = maxSeq * ffnDim
+            let extraSize = exactGELU ? 0 : maxSeq * ffnDim
             let cap = b + b + upSize + ffSize + extraSize
             self.capacity = cap
             unsafe self.buffer = UnsafeMutablePointer<Float>.allocate(capacity: cap)
@@ -160,7 +160,37 @@ public final class BekkoEncoder: Sendable {
         self.mapped = mapped
         self.cosines = cosTable
         self.sines = sinTable
-        self.scratchLock = Mutex(ScratchBox(maxSeq: maxSequenceLength, hiddenDim: geom.hiddenDim, ffnDim: geom.ffnDim))
+        self.scratchLock = Mutex(
+            ScratchBox(maxSeq: maxSequenceLength, hiddenDim: geom.hiddenDim, ffnDim: geom.ffnDim, exactGELU: exactGELU))
+    }
+
+    /// Evaluate both halves of each projected row in one pass, preserving the FP32 operation order.
+    /// SAFETY: The caller supplies rows * 2 * width input and rows * width disjoint output floats.
+    /// Width need not be a multiple of four. No vector load crosses a row or its gate boundary.
+    @unsafe static func exactGate(
+        _ projected: UnsafePointer<Float>, _ output: UnsafeMutablePointer<Float>, rows: Int, width: Int
+    ) {
+        let scale: Float = 0.7071067811865475
+        let end = width - width % 4
+        for row in 0..<rows {
+            let x = unsafe projected.advanced(by: row * 2 * width)
+            let gate = unsafe x.advanced(by: width)
+            let result = unsafe output.advanced(by: row * width)
+            for i in stride(from: 0, to: end, by: 4) {
+                let v = unsafe UnsafeRawPointer(x + i).loadUnaligned(as: SIMD4<Float>.self)
+                let g = unsafe UnsafeRawPointer(gate + i).loadUnaligned(as: SIMD4<Float>.self)
+                // Keep the same libm rounding as existing on-disk embeddings. Vectorize
+                // scaling, activation and gating around the four independent error functions.
+                let t = v * scale
+                let error = SIMD4<Float>(erff(t.x), erff(t.y), erff(t.z), erff(t.w))
+                let activated = v * (0.5 * (1 + error))
+                unsafe UnsafeMutableRawPointer(result + i).storeBytes(of: activated * g, as: SIMD4<Float>.self)
+            }
+            for i in end..<width {
+                let v = unsafe x[i]
+                unsafe result[i] = (v * (0.5 * (1 + erff(v * scale)))) * gate[i]
+            }
+        }
     }
 
     /// Runs a forward pass on `tokenIDs` (length `2...maxSequenceLength`) and returns an
@@ -204,7 +234,6 @@ public final class BekkoEncoder: Sendable {
                     let norm = unsafe x.advanced(by: b)
                     let up = unsafe norm.advanced(by: b)
                     let ff = unsafe up.advanced(by: upSize)
-                    let extra = unsafe ff.advanced(by: ffSize)
 
                     // 1. Dequantize selected token rows directly from mmap.
                     for (i, id) in tokenIDs.enumerated() {
@@ -315,10 +344,12 @@ public final class BekkoEncoder: Sendable {
                         }
                     }
 
-                    func gatedGeGLU(
-                        _ all: UnsafeMutablePointer<Float>, _ gelu: UnsafeMutablePointer<Float>,
-                        _ temp: UnsafeMutablePointer<Float>
-                    ) {
+                    func gatedGeGLU(_ all: UnsafeMutablePointer<Float>, _ gelu: UnsafeMutablePointer<Float>) {
+                        if useExact {
+                            unsafe BekkoEncoder.exactGate(all, gelu, rows: m, width: ffnDim)
+                            return
+                        }
+                        let temp = unsafe gelu.advanced(by: ffSize)
                         let total = m * ffnDim
                         let twoFFN = 2 * ffnDim
                         for i in 0..<m {
@@ -326,18 +357,12 @@ public final class BekkoEncoder: Sendable {
                             let dst = unsafe gelu.advanced(by: i * ffnDim)
                             unsafe dst.update(from: src, count: ffnDim)
                         }
-                        if useExact {
-                            for i in 0..<total {
-                                unsafe temp[i] = erff(gelu[i] * 0.7071067811865475)
-                            }
-                        } else {
-                            for i in 0..<total {
-                                let val = unsafe gelu[i]
-                                unsafe temp[i] = val * (0.7978845608 + 0.0356774081 * val * val)
-                            }
-                            var n32 = Int32(total)
-                            unsafe vvtanhf(temp, temp, &n32)
+                        for i in 0..<total {
+                            let val = unsafe gelu[i]
+                            unsafe temp[i] = val * (0.7978845608 + 0.0356774081 * val * val)
                         }
+                        var n32 = Int32(total)
+                        unsafe vvtanhf(temp, temp, &n32)
                         for i in 0..<total {
                             unsafe gelu[i] *= 0.5 * (1.0 + temp[i])
                         }
@@ -371,7 +396,7 @@ public final class BekkoEncoder: Sendable {
                         unsafe linear(norm, w, up, m, d, 2 * ffnDim)
                         unsafe w = w.advanced(by: d * 2 * ffnDim)
 
-                        unsafe gatedGeGLU(up, ff, extra)
+                        unsafe gatedGeGLU(up, ff)
                         unsafe linear(ff, w, x, m, ffnDim, d, accumulate: true)
                         unsafe w = w.advanced(by: ffnDim * d)
                     }

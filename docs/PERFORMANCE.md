@@ -86,6 +86,8 @@ With the same scratch models and environment, run `liveCTCPairedScreens` in Rele
 
 ## Idle indexing
 
+The exact Bekko encoder scales and gates four FP32 values at a time directly from the projected row. Each lane retains the scalar error function and the same multiply order used for existing search vectors. Only the approximate model allocates the temporary activation buffer. Run `swift test --filter RecalldEmbedTests` with a temporary `RECALLD_HOME` to check scalar equivalence, odd row widths, both activation modes and maximum-length inputs.
+
 On AC power the capture coordinator waits for user inactivity or display sleep. The production worker pauses 40 ms between embedding windows and checks eligibility before each encode and after pacing. Catch-up can take longer. This delay does not change capture frequency, the live OCR reader, speech recognition or the number of windows per item.
 
 The first pass walks briefs, final transcript chunks and visits in that order. Within each visit it uses capture order and checks the exact observation revision before committing. A cursor advances even when an item cannot be embedded. The worker reuses vectors for matching model inputs within one model lease and releases them on pause, memory pressure or completion.
