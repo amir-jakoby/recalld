@@ -86,7 +86,7 @@ with Git, GPG, Python 3, and `gh` authenticated as the signer.
 TAG=v1.2.3
 git tag -s "$TAG" -m "Recalld $TAG" HEAD &&
   oid=$(python3 -B scripts/verify_release_tag.py local "$TAG") &&
-  git push --no-follow-tags origin "$oid:refs/tags/$TAG"
+  git push --no-follow-tags origin "${oid}:refs/tags/${TAG}"
 ```
 
 The local check verifies the signed tag, then checks its tagger email and signing
