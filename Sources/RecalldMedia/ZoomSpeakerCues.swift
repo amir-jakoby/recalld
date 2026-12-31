@@ -17,6 +17,20 @@ public enum ZoomSpeakerCues {
     public struct Review: Sendable {
         public let hints: [SpeakerHint]
         public let incompleteTurnID: Int64?
+        public let scanComplete: Bool
+        public let framesPlanned: Int
+        public let framesExamined: Int
+
+        public init(
+            hints: [SpeakerHint], incompleteTurnID: Int64? = nil,
+            scanComplete: Bool = false, framesPlanned: Int = 0, framesExamined: Int = 0
+        ) {
+            self.hints = hints
+            self.incompleteTurnID = incompleteTurnID
+            self.scanComplete = scanComplete
+            self.framesPlanned = framesPlanned
+            self.framesExamined = framesExamined
+        }
     }
 
     struct Focus: Sendable {
@@ -157,6 +171,27 @@ public enum ZoomSpeakerCues {
         return picked.map { frames[$0] }
     }
 
+    /// Orders indices by recursive midpoint bisection so any prefix spans the whole
+    /// call (endpoints, middle, quarters, …) instead of clustering at the opening.
+    static func spreadOrder(_ count: Int) -> [Int] {
+        guard count > 0 else { return [] }
+        if count == 1 { return [0] }
+        var order = [0, count - 1]
+        order.reserveCapacity(count)
+        var queue = [(0, count - 1)]
+        var head = 0
+        while head < queue.count {
+            let (lo, hi) = queue[head]
+            head += 1
+            guard hi - lo > 1 else { continue }
+            let mid = lo + (hi - lo) / 2
+            order.append(mid)
+            queue.append((lo, mid))
+            queue.append((mid, hi))
+        }
+        return order
+    }
+
     /// No image work or OCR under a database transaction. All evidence is revalidated before returning.
     public static func collect(
         store: DatabaseStore, meetingID: Int64, revision: Int64?,
@@ -172,6 +207,18 @@ public enum ZoomSpeakerCues {
         store: DatabaseStore, meetingID: Int64, revision: Int64?,
         scope: Scope, label: String?, near timeMS: Int64?
     ) async throws -> Review {
+        try await review(
+            store: store, meetingID: meetingID, revision: revision, scope: scope, label: label, near: timeMS,
+            budget: nil, now: { ContinuousClock.now }, readCrop: nil)
+    }
+
+    static func review(
+        store: DatabaseStore, meetingID: Int64, revision: Int64?,
+        scope: Scope, label: String?, near timeMS: Int64?,
+        budget: Duration?,
+        now: @Sendable () -> ContinuousClock.Instant,
+        readCrop: (@Sendable (CGImage, ContinuousClock.Instant) async -> FocusedBadgeReader.Outcome)?
+    ) async throws -> Review {
         guard scope.apps == nil else { throw ArchiveError.denied }
         let pair = try await store.pool.read { db -> (Meeting, [FrameRef], Focus?)? in
             guard let m = try meeting(db, id: meetingID, revision: revision, scope: scope) else { return nil }
@@ -181,21 +228,35 @@ public enum ZoomSpeakerCues {
             )
         }
         guard let (meetingInfo, frames, focus) = pair, !frames.isEmpty else {
-            return Review(hints: [], incompleteTurnID: nil)
+            return Review(hints: [], incompleteTurnID: nil, scanComplete: false, framesPlanned: 0, framesExamined: 0)
         }
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: label == nil ? .seconds(8) : .milliseconds(1100))
+        let deadline = now().advanced(by: budget ?? (label == nil ? .seconds(8) : .milliseconds(1100)))
         let reader = StillStore()
-        var found = [SpeakerHint]()
+        // Only HUD popovers compete for the one interactive Vision slot. A whole-call
+        // review owns one serial reader, so neither scan can starve the other.
+        let badgeReader = label == nil ? FocusedBadgeReader() : .shared
+        let processingIndices = label == nil ? spreadOrder(frames.count) : Array(frames.indices)
+        var found = [(index: Int, hint: SpeakerHint)]()
         var retries = 0
         var missing = Set(frames.filter { focus?.interval.contains($0.time) == true }.map(\.id))
-        for frame in frames {
+        var framesExamined = 0
+        var timedOut = false
+        for originalIndex in processingIndices {
+            let frame = frames[originalIndex]
             try Task.checkCancellation()
-            if clock.now >= deadline { break }
+            if now() >= deadline {
+                timedOut = true
+                break
+            }
             guard let file = try? store.paths.mediaFile(frame.relative),
-                let image = try? reader.image(at: file),
-                let badge = try? ZoomTile.badge(in: image)
+                let image = try? reader.image(at: file)
             else { continue }
+            let tile: CGRect?
+            do { tile = try ZoomTile.badge(in: image) } catch { continue }
+            guard let badge = tile else {
+                framesExamined += 1
+                continue
+            }
             var match: String?
             if let existing = try await store.pool.read({ db -> String? in
                 guard
@@ -212,26 +273,40 @@ public enum ZoomSpeakerCues {
             }) {
                 match = existing
             } else if label == nil || (missing.contains(frame.id) && retries < 3),
-                clock.now < deadline, let crop = image.cropping(to: badge.toPixels(image))
+                let crop = image.cropping(to: badge.toPixels(image))
             {
+                if now() >= deadline {
+                    timedOut = true
+                    break
+                }
                 // A screen may have indexed text but no nameplate. Limit interactive
                 // retries to tiny crops inside the selected turn. Never persist them.
-                let observation: Observation?
-                if label == nil {
-                    observation = try? await VisionOCREngine().recognize(crop)
+                retries += 1
+                let outcome: FocusedBadgeReader.Outcome
+                if let readCrop {
+                    outcome = await readCrop(crop, deadline)
                 } else {
-                    retries += 1
-                    observation = await FocusedBadgeReader.shared.read(crop, until: deadline)
+                    outcome = await badgeReader.readOutcome(crop, until: deadline)
                 }
-                if let observation {
+                try Task.checkCancellation()
+                switch outcome {
+                case .timedOut:
+                    // Cached HUD evidence can still be useful while a prior popover is busy.
+                    if label != nil { continue }
+                    timedOut = true
+                case .unavailable:
+                    continue
+                case .completed(let observation):
                     match = ZoomTile.name(
                         in: observation.text, lines: observation.lines,
                         badge: CGRect(x: 0, y: 0, width: 1, height: 1), roster: meetingInfo.names)
                 }
+                if timedOut { break }
             }
+            framesExamined += 1
             if let match {
                 missing.remove(frame.id)
-                found.append(SpeakerHint(observedAtMS: frame.time, speakerName: match, source: source))
+                found.append((originalIndex, SpeakerHint(observedAtMS: frame.time, speakerName: match, source: source)))
             }
         }
         try Task.checkCancellation()
@@ -239,40 +314,60 @@ public enum ZoomSpeakerCues {
             try meeting(db, id: meetingID, revision: meetingInfo.revision, scope: scope)
         }
         guard meetingInfo == current else { throw ArchiveError.revisionChanged }
+        let orderedHints = label == nil ? found.sorted { $0.index < $1.index }.map(\.hint) : found.map(\.hint)
         let incomplete = meetingInfo.names.count > 1 && !missing.isEmpty
-        return Review(hints: found, incompleteTurnID: incomplete ? focus?.id : nil)
+        let scanComplete = !timedOut && !frames.isEmpty && framesExamined == frames.count
+        return Review(
+            hints: orderedHints,
+            incompleteTurnID: incomplete ? focus?.id : nil,
+            scanComplete: scanComplete,
+            framesPlanned: frames.count,
+            framesExamined: framesExamined)
     }
 }
 
 /// A cold Vision compiler can outlive a popover. Allow only one pending crop at
 /// a time, stop waiting at the HUD deadline, and discard late results.
 actor FocusedBadgeReader {
+    enum Outcome: Sendable {
+        case completed(Observation)
+        case unavailable
+        case timedOut
+    }
+
     static let shared = FocusedBadgeReader()
     private var busy = false
 
-    func read(_ image: CGImage, until deadline: ContinuousClock.Instant) async -> Observation? {
-        guard !busy, !Task.isCancelled, ContinuousClock.now < deadline else { return nil }
+    func readOutcome(_ image: CGImage, until deadline: ContinuousClock.Instant) async -> Outcome {
+        guard !busy, !Task.isCancelled, ContinuousClock.now < deadline else { return .timedOut }
         busy = true
-        let (stream, output) = AsyncStream<Observation>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let (stream, output) = AsyncStream<Outcome>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let work = Task {
             defer {
                 busy = false
                 output.finish()
             }
-            if !Task.isCancelled, let observation = try? await VisionOCREngine().recognize(image) {
-                output.yield(observation)
+            guard !Task.isCancelled else { return }
+            do {
+                let observation = try await VisionOCREngine().recognize(image)
+                output.yield(ContinuousClock.now < deadline ? .completed(observation) : .timedOut)
+            } catch {
+                output.yield(.unavailable)
             }
         }
         let timeout = Task {
-            try? await Task.sleep(until: deadline, clock: .continuous)
-            output.finish()
+            do {
+                try await Task.sleep(until: deadline, clock: .continuous)
+                output.yield(.timedOut)
+                output.finish()
+            } catch {}
         }
         defer {
             work.cancel()
             timeout.cancel()
         }
         for await result in stream { return result }
-        return nil
+        return .timedOut
     }
 }
 

@@ -5,10 +5,13 @@ import GRDB
 import RecalldCore
 import RecalldReplay
 import RecalldTestKit
+import Synchronization
 import Testing
 
 @testable import RecalldMedia
 
+// Interactive tests deliberately exercise the shared single-popover Vision slot.
+@Suite(.serialized)
 struct ZoomSpeakerCueTests {
     static func gallery(
         tiles: [CGRect] = [CGRect(x: 40, y: 200, width: 480, height: 270)],
@@ -299,6 +302,166 @@ struct ZoomSpeakerCueTests {
                     """)
         }
         #expect(unchanged == 0)
+    }
+
+    @Test func spreadOrderSpansTheWholeCallBeforeFillingFinerGaps() {
+        #expect(ZoomSpeakerCues.spreadOrder(0).isEmpty)
+        #expect(ZoomSpeakerCues.spreadOrder(1) == [0])
+        #expect(ZoomSpeakerCues.spreadOrder(2) == [0, 1])
+        #expect(ZoomSpeakerCues.spreadOrder(3) == [0, 2, 1])
+        let full = ZoomSpeakerCues.spreadOrder(48)
+        #expect(full.count == 48)
+        #expect(Set(full) == Set(0..<48))
+        #expect(Array(full.prefix(5)) == [0, 47, 23, 11, 35])
+    }
+
+    @Test func partialScanCoversWholeCallInTimeOrderAndReportsAccurateCoverage() async throws {
+        let paths = RecalldPaths(home: RecalldPaths.testScratch())
+        let store = try DatabaseStore(paths, readOnly: false)
+        try await store.pool.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO meetings(id,started_at_ms,ended_at_ms,source_bundle_id,transcript_revision,transcript_state,end_reason)
+                    VALUES(1,1000,61000,'us.zoom.xos',3,'ready','closed');
+                    INSERT INTO meeting_participants(meeting_id,display_name,invited,in_call) VALUES
+                        (1,'Dana Quinn',0,1),(1,'Alex Rivera',0,1);
+                    INSERT INTO transcript_chunks(meeting_id,started_at_ms,ended_at_ms,published_seq,channel,speaker_label,language,engine,text)
+                    VALUES(1,1000,60000,1,'system','Speaker 1','en','whisperkit_en_turbo','A synthetic call line.');
+                    """)
+        }
+        let writer = HEVCChunkWriter(store: store)
+        let gallery = try Self.gallery()
+        let schedule: [(Int64, String)] = [
+            (5_000, "Dana Quinn"), (12_000, "Alex Rivera"), (19_000, "Alex Rivera"), (26_000, "Dana Quinn"),
+            (33_000, "Alex Rivera"), (40_000, "Alex Rivera"), (47_000, "Dana Quinn"), (54_000, "Alex Rivera"),
+        ]
+        for (time, name) in schedule {
+            let frame = Frame(
+                timeMS: time, monotonicNS: time * 1_000_000,
+                display: Display(uuid: "call_window-88", width: 960, height: 600, scale: 2),
+                bundle: "us.zoom.xos", app: "Fixture", window: 88)
+            let written = try await writer.appendBackgroundStill(frame: frame, image: gallery, kind: "call_window")
+            let o = Observation.lines([(name, CGRect(x: 0.06, y: 0.61, width: 0.14, height: 0.04))], source: .visionOCR)
+            try ReplayDriver(store: store).publish(frameID: written.id, o)
+        }
+        let reader = try DatabaseStore(paths)
+        let complete = try await ZoomSpeakerCues.review(
+            store: reader, meetingID: 1, revision: 3, scope: Scope(), label: nil, near: nil)
+        #expect(complete.scanComplete)
+        #expect(complete.framesPlanned == 8)
+        #expect(complete.framesExamined == 8)
+        #expect(complete.hints.map(\.observedAtMS) == schedule.map(\.0))
+
+        // Advance the synthetic clock so only the first three widely spaced stills fit in the budget.
+        let base = ContinuousClock.now
+        let step = Mutex(0)
+        let partial = try await ZoomSpeakerCues.review(
+            store: reader, meetingID: 1, revision: 3, scope: Scope(), label: nil, near: nil,
+            budget: .seconds(8),
+            now: {
+                let n = step.withLock { current -> Int in
+                    let value = current
+                    current += 1
+                    return value
+                }
+                return n <= 3 ? base.advanced(by: .seconds(n)) : base.advanced(by: .seconds(9))
+            },
+            readCrop: nil)
+        #expect(!partial.scanComplete)
+        #expect(partial.framesPlanned == 8)
+        #expect(partial.framesExamined == 3)
+        // spreadOrder(8) visits indices 0 (5s), 7 (54s), and 3 (26s), then outputs them in time order.
+        #expect(partial.hints.map(\.observedAtMS) == [5_000, 26_000, 54_000])
+        #expect(partial.hints.map(\.speakerName) == ["Dana Quinn", "Dana Quinn", "Alex Rivera"])
+
+        // Mid-frame OCR timeout must not count the unfinished frame as examined.
+        try await store.pool.write { db in
+            try db.execute(sql: "DELETE FROM text_observations")
+        }
+        let cropCalls = Mutex(0)
+        let midTimeout = try await ZoomSpeakerCues.review(
+            store: reader, meetingID: 1, revision: 3, scope: Scope(), label: nil, near: nil,
+            budget: .seconds(8),
+            now: { base },
+            readCrop: { _, _ in
+                let call = cropCalls.withLock { current -> Int in
+                    current += 1
+                    return current
+                }
+                if call == 1 {
+                    return .completed(
+                        Observation.lines(
+                            [("Dana Quinn", CGRect(x: 0.06, y: 0.4, width: 0.2, height: 0.2))], source: .visionOCR))
+                }
+                return .timedOut
+            })
+        #expect(!midTimeout.scanComplete)
+        #expect(midTimeout.framesPlanned == 8)
+        #expect(midTimeout.framesExamined == 1)
+        #expect(midTimeout.hints.map(\.observedAtMS) == [5_000])
+
+        let unreadable = try await ZoomSpeakerCues.review(
+            store: reader, meetingID: 1, revision: 3, scope: Scope(), label: nil, near: nil,
+            budget: .seconds(8), now: { base }, readCrop: { _, _ in .unavailable })
+        #expect(!unreadable.scanComplete && unreadable.framesPlanned == 8)
+        #expect(unreadable.framesExamined == 0 && unreadable.hints.isEmpty)
+    }
+
+    @Test func blockedAndEmptyCallsReportIncompleteZeroCoverage() async throws {
+        let paths = RecalldPaths(home: RecalldPaths.testScratch())
+        let store = try DatabaseStore(paths, readOnly: false)
+        try await store.pool.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO meetings(id,started_at_ms,ended_at_ms,source_bundle_id,transcript_revision,transcript_state,end_reason)
+                    VALUES(1,1000,21000,'us.zoom.xos',1,'ready','closed'),
+                          (2,30000,50000,'com.apple.FaceTime',1,'ready','closed'),
+                          (3,60000,80000,'us.zoom.xos',1,'partial','closed');
+                    INSERT INTO meeting_participants(meeting_id,display_name,invited,in_call) VALUES
+                        (1,'Dana Quinn',0,1),(2,'Dana Quinn',0,1),(3,'Dana Quinn',0,1);
+                    INSERT INTO transcript_chunks(meeting_id,started_at_ms,ended_at_ms,published_seq,channel,speaker_label,language,engine,text)
+                    VALUES(1,1000,20000,1,'system','Speaker 1','en','whisperkit_en_turbo','No stills saved.'),
+                          (2,30000,49000,2,'system','Speaker 1','en','whisperkit_en_turbo','Non-Zoom call.'),
+                          (3,60000,79000,3,'system','Speaker 1','en','whisperkit_en_turbo','Partial transcript.');
+                    """)
+        }
+        let reader = try DatabaseStore(paths)
+        // Eligible Zoom meeting with zero stills.
+        let empty = try await ZoomSpeakerCues.review(
+            store: reader, meetingID: 1, revision: 1, scope: Scope(), label: nil, near: nil)
+        #expect(!empty.scanComplete && empty.framesPlanned == 0 && empty.framesExamined == 0 && empty.hints.isEmpty)
+
+        // Blocked by non-Zoom app or non-ready transcript state.
+        for blockedID: Int64 in [2, 3] {
+            let review = try await ZoomSpeakerCues.review(
+                store: reader, meetingID: blockedID, revision: 1, scope: Scope(), label: nil, near: nil)
+            #expect(
+                !review.scanComplete && review.framesPlanned == 0 && review.framesExamined == 0 && review.hints.isEmpty)
+        }
+
+        // Add a valid still to meeting 1, then block it with an active call.
+        let writer = HEVCChunkWriter(store: store)
+        let frame = Frame(
+            timeMS: 5_000, monotonicNS: 5_000_000_000,
+            display: Display(uuid: "call_window-89", width: 960, height: 600, scale: 2),
+            bundle: "us.zoom.xos", app: "Fixture", window: 89)
+        let written = try await writer.appendBackgroundStill(frame: frame, image: try Self.gallery())
+        try ReplayDriver(store: store).publish(
+            frameID: written.id,
+            Observation.lines([("Dana Quinn", CGRect(x: 0.06, y: 0.61, width: 0.14, height: 0.04))], source: .visionOCR)
+        )
+        let unblocked = try await ZoomSpeakerCues.review(
+            store: reader, meetingID: 1, revision: 1, scope: Scope(), label: nil, near: nil)
+        #expect(unblocked.scanComplete && unblocked.framesPlanned == 1 && unblocked.framesExamined == 1)
+
+        try await store.pool.write { db in
+            try db.execute(sql: "INSERT INTO meetings(id,started_at_ms) VALUES(4,90000)")
+        }
+        let blockedByOpenCall = try await ZoomSpeakerCues.review(
+            store: reader, meetingID: 1, revision: 1, scope: Scope(), label: nil, near: nil)
+        #expect(
+            !blockedByOpenCall.scanComplete && blockedByOpenCall.framesPlanned == 0
+                && blockedByOpenCall.framesExamined == 0 && blockedByOpenCall.hints.isEmpty)
     }
 
 }

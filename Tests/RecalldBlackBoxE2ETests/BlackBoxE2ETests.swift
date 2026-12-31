@@ -378,7 +378,10 @@ struct BlackBoxE2ETests {
             expected: ["error": .string("SCOPE_DENIED")])
         try check(
             ["--if-revision", "5"], status: 0,
-            expected: ["meeting_id": .int(1), "transcript_revision": .int(5), "items": .array([])])
+            expected: [
+                "meeting_id": .int(1), "transcript_revision": .int(5), "items": .array([]),
+                "scan_complete": .bool(false), "frames_planned": .int(0), "frames_examined": .int(0),
+            ])
     }
 
     @Test func bundledHelperAndReplayPassUnderSandboxWithAllNetworkDenied() throws {

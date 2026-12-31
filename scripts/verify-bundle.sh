@@ -70,6 +70,8 @@ for file in recalld-followup.py recalld-recap.py; do
     [[ -s $script ]] || fail "Missing $file"
     /usr/bin/python3 -B "$script" --help >/dev/null || fail "Cannot run $file"
 done
+/usr/bin/python3 -I -B -c 'import runpy, sys; sys.exit(not callable(runpy.run_path(sys.argv[1])["section"]))' \
+    "$app/Contents/Resources/meeting-followup/recalld_speakers.py" || fail "Cannot load speaker review"
 if ! "$unsigned"; then
     codesign --verify --deep --strict "$app"
 fi

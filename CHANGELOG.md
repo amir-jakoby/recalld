@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-31
+
+### Added
+
+- Opt into `--speaker-review` in the bundled recap example to see names and timestamps in a private recap. Repeated, consistent Zoom highlights can suggest a speaker. Mixed or incomplete evidence stays separate from action owners and voice profiles.
+
+### Changed
+
+- `recalld speaker-cues` now checks samples across the whole call first and reports how much of the scan finished. A slow nameplate read no longer holds up the scan past its OCR deadline.
+- Release checks now verify the signed tag and GitHub identity before Apple signing and again before publication.
+
 ## [0.1.12] - 2026-12-30
 
 ### Added
@@ -139,7 +150,8 @@ Initial public release of `recalld` — a local-first macOS visual and audio mem
 - **13-tool read-only stdio MCP server & CLI:** `recalld` helper binary with `--since`/`--apps` scoping and separate `audit.db`.
 - **Verification & licensing:** Deterministic replay harness, ASan/TSan CI, TLA+ formal models, SLSA release attestations, Apple Developer ID signing/notarization, and Apache-2.0 license.
 
-[Unreleased]: https://github.com/amir-jakoby/recalld/compare/v0.1.12...HEAD
+[Unreleased]: https://github.com/amir-jakoby/recalld/compare/v0.1.13...HEAD
+[0.1.13]: https://github.com/amir-jakoby/recalld/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/amir-jakoby/recalld/compare/v0.1.11...v0.1.12
 [0.1.6]: https://github.com/amir-jakoby/recalld/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/amir-jakoby/recalld/compare/v0.1.4...v0.1.5

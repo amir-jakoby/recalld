@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import secrets
 import shlex
 import shutil
@@ -96,7 +97,7 @@ def read_meeting(binary, event):
                     raise RevisionChanged()
             if not rows:
                 raise ValueError("No final utterances")
-            return rev, rows
+            return rev, rows, brief
         except RevisionChanged:
             continue
     raise RevisionChanged()
@@ -199,6 +200,43 @@ def summarize(claude, rows):
     if len(body) > 4500 or UNSAFE.search(body):
         raise ValueError("Recap needs local review")
     return body
+
+
+def read_cues(binary, mid, revision):
+    """Read before slow extraction. Another live call can interrupt a scan."""
+    try:
+        scan = query(binary, "speaker-cues", str(mid), "--if-revision", str(revision))
+    except RevisionChanged:
+        # The reader also invalidates an in-flight scan if another call opens.
+        # Discard every cue and check the original revision before continuing.
+        fresh = query(binary, "brief", str(mid))["items"][0]
+        if (fresh.get("meeting_id") != mid or fresh.get("transcript_revision") != revision
+                or fresh.get("transcript_state") != "ready" or not fresh.get("ended_at_iso")):
+            raise
+        return None
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+        return None
+    if (not isinstance(scan, dict) or type(scan.get("meeting_id")) is not int
+            or type(scan.get("transcript_revision")) is not int
+            or scan["meeting_id"] != mid or scan["transcript_revision"] != revision):
+        raise RevisionChanged()
+    return scan
+
+
+def add_speakers(body, people, rows, scan):
+    """Only a private copy receives the local note. Never pass it back to extraction."""
+    module = Path(__file__).resolve().with_name("recalld_speakers.py")
+    # Use exactly the bundled sibling. Do not import from the working directory or
+    # write __pycache__ into the signed app.
+    section = runpy.run_path(str(module))["section"]
+    try:
+        note = section(
+            people, rows, scan, hebrew=body.startswith("**סיכום הפגישה**"),
+            budget=min(650, 4500 - len(body) - 2),
+        )
+    except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError):
+        return body
+    return f"{note}\n\n{body}" if note and not UNSAFE.search(note) else body
 
 
 def dm_target(link):
@@ -335,6 +373,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--claude", required=True, help="Absolute path to Claude Code, or claude on PATH")
     parser.add_argument(
+        "--speaker-review", action="store_true",
+        help="Include a local speaker check in the private recap and any opted-in Slack self-DM",
+    )
+    parser.add_argument(
         "--self-dm", help="Opt in to one Slack DM per live meeting using your verified self-DM link"
     )
     args = parser.parse_args()
@@ -355,12 +397,31 @@ def main():
         raise ValueError("Invalid meeting event")
     binary = os.environ["RECALLD_BIN"]
     path = Path(os.environ["RECALLD_RECAP_PATH"])
-    rev, rows = read_meeting(binary, event)
+    rev, rows, initial = read_meeting(binary, event)
+    scan = None
+    if (
+        args.speaker_review and rev > 0 and rev == event["revision"]
+        and event.get("quality") == "complete" and not event.get("interrupted")
+        and initial.get("transcript_state") == "ready" and not initial.get("interrupted")
+        and os.environ.get("RECALLD_FOLLOWUP_APP_SCOPED") != "1"
+        and any(isinstance(p, dict) and p.get("in_call") is True for p in (initial.get("people") or []))
+    ):
+        # Fully named transcripts need no image access.
+        if any(r.get("channel") == "system" and re.fullmatch(r"Speaker [1-9][0-9]{0,3}", r.get("speaker_label") or "")
+               for r in rows):
+            scan = read_cues(binary, mid, rev)
+        else:
+            scan = {"items": []}
     body = summarize(claude, rows)
     if rev > 0:
         current = query(binary, "brief", str(mid))["items"][0]
         if current["meeting_id"] != mid or current["transcript_revision"] != rev:
             raise RevisionChanged()
+        if scan is not None:
+            if not current.get("ended_at_iso") or current.get("transcript_state") != "ready" or current.get("interrupted"):
+                raise RevisionChanged()
+            if current.get("people") == initial.get("people"):
+                body = add_speakers(body, current["people"], rows, scan)
     with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as f:
         f.write(body + "\n")
     os.replace(f.name, path)

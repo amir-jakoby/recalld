@@ -2,7 +2,7 @@
 
 Recalld runs offline. Use the local CLI or MCP feed to learn that a call ended or a transcript is ready. **Installing Recalld does not start a follow-up job.** The optional Python runner launches the command you choose. That command can access meeting content.
 
-**Privacy** — If you choose the Claude Code example, your configured Claude provider receives the transcript, speaker labels, and timing. A separate Slack option sends only the recap and action items to the DM you configure. For a fully local workflow, use the event feed alone or supply your own offline command.
+**Privacy** — If you choose the Claude Code example, your configured Claude provider receives the transcript, speaker labels, and timing. A separate Slack option sends the prepared recap and action items to the DM you configure, including the names and times in a speaker review if you enable one. For a fully local workflow, use the event feed alone or supply your own offline command.
 
 ## 1. The Offline Primitives Inside Recalld
 
@@ -92,6 +92,22 @@ python3 "$runner" preview 57
 ```
 
 The included adapter never sends a historical replay to Slack. A custom command can have its own side effects. The event key for a replay is positive even for older meetings with `transcript_revision=0`. Only use `--if-revision` for positive stored revisions. The adapter requires two identical, complete reads for legacy meetings.
+
+### Optional speaker review
+
+To include a **Speakers** section above your private recap, extend the command from the previous example. Preview it on one completed meeting first.
+
+```bash
+agent="$agent --speaker-review"
+python3 "$runner" retry 57 --agent-cmd "$agent"
+python3 "$runner" preview 57
+```
+
+The example checks the in-call roster and transcript revision. For numbered remote speakers on a completed Zoom call, it asks the local [speaker cue reader](ZOOM_SPEAKER_CUES.md) to check captured Zoom highlights. Fully named transcripts skip the image scan. The example skips speaker review for listeners using `--apps`, interrupted or partial calls, and legacy transcripts without a revision.
+
+A **likely** match requires a complete sample scan and the same name in at least two distinct turns at least five seconds apart, with no conflicting name for the label. Mixed or partial evidence can point to a specific timestamp for review. A name listed as seen in the call establishes presence only. A person can be visible throughout a call without speaking.
+
+The adapter adds this note locally after summarization. It never uses visual guesses to assign tasks, teach a voice, or edit the transcript. Enabling `--self-dm` includes the note in delivery through Claude Code and Slack. Leave that option off to keep the added review in the local file.
 
 ### Optional Slack delivery
 
