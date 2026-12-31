@@ -245,9 +245,27 @@ struct ZoomSpeakerCueTests {
         }
         let reader = try DatabaseStore(paths)
         await VisionOCREngine().warmUp()
+        // Check the interactive deadline and fail-closed behavior independently
+        // of machine load. A late nameplate must leave this turn unresolved.
+        let now = ContinuousClock.now
+        let allowance = Mutex<Duration?>(nil)
+        let expired = try await ZoomSpeakerCues.review(
+            store: reader, meetingID: 1, revision: 2, scope: Scope(), label: "Speaker 1", near: 17_000,
+            budget: nil, now: { now },
+            readCrop: { _, deadline in
+                allowance.withLock { $0 = now.duration(to: deadline) }
+                return .timedOut
+            })
+        #expect(allowance.withLock { $0 } == .milliseconds(1100))
+        #expect(expired.incompleteTurnID == 7 && !expired.scanComplete)
+        #expect(!expired.hints.contains { $0.observedAtMS == 17_000 })
+
+        // Real Vision still has to recover both names. Instrumented builds can
+        // spend most of a 1.1 s UI budget decoding the fixture alone.
         for instant: Int64 in [17_000, 23_500] {
             let review = try await ZoomSpeakerCues.review(
-                store: reader, meetingID: 1, revision: 2, scope: Scope(), label: "Speaker 1", near: instant)
+                store: reader, meetingID: 1, revision: 2, scope: Scope(), label: "Speaker 1", near: instant,
+                budget: .seconds(8), now: { ContinuousClock.now }, readCrop: nil)
             #expect(review.incompleteTurnID == nil)
             let hints = review.hints
             #expect(Set(hints.map(\.speakerName)) == ["Dana Quinn", "Alex Rivera"])
