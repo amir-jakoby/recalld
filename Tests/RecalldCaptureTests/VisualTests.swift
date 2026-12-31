@@ -320,6 +320,44 @@ struct VisualTests {
         #expect(AXLiteAdapter.capped("שלום e\u{301}").utf8.elementsEqual("שלום e\u{301}".utf8))
     }
 
+    @Test func excludedAppWindowsNeverInvertNativeExclusionsOrFanOutToAllRunningProcesses() {
+        let exclusions = CaptureExclusions(bundles: ["blocked.test"], titlePatterns: ["Hidden"])
+        var apps: [pid_t: String] = [
+            1: RecalldPaths.production, 2: RecalldPaths.development, 3: "blocked.test", 4: "company.thebrowser.dia",
+            5: "test.editor",
+        ]
+        for pid in pid_t(10)..<pid_t(50) { apps[pid] = "helper.\(pid)" }
+        func window(_ id: CGWindowID, _ pid: pid_t, _ title: String, layer: Int = 0) -> VisualWindowDescriptor {
+            VisualWindowDescriptor(
+                windowID: id, ownerPID: pid, bundleID: apps[pid] ?? "", title: title, layer: layer)
+        }
+        let blocked = [
+            window(10, 1, "Search"), window(11, 2, "Work"), window(12, 3, "Hidden"),
+            window(13, 3, ""), window(14, 3, "Popup", layer: 9),
+        ]
+        let ordinary = [window(20, 4, "Normal"), window(21, 5, "Notes")]
+        let sensitive = [window(22, 4, "Bank — Incognito"), window(23, 5, "Hidden")]
+        let maskedPIDs: Set<pid_t> = [1, 2, 3]
+        for extra in [[], sensitive] {
+            let plan = VisualFilterPlanner.planFilter(
+                display: 1, pixels: CGSize(width: 7680, height: 3240), scale: 2,
+                runningApps: apps, windows: blocked + ordinary + extra, selfPID: 1, exclusions: exclusions)
+            let selection = plan.selection
+            #expect(selection.blockedPIDs == maskedPIDs)
+            #expect(selection.excludedWindows == Set(extra.map(\.windowID)))
+            for w in blocked + ordinary + extra {
+                // ScreenCaptureKit toggles a window's membership after applying its owning app rule.
+                let hidden =
+                    selection.blockedPIDs.contains(w.ownerPID) != selection.excludedWindows.contains(w.windowID)
+                #expect(hidden == !ordinary.contains(w))
+            }
+            #expect(
+                !VisualFilterPlanner.shouldQueryShareableContent(
+                    currentSelection: selection, activeDisplay: 1, runningApps: apps, windows: ordinary + extra,
+                    selfPID: 1, exclusions: exclusions))
+        }
+    }
+
     @Test func visualFilterPlannerSkipsShareableContentAndNeverRestartsOnUnrelatedPIDChurn() {
         let exclusions = CaptureExclusions(bundles: ["com.blocked.app"], excludePrivateBrowsing: true)
         let baseApps: [pid_t: String] = [
@@ -352,7 +390,7 @@ struct VisualTests {
             runningApps: churnedApps, windows: normalWindows, selfPID: 100, exclusions: exclusions)
         #expect(afterChurn.selection == initial.selection)
 
-        // Opening an Incognito window in Dia MUST trigger a refresh and switch to `.includeApplicationsExceptWindows`.
+        // Opening an Incognito window must update the window mask without listing other apps.
         let withIncognito =
             normalWindows + [
                 VisualWindowDescriptor(
@@ -366,11 +404,7 @@ struct VisualTests {
             display: 1, pixels: CGSize(width: 2560, height: 1600), scale: 2,
             runningApps: churnedApps, windows: withIncognito, selfPID: 100, exclusions: exclusions)
         #expect(incognitoPlan.selection.excludedWindows == [22])
-        if case .includeApplicationsExceptWindows(_, let excluded) = incognitoPlan.mode {
-            #expect(excluded == [22])
-        } else {
-            Issue.record("Expected includeApplicationsExceptWindows when an incognito window is visible")
-        }
+        #expect(incognitoPlan.mode == .excludeApplicationsAndWindows(blockedPIDs: [100], excludedWindows: [22]))
 
         // Unrelated helper churn WHILE incognito is open must STILL not trigger a stream restart!
         var churnedAgain = churnedApps
@@ -390,6 +424,51 @@ struct VisualTests {
             display: 1, pixels: CGSize(width: 2560, height: 1600), scale: 2,
             runningApps: churnedAgain, windows: normalWindows, selfPID: 100, exclusions: exclusions)
         #expect(backToNormal.mode == .excludeApplications([100]))
+    }
+
+    @Test func refreshesOnlyWhenWindowlessExcludedOwnerActuallyAppears() {
+        let local = VisualFilterPlanner.Mask(blockedPIDs: [7, 8], excludedWindows: [])
+        let applied = VisualFilterSelection(
+            display: 1, pixels: .zero, scale: 1, blockedPIDs: [8, 9], excludedWindows: [])
+        #expect(!local.needsRefresh(previous: local, applied: applied, display: 1, windows: []))
+        let hud = VisualWindowDescriptor(windowID: 44, ownerPID: 7, bundleID: "", title: "Search", layer: 3)
+        #expect(local.needsRefresh(previous: local, applied: applied, display: 1, windows: [hud]))
+        #expect(local.needsRefresh(previous: local, applied: applied, display: 2, windows: []))
+        let current = local.selection(display: 1, pixels: .zero, scale: 1)
+        #expect(!local.needsRefresh(previous: local, applied: current, display: 1, windows: [hud]))
+    }
+
+    @Test func floatingAndUntitledWindowsRespectExplicitExclusions() {
+        let panel = VisualWindowDescriptor(windowID: 8, ownerPID: 9, bundleID: "test.panel", title: "Hidden", layer: 3)
+        let untitled = VisualWindowDescriptor(windowID: 10, ownerPID: 9, bundleID: "test.panel", title: "")
+        let exclusions = CaptureExclusions(titlePatterns: ["Hidden", "^$"])
+        let plan = VisualFilterPlanner.planFilter(
+            display: 1, pixels: .zero, scale: 1, runningApps: [9: "test.panel"],
+            windows: [panel, untitled], selfPID: 1, exclusions: exclusions)
+        #expect(plan.selection.excludedWindows == [8, 10])
+    }
+
+    @Test func masksNewlyPrivateWindowsUntilNativeStreamCatchesUp() {
+        let exclusions = CaptureExclusions(bundles: ["test.blocked"], titlePatterns: ["Secret"])
+        func safe(_ pid: pid_t, _ bundle: String, _ title: String, masked: Bool = false, pending: Bool = false) -> Bool
+        {
+            VisualFilterPlanner.safeToPublish(
+                windowID: 91, ownerPID: pid, bundle: bundle, title: title, nativeBlockedPIDs: [1, 2],
+                excludedWindows: masked ? [91] : [], pendingWindows: pending ? [91] : [], exclusions: exclusions,
+                selfPID: 77)
+        }
+        #expect(!safe(77, "", "HUD"))
+        #expect(safe(1, RecalldPaths.production, "HUD"))
+        #expect(safe(2, "test.blocked", "Secret"))
+        #expect(!safe(2, "test.blocked", "Secret", masked: true))
+        #expect(!safe(3, "test.blocked", "Unlisted window"))
+        #expect(!safe(3, "test.blocked", "Unlisted window", masked: true))
+        #expect(safe(4, "company.thebrowser.dia", "New Tab"))
+        #expect(!safe(4, "company.thebrowser.dia", "New Tab", pending: true))
+        #expect(safe(4, "company.thebrowser.dia", "New Tab", masked: true, pending: true))
+        #expect(!safe(4, "company.thebrowser.dia", "New Tab — Incognito"))
+        #expect(!safe(5, "editor", "Secret"))
+        #expect(safe(5, "editor", "Secret", masked: true))
     }
 
     @Test func streamRestartWatchdogTripsCooldownOnRestartStormAndRecovers() {

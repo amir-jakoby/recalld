@@ -12,6 +12,55 @@ struct CTCRecognitionCacheTests {
         BGRImage(width: 4, height: 2, data: Array(repeating: value, count: 24))
     }
 
+    @Test(arguments: [false, true], [1, 512])
+    func overlappingLivePassReusesOnlyFullyValidatedOutputs(failFirstPass: Bool, entryLimit: Int) throws {
+        let peers = CTCRecognitionCache.Peers()
+        let ready = DispatchSemaphore(value: 0)
+        let permitFirst = DispatchSemaphore(value: 0)
+        let finish = DispatchSemaphore(value: 0)
+        let exited = DispatchSemaphore(value: 0)
+        let images = [crop(1), crop(2), crop(3)]
+        DispatchQueue.global(qos: .userInitiated).async {
+            // With a one-entry cache the second prediction evicts the first
+            // before publication. The overlapping reader still needs both.
+            let first = CTCRecognitionCache(byteLimit: 4096, entryLimit: entryLimit, peers: peers)
+            defer { exited.signal() }
+            do {
+                let batches: [Batch] = [(96, [0][...]), (96, [1][...])]
+                _ = try first.resolve(batches[...], crops: images, groupLimit: 1, accelerated: true) { work in
+                    if work[0].indices.first == 0 {
+                        ready.signal()
+                        try #require(permitFirst.wait(timeout: .now() + 5) == .success)
+                    } else if failFirstPass {
+                        throw CancellationError()
+                    }
+                    return [[("first-\(work[0].indices.first!)", 1)]]
+                }
+                #expect(!failFirstPass)
+            } catch is CancellationError {
+                #expect(failFirstPass)
+                #expect(first.payloadBytes == 0)
+            } catch {
+                Issue.record(error)
+            }
+            withExtendedLifetime(first) { _ = finish.wait(timeout: .now() + 5) }
+        }
+        defer {
+            finish.signal()
+            #expect(exited.wait(timeout: .now() + 5) == .success)
+        }
+        try #require(ready.wait(timeout: .now() + 5) == .success)
+        let second = CTCRecognitionCache(byteLimit: 4096, peers: peers)
+        let mixed: [Batch] = [(96, [1][...]), (96, [2][...]), (96, [0][...]), (96, [1][...])]
+        let result = try second.resolve(mixed[...], crops: images, accelerated: true) { work in
+            permitFirst.signal()
+            return work.map { [("second-\($0.indices.first!)", 1)] }
+        }
+        let provider = failFirstPass ? "second" : "first"
+        #expect(result.map { $0[0].text } == ["\(provider)-1", "second-2", "\(provider)-0", "\(provider)-1"])
+        #expect(second.inferredBatches == (failFirstPass ? 3 : 1))
+    }
+
     @Test func samePixelsNeverCrossReadersEvenOnAnotherLane() throws {
         let peers = CTCRecognitionCache.Peers()
         let a = CTCRecognitionCache(byteLimit: 4096, peers: peers)
@@ -150,7 +199,8 @@ struct CTCRecognitionCacheTests {
         #expect(models.peers(before: two, after: two, alphabet: [98]) !== changed)
     }
 
-    @Test func parallelWorkersKeepIndependentLimitsAndOrderedResults() async throws {
+    @Test(arguments: [false, true])
+    func parallelWorkersKeepIndependentLimitsAndOrderedResults(accelerated: Bool) async throws {
         let peers = CTCRecognitionCache.Peers()
         let images = (0..<16).map { crop(UInt8($0)) }
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -160,7 +210,9 @@ struct CTCRecognitionCacheTests {
                     for round in 0..<40 {
                         let order = (0..<18).map { (round + lane + $0) % images.count }
                         let batches: [Batch] = order.map { (96, [$0][...]) }
-                        let actual = try cache.resolve(batches[...], crops: images, groupLimit: 3) { missing in
+                        let actual = try cache.resolve(
+                            batches[...], crops: images, groupLimit: 3, accelerated: accelerated
+                        ) { missing in
                             missing.map { [(String($0.indices.first!), 1)] }
                         }
                         #expect(actual.map { $0[0].text } == order.map(String.init))

@@ -1,3 +1,4 @@
+import Dispatch
 import Synchronization
 
 /// Each worker owns its entries. A peer can read completed predictions but
@@ -53,7 +54,91 @@ final class CTCRecognitionCache {
     /// One group per pipeline and live CTC model revision. Each worker publishes
     /// its own completed table by value. No inference or tensor work holds this lock.
     final class Peers: Sendable {
-        fileprivate let tables = Mutex<[ObjectIdentifier: [Key: Entry]]>([:])
+        fileprivate struct State: Sendable {
+            var tables: [ObjectIdentifier: [Key: Entry]] = [:]
+            var active: [Key: Claim] = [:]
+        }
+
+        fileprivate let state = Mutex(State())
+    }
+
+    /// Reservations for a whole pass are atomic. Only an already running, earlier
+    /// synchronous pass can be a dependency, never a task waiting to be scheduled.
+    /// Overlapping callers keep just its validated predictions alive until they
+    /// return, even if the first entries have already left the bounded pixel cache.
+    fileprivate final class Pass: Sendable {
+        let done = DispatchGroup()
+        let completed = Mutex<[[Prediction]]?>(nil)
+        init() { done.enter() }
+    }
+
+    fileprivate struct Claim: Sendable {
+        let pass: Pass
+        let index: Int
+    }
+
+    private typealias Position = (slot: Int, key: Key)
+    private typealias Waiter = (position: Position, batch: Batch, claim: Claim)
+
+    private func reserve(
+        _ positions: inout [Position], batches: inout [Batch], resolved: inout [[Prediction]],
+        pass: Pass?, peers: Peers
+    ) -> [Waiter] {
+        let id = ObjectIdentifier(self)
+        var waiting: [Waiter] = []
+        var kept = 0
+        // One critical section for completed hits *and* live claims. A peer cannot
+        // finish and remove its reservation between the two lookups.
+        peers.state.withLock { state in
+            for index in positions.indices {
+                let position = positions[index]
+                if let hit = state.tables.lazy.compactMap({ owner, table in
+                    owner == id ? nil : table[position.key]?.values
+                }).first {
+                    resolved[position.slot] = hit
+                } else if pass != nil, let owner = state.active[position.key] {
+                    waiting.append((position, batches[index], owner))
+                } else {
+                    if let pass { state.active[position.key] = Claim(pass: pass, index: kept) }
+                    positions[kept] = position
+                    batches[kept] = batches[index]
+                    kept += 1
+                }
+            }
+        }
+        positions.removeLast(positions.count - kept)
+        batches.removeLast(batches.count - kept)
+        return waiting
+    }
+
+    private func join(
+        _ waiting: [Waiter], positions: inout [Position], resolved: inout [[Prediction]]
+    ) throws -> [Batch] {
+        // Bound the total synchronous wait by the amount of duplicate work at
+        // stake. In particular a single shared crop cannot stall a small frame.
+        let budget = min(waiting.count, 200) * 20
+        let deadline = DispatchTime.now() + .milliseconds(budget)
+        var retry: [Batch] = []
+        for group in Dictionary(grouping: waiting, by: { ObjectIdentifier($0.claim.pass) }).values {
+            guard let owner = group.first?.claim.pass else { continue }
+            while DispatchTime.now() < deadline {
+                try Task.checkCancellation()
+                if owner.done.wait(timeout: min(deadline, .now() + .milliseconds(20))) == .success { break }
+            }
+            try Task.checkCancellation()
+            let completed = owner.completed.withLock { $0 }
+            for (position, batch, claim) in group {
+                if let completed, completed.indices.contains(claim.index) {
+                    resolved[position.slot] = completed[claim.index]
+                } else {
+                    // Never consume a partial pass. On failure, cancellation or
+                    // timeout retry the intact ordered batch locally.
+                    positions.append(position)
+                    retry.append(batch)
+                }
+            }
+        }
+        return retry
     }
 
     private let peers: Peers?
@@ -72,18 +157,7 @@ final class CTCRecognitionCache {
 
     deinit {
         let id = ObjectIdentifier(self)
-        peers?.tables.withLock { $0[id] = nil }
-    }
-
-    private func peerHit(_ key: Key) -> [Prediction]? {
-        guard let peers else { return nil }
-        let id = ObjectIdentifier(self)
-        return peers.tables.withLock { tables in
-            for (owner, table) in tables where owner != id {
-                if let hit = table[key] { return hit.values }
-            }
-            return nil
-        }
+        peers?.state.withLock { $0.tables[id] = nil }
     }
 
     /// Look up the entire pass before inserting anything. Otherwise a few misses
@@ -110,7 +184,7 @@ final class CTCRecognitionCache {
         var resolved = [[Prediction]](repeating: [], count: batches.count)
         var missing: [Batch] = []
         var pending: [Key: Int] = [:]
-        var positions: [(slot: Int, key: Key)] = []
+        var positions: [Position] = []
         var repeats: [(slot: Int, original: Int)] = []
         for (offset, batch) in batches.enumerated() {
             if offset.isMultiple(of: limit) { try Task.checkCancellation() }
@@ -121,15 +195,35 @@ final class CTCRecognitionCache {
                 resolved[offset] = entries.values[index].values
             } else if let original = pending[key] {
                 repeats.append((offset, original))
-            } else if let hit = peerHit(key) {
-                resolved[offset] = hit
             } else {
                 pending[key] = offset
                 missing.append(batch)
                 positions.append((offset, key))
             }
         }
-        let outputs = try run(missing)
+        // An overlapping frame can arrive before the first worker publishes its results.
+        // Do independent work first. Never wait under a lock or share a partial/failed pass.
+        let pass = accelerated && !positions.isEmpty && peers != nil ? Pass() : nil
+        var waiting: [Waiter] = []
+        if let peers, !positions.isEmpty {
+            waiting = reserve(&positions, batches: &missing, resolved: &resolved, pass: pass, peers: peers)
+        }
+        let claimed = positions.count
+        defer {
+            if let pass, let peers {
+                peers.state.withLock { state in
+                    for position in positions.prefix(claimed) { state.active.removeValue(forKey: position.key) }
+                }
+                pass.done.leave()
+            }
+        }
+
+        var outputs = try run(missing)
+        if !waiting.isEmpty {
+            let retry = try join(waiting, positions: &positions, resolved: &resolved)
+            outputs.append(contentsOf: try run(retry))
+        }
+        try Task.checkCancellation()
         for ((offset, key), values) in zip(positions, outputs) {
             resolved[offset] = values
             let bytes =
@@ -147,10 +241,14 @@ final class CTCRecognitionCache {
         }
         // Publish only after every group succeeded. Swift shares the table's
         // storage until the owner next mutates it. The peer owns no extra image cache.
-        if let peers, !missing.isEmpty {
+        if let peers, !positions.isEmpty {
             let id = ObjectIdentifier(self)
             let completed = entries
-            peers.tables.withLock { $0[id] = completed }
+            peers.state.withLock { $0.tables[id] = completed }
+            if let pass, claimed > 0, outputs.count == positions.count {
+                let predictions = outputs
+                pass.completed.withLock { $0 = predictions }
+            }
         }
         for (slot, original) in repeats { resolved[slot] = resolved[original] }
         return resolved

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-31
+
+### Fixed
+
+- Reduced CPU use in Apple’s `replayd` service when Recalld excludes windows from screen recordings. Private browsing, app and window exclusions stay in effect.
+- Fixed a case where the search indexer could keep processing the same screen text and delay indexing newer text.
+
+### Changed
+
+- Live OCR now shares work when overlapping frames contain identical text crops. Video indexing keeps its existing reader.
+- Background search indexing uses less CPU while your Mac is plugged in and idle. Large backlogs may take longer to finish.
+
 ## [0.1.14] - 2026-12-31
 
 ### Added
@@ -160,7 +172,8 @@ Initial public release of `recalld` — a local-first macOS visual and audio mem
 - **13-tool read-only stdio MCP server & CLI:** `recalld` helper binary with `--since`/`--apps` scoping and separate `audit.db`.
 - **Verification & licensing:** Deterministic replay harness, ASan/TSan CI, TLA+ formal models, SLSA release attestations, Apple Developer ID signing/notarization, and Apache-2.0 license.
 
-[Unreleased]: https://github.com/amir-jakoby/recalld/compare/v0.1.14...HEAD
+[Unreleased]: https://github.com/amir-jakoby/recalld/compare/v0.1.15...HEAD
+[0.1.15]: https://github.com/amir-jakoby/recalld/compare/v0.1.14...v0.1.15
 [0.1.14]: https://github.com/amir-jakoby/recalld/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/amir-jakoby/recalld/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/amir-jakoby/recalld/compare/v0.1.11...v0.1.12

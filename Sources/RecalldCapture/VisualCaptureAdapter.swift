@@ -78,6 +78,8 @@ public struct VisualFilterSelection: Sendable, Equatable {
 
 public enum VisualFilterMode: Sendable, Equatable {
     case excludeApplications(Set<pid_t>)
+    case excludeApplicationsAndWindows(blockedPIDs: Set<pid_t>, excludedWindows: Set<CGWindowID>)
+    @available(*, deprecated, message: "The planner now uses exclusion filters only.")
     case includeApplicationsExceptWindows(allowedPIDs: Set<pid_t>, excludedWindows: Set<CGWindowID>)
 }
 
@@ -109,8 +111,9 @@ public enum VisualFilterPlanner: Sendable {
         guard exclusions.hasWindowFilters else { return [] }
         var excluded: Set<CGWindowID> = []
         for window in windows {
-            guard window.layer == 0 else { continue }
-            if !window.title.isEmpty, exclusions.excludes(bundle: window.bundleID, title: window.title) {
+            // Floating panels and sheets can also match user title rules. Match the
+            // publication check, including explicit regular expressions for empty titles.
+            if exclusions.excludes(bundle: window.bundleID, title: window.title) {
                 excluded.insert(window.windowID)
                 continue
             }
@@ -124,8 +127,53 @@ public enum VisualFilterPlanner: Sendable {
         return excluded
     }
 
-    /// Returns false when local `NSWorkspace` + `CGWindowList` state proves nothing affecting the
-    /// active `SCContentFilter` changed, avoiding `SCShareableContent` IPC to WindowServer / replayd.
+    /// ScreenCaptureKit toggles membership for every exception. Supplying an already blocked
+    /// application's window would make that window visible. Only toggle windows of other apps.
+    struct Mask: Equatable {
+        let blockedPIDs: Set<pid_t>
+        let excludedWindows: Set<CGWindowID>
+
+        func matches(_ current: VisualFilterSelection?, display: CGDirectDisplayID) -> Bool {
+            guard let current else { return false }
+            return current.display == display && current.blockedPIDs == blockedPIDs
+                && current.excludedWindows == excludedWindows
+        }
+
+        /// Workspace also lists windowless apps. Compare successive *local* masks, then
+        /// check that every visible block is actually enforced in the native snapshot.
+        func needsRefresh(
+            previous: Mask?, applied: VisualFilterSelection?, display: CGDirectDisplayID,
+            windows: [VisualWindowDescriptor]
+        ) -> Bool {
+            guard let applied, applied.display == display, previous == self else { return true }
+            guard excludedWindows.isSubset(of: applied.excludedWindows) else { return true }
+            let missing = blockedPIDs.subtracting(applied.blockedPIDs)
+            return !missing.isEmpty && windows.contains { missing.contains($0.ownerPID) }
+        }
+
+        func selection(display: CGDirectDisplayID, pixels: CGSize, scale: Double) -> VisualFilterSelection {
+            VisualFilterSelection(
+                display: display, pixels: pixels, scale: scale,
+                blockedPIDs: blockedPIDs, excludedWindows: excludedWindows)
+        }
+    }
+
+    static func mask(
+        runningApps: [pid_t: String], windows: [VisualWindowDescriptor], selfPID: pid_t,
+        exclusions: CaptureExclusions, privateWindowBounds: [pid_t: [CGRect]]
+    ) -> Mask {
+        var blocked = blockedPIDs(runningApps: runningApps, selfPID: selfPID, exclusions: exclusions)
+        for w in windows where w.ownerPID > 0 && exclusions.bundles.contains(w.bundleID) {
+            blocked.insert(w.ownerPID)
+        }
+        let excluded = excludedWindowIDs(
+            windows: windows.filter { !blocked.contains($0.ownerPID) },
+            exclusions: exclusions, privateWindowBounds: privateWindowBounds)
+        return Mask(blockedPIDs: blocked, excludedWindows: excluded)
+    }
+
+    /// Avoid shareable-content IPC on unrelated helper churn and on changes to windows that
+    /// ScreenCaptureKit already hides at the application level.
     public static func shouldQueryShareableContent(
         currentSelection: VisualFilterSelection?,
         activeDisplay: CGDirectDisplayID,
@@ -135,16 +183,12 @@ public enum VisualFilterPlanner: Sendable {
         exclusions: CaptureExclusions,
         privateWindowBounds: [pid_t: [CGRect]] = [:]
     ) -> Bool {
-        guard let currentSelection, currentSelection.display == activeDisplay else { return true }
-        let nextBlocked = blockedPIDs(runningApps: runningApps, selfPID: selfPID, exclusions: exclusions)
-        let nextExcluded = excludedWindowIDs(
-            windows: windows, exclusions: exclusions, privateWindowBounds: privateWindowBounds)
-        return nextBlocked != currentSelection.blockedPIDs || nextExcluded != currentSelection.excludedWindows
+        !mask(
+            runningApps: runningApps, windows: windows, selfPID: selfPID,
+            exclusions: exclusions, privateWindowBounds: privateWindowBounds
+        ).matches(currentSelection, display: activeDisplay)
     }
 
-    /// Plans the exact `SCContentFilter` mode and minimal `VisualFilterSelection` diff key.
-    /// Uses `.excludeApplications` whenever zero excluded windows are visible, and tracks ONLY
-    /// `blockedPIDs` + `excludedWindows` in `VisualFilterSelection`.
     public static func planFilter(
         display: CGDirectDisplayID,
         pixels: CGSize,
@@ -155,16 +199,28 @@ public enum VisualFilterPlanner: Sendable {
         exclusions: CaptureExclusions,
         privateWindowBounds: [pid_t: [CGRect]] = [:]
     ) -> (selection: VisualFilterSelection, mode: VisualFilterMode) {
-        let blocked = blockedPIDs(runningApps: runningApps, selfPID: selfPID, exclusions: exclusions)
-        let excluded = excludedWindowIDs(
-            windows: windows, exclusions: exclusions, privateWindowBounds: privateWindowBounds)
-        let selection = VisualFilterSelection(
-            display: display, pixels: pixels, scale: scale, blockedPIDs: blocked, excludedWindows: excluded)
-        if excluded.isEmpty {
-            return (selection, .excludeApplications(blocked))
-        }
-        let allowed = Set(runningApps.keys).subtracting(blocked)
-        return (selection, .includeApplicationsExceptWindows(allowedPIDs: allowed, excludedWindows: excluded))
+        let mask = mask(
+            runningApps: runningApps, windows: windows, selfPID: selfPID,
+            exclusions: exclusions, privateWindowBounds: privateWindowBounds)
+        let selection = mask.selection(display: display, pixels: pixels, scale: scale)
+        let mode: VisualFilterMode =
+            mask.excludedWindows.isEmpty
+            ? .excludeApplications(mask.blockedPIDs)
+            : .excludeApplicationsAndWindows(blockedPIDs: mask.blockedPIDs, excludedWindows: mask.excludedWindows)
+        return (selection, mode)
+    }
+
+    /// Reject a sample if a newly blocked owner, a changed title, or an AX-only private
+    /// window is visible before the stream has a matching native filter.
+    static func safeToPublish(
+        windowID: CGWindowID, ownerPID: pid_t, bundle: String, title: String,
+        nativeBlockedPIDs: Set<pid_t>, excludedWindows: Set<CGWindowID>,
+        pendingWindows: Set<CGWindowID>, exclusions: CaptureExclusions, selfPID: pid_t
+    ) -> Bool {
+        if nativeBlockedPIDs.contains(ownerPID) { return !excludedWindows.contains(windowID) }
+        if ownerPID == selfPID || exclusions.bundles.contains(bundle) { return false }
+        if excludedWindows.contains(windowID) { return true }
+        return !pendingWindows.contains(windowID) && !exclusions.excludes(bundle: bundle, title: title)
     }
 }
 
@@ -241,6 +297,9 @@ public final class VisualCaptureAdapter: VisualCapturing {
     private var exclusions = CaptureExclusions()
     private var selected: VisualFilterSelection?
     private var bundleByPID: [pid_t: String] = [:]
+    private var pendingWindows: Set<CGWindowID> = []
+    private var previousLocalMask: VisualFilterPlanner.Mask?
+    private var unresolvedOwner = false
     private var watchdog = StreamRestartWatchdog()
     private var shareableContentQueries = 0
     private var generation: UInt64 = 0
@@ -285,7 +344,6 @@ public final class VisualCaptureAdapter: VisualCapturing {
     }
 
     private func localWindowDescriptors(from bundlesByPID: [pid_t: String]) -> [VisualWindowDescriptor] {
-        guard exclusions.hasWindowFilters else { return [] }
         let windows =
             CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
@@ -325,13 +383,13 @@ public final class VisualCaptureAdapter: VisualCapturing {
                 [:]
             }
         let privateBounds = AXLiteAdapter.privateBrowserWindowBounds(forPIDs: visibleBrowserPIDs)
-        // Fast local pre-check: avoid hammering WindowServer / replayd with SCShareableContent
-        // on every 5s tick or app switch when display, blocked apps, and excluded windows are unchanged.
-        if current != nil,
-            !VisualFilterPlanner.shouldQueryShareableContent(
-                currentSelection: selected, activeDisplay: active, runningApps: bundles,
-                windows: localWindows, selfPID: selfPID, exclusions: exclusions,
-                privateWindowBounds: privateBounds)
+        let localMask = VisualFilterPlanner.mask(
+            runningApps: bundles, windows: localWindows, selfPID: selfPID,
+            exclusions: exclusions, privateWindowBounds: privateBounds)
+        pendingWindows = localMask.excludedWindows
+        if current != nil, !unresolvedOwner,
+            !localMask.needsRefresh(
+                previous: previousLocalMask, applied: selected, display: active, windows: localWindows)
         {
             return
         }
@@ -343,40 +401,53 @@ public final class VisualCaptureAdapter: VisualCapturing {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first(where: { $0.displayID == active }) ?? content.displays.first
         else { throw VisualCaptureError.noDisplay }
-        let appMap = Dictionary(
-            content.applications.map { ($0.processID, $0.bundleIdentifier) },
-            uniquingKeysWith: { first, _ in first })
+        // Some window owners are absent from the application list during launch.
+        var apps = Dictionary(content.applications.map { ($0.processID, $0) }, uniquingKeysWith: { first, _ in first })
+        for window in content.windows {
+            if let owner = window.owningApplication { apps[owner.processID] = owner }
+        }
+        // Either source can already know an app is blocked while the other is still
+        // missing its bundle ID. Never use a window exception to override either one.
+        var appMap = apps.mapValues(\.bundleIdentifier)
+        for pid in localMask.blockedPIDs where pid != selfPID && apps[pid] != nil {
+            if let bundle = bundles[pid] { appMap[pid] = bundle }
+        }
         let scWindows = content.windows.map { window in
             VisualWindowDescriptor(
                 windowID: window.windowID, ownerPID: window.owningApplication?.processID ?? 0,
                 bundleID: window.owningApplication?.bundleIdentifier ?? "",
                 title: window.title ?? "", layer: window.windowLayer, bounds: window.frame)
         }
-        let blocked = content.applications.filter {
-            $0.processID == selfPID || exclusions.bundles.contains($0.bundleIdentifier)
+        let scMask = VisualFilterPlanner.mask(
+            runningApps: appMap, windows: scWindows, selfPID: selfPID, exclusions: exclusions,
+            privateWindowBounds: privateBounds)
+        let blocked = scMask.blockedPIDs.compactMap { apps[$0] }
+        let nativeBlockedPIDs = Set(blocked.map(\.processID))
+        let requiredIDs = scMask.excludedWindows.union(localMask.excludedWindows)
+        pendingWindows = requiredIDs
+        var exceptions: [SCWindow] = []
+        unresolvedOwner = false
+        for window in content.windows where requiredIDs.contains(window.windowID) {
+            guard let pid = window.owningApplication?.processID, pid > 0 else {
+                // Keep the stream alive but withhold samples until the next refresh
+                // resolves an ambiguous exception. Never guess at its toggle direction.
+                unresolvedOwner = true
+                continue
+            }
+            if !nativeBlockedPIDs.contains(pid) { exceptions.append(window) }
         }
-        let excludedIDs = VisualFilterPlanner.excludedWindowIDs(
-            windows: scWindows, exclusions: exclusions, privateWindowBounds: privateBounds)
-        let titled = content.windows.filter { excludedIDs.contains($0.windowID) }
-        let filter: SCContentFilter
-        if titled.isEmpty {
-            filter = SCContentFilter(display: display, excludingApplications: blocked, exceptingWindows: [])
-        } else {
-            // With an *excluding* application filter, exceptions re-include
-            // windows. Use the including form only while excluded windows are actually on screen.
-            let blockedPIDs = Set(blocked.map(\.processID))
-            let allowed = content.applications.filter { !blockedPIDs.contains($0.processID) }
-            filter = SCContentFilter(display: display, including: allowed, exceptingWindows: titled)
-        }
+        let mask = VisualFilterPlanner.Mask(
+            blockedPIDs: nativeBlockedPIDs, excludedWindows: Set(exceptions.map(\.windowID)))
+        let filter = SCContentFilter(display: display, excludingApplications: blocked, exceptingWindows: exceptions)
         let scale = Double(filter.pointPixelScale)
         let size = CGSize(
             width: (filter.contentRect.width * scale).rounded(),
             height: (filter.contentRect.height * scale).rounded())
-        let (next, _) = VisualFilterPlanner.planFilter(
-            display: display.displayID, pixels: size, scale: scale,
-            runningApps: appMap, windows: scWindows, selfPID: selfPID, exclusions: exclusions,
-            privateWindowBounds: privateBounds)
-        guard selected != next else { return }
+        let next = mask.selection(display: display.displayID, pixels: size, scale: scale)
+        guard selected != next else {
+            previousLocalMask = localMask
+            return
+        }
         if current != nil, !watchdog.recordRestart(nowNS: Int64(DispatchTime.now().uptimeNanoseconds)) {
             return
         }
@@ -400,6 +471,7 @@ public final class VisualCaptureAdapter: VisualCapturing {
         output = delegate
         try await stream.startCapture()
         selected = next
+        previousLocalMask = localMask
         let token = generation
         pump = Task { [weak self] in
             for await sample in frames.stream {
@@ -412,27 +484,33 @@ public final class VisualCaptureAdapter: VisualCapturing {
     }
 
     private func publish(_ sample: ScreenSample, selection: VisualFilterSelection) {
-        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return }
+        let selfPID = getpid()
+        guard !unresolvedOwner, let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != selfPID
+        else { return }
         let bundle = app.bundleIdentifier ?? ""
         guard !exclusions.bundles.contains(bundle) else { return }
         let pid = app.processIdentifier
-        let windows =
-            CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-            as? [[String: Any]] ?? []
+        guard
+            let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]]
+        else { return }
         var windowID = 0
         var title = ""
         for window in windows {
             let id = window[kCGWindowNumber as String] as? Int ?? 0
             let name = window[kCGWindowName as String] as? String ?? ""
             let ownerPID = window[kCGWindowOwnerPID as String] as? pid_t ?? 0
-            let ownerBundle = ownerPID == pid ? bundle : (bundleByPID[ownerPID] ?? "")
-            // A window may have just changed its title (or entered Incognito/Private mode).
-            // Do not expose the intervening frame between a title change and filter refresh.
-            if exclusions.hasWindowFilters && !selection.excludedWindows.contains(CGWindowID(clamping: id))
-                && exclusions.excludes(bundle: ownerBundle, title: name)
-            {
-                return
+            if ownerPID > 0, ownerPID != pid, !selection.blockedPIDs.contains(ownerPID), bundleByPID[ownerPID] == nil {
+                // Cache even missing bundle IDs until the next workspace snapshot.
+                bundleByPID[ownerPID] = NSRunningApplication(processIdentifier: ownerPID)?.bundleIdentifier ?? ""
             }
+            let ownerBundle = ownerPID == pid ? bundle : (bundleByPID[ownerPID] ?? "")
+            guard
+                VisualFilterPlanner.safeToPublish(
+                    windowID: CGWindowID(clamping: id), ownerPID: ownerPID, bundle: ownerBundle, title: name,
+                    nativeBlockedPIDs: selection.blockedPIDs, excludedWindows: selection.excludedWindows,
+                    pendingWindows: pendingWindows, exclusions: exclusions, selfPID: selfPID)
+            else { return }
             if windowID == 0, ownerPID == pid,
                 window[kCGWindowLayer as String] as? Int == 0
             {
@@ -440,7 +518,9 @@ public final class VisualCaptureAdapter: VisualCapturing {
                 title = name
             }
         }
-        guard !exclusions.excludes(bundle: bundle, title: title) else { return }
+        guard !selection.excludedWindows.contains(CGWindowID(clamping: windowID)),
+            !exclusions.excludes(bundle: bundle, title: title)
+        else { return }
         let id = selection.display
         let serial = CGDisplaySerialNumber(id)
         let uuid =
@@ -462,6 +542,7 @@ public final class VisualCaptureAdapter: VisualCapturing {
         pump?.cancel()
         pump = nil
         selected = nil
+        previousLocalMask = nil
         if let current {
             try? await current.stopCapture()
             if let output { try? current.removeStreamOutput(output, type: .screen) }
@@ -475,6 +556,8 @@ public final class VisualCaptureAdapter: VisualCapturing {
         sink?.finish()
         sink = nil
         watchdog.reset()
+        pendingWindows.removeAll()
+        unresolvedOwner = false
         await disconnect()
     }
 }

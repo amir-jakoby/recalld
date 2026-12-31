@@ -198,6 +198,54 @@ extension PerformanceTests {
 
 private let liveGraph = ProcessInfo.processInfo.environment["RECALLD_LIVE_CTC_MODEL"].map { URL(filePath: $0) }
 
+private actor PairedReader {
+    let engine: RivokOCR
+
+    init(group: LiveCTCModels) throws {
+        engine = try recognizer(bytes: 8 << 20, recognitionModels: group, firstSource: .liveRing)
+    }
+
+    func run(_ detection: RivokOCR.Detection) throws -> (Output, Int) {
+        let count = engine.recognitionCache.inferredBatches
+        let value = try engine.read(detection, latinRegions: [], source: .liveRing)
+        return (try Output(value, image: detection.image), engine.recognitionCache.inferredBatches - count)
+    }
+}
+
+extension PerformanceTests {
+    // Two simultaneous live frames with known word overlap. Keep layout, confidence bits and
+    // decoded strings identical to independent stock recognition, including after text changes.
+    @Test(.enabled(if: models.rivokReady && liveGraph != nil))
+    func liveCTCPairedScreens() async throws {
+        let screen = try SyntheticScreen()
+        let direct = try recognizer(bytes: 0)
+        let group = LiveCTCModels(liveResource: liveGraph)
+        let a = try PairedReader(group: group)
+        let b = try PairedReader(group: group)
+        let warm = screen.detection(reused: 0, round: 200, count: 6)
+        _ = try await a.run(warm)
+        _ = try await b.run(warm)
+        for (round, count, common) in [(0, 160, 0), (2, 160, 144), (4, 160, 144), (6, 600, 580), (8, 600, 580)] {
+            let left = screen.detection(reused: common, round: round, count: count)
+            let right = screen.detection(reused: common, round: round + 1, count: count)
+            let cpu = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)
+            let wall = clock_gettime_nsec_np(CLOCK_MONOTONIC)
+            async let first = a.run(left)
+            async let second = b.run(right)
+            let (lhs, rhs) = try await (first, second)
+            let wallMS = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - wall) / 1_000_000
+            let cpuMS = (clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) - cpu) / 1_000_000
+            print(
+                "PAIRED frame=\(round) words=\(count) common=\(common) calls=\(lhs.1+rhs.1) cpu_ms=\(cpuMS) wall_ms=\(wallMS)"
+            )
+            let expectedLeft = try Output(direct.read(left, latinRegions: []), image: left.image)
+            let expectedRight = try Output(direct.read(right, latinRegions: []), image: right.image)
+            #expect(lhs.0 == expectedLeft)
+            #expect(rhs.0 == expectedRight)
+        }
+    }
+}
+
 extension PerformanceTests {
     @Test(.enabled(if: models.rivokReady))
     func liveCTCRoutesAndRetries() throws {

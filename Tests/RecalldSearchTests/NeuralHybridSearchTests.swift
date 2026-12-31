@@ -125,6 +125,38 @@ struct NeuralHybridSearchTests {
         }
     }
 
+    @Test func denseFrameExcerptUsesTheAuthorizedIndexedSource() throws {
+        let (paths, store) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: paths.home) }
+        let seeded = try seedArchive(in: store)
+        let body = "Supplemental Hebrew evidence תכנון עבודה"
+        try store.pool.write { db in
+            try ArchiveIngest.publish(db, frameID: seeded.slackFrame, observation: Observation(.paddleOCRHe, body))
+            let published = try #require(
+                try Int64.fetchOne(
+                    db,
+                    sql:
+                        "SELECT published_seq FROM text_observations WHERE frame_id = ? AND source_code = 2",
+                    arguments: [seeded.slackFrame]))
+            let revision = NeuralWindowBuilder.sourceRevision(
+                kind: "frame", itemID: seeded.slackFrame, publishedSeq: published, content: body)
+            try Self.insertNeuralWindow(
+                db, generation: "gen_a", kind: "frame", itemID: seeded.slackFrame, capturedAtMS: 1_774_599_990_000,
+                indexedSeq: try ArchiveIngest.nextSequence(db), vector: Self.basisVector(index: 0))
+            try db.execute(sql: "UPDATE neural_windows SET source_revision = ?", arguments: [revision])
+        }
+        let model = NeuralQueryEmbedder(
+            generation: "gen_a", dimension: 384, embedQuery: { _ in Self.basisVector(index: 0) },
+            dotProduct: { q, blob in QuantizedVectorCodec.dot(query: q, payload: blob) })
+        let query: Object = ["query": .string("planning schedule")]
+        let allowed = SearchService(store: store, scope: Scope(apps: ["com.tinyspeck.slackmacgap"]), neural: model)
+        let page = try allowed.call(.semanticSearch, query)
+        #expect(page["items"]?.array?.first?.object?["excerpt"] == .string(body))
+        let outside = SearchService(store: store, scope: Scope(apps: ["test.outside"]), neural: model)
+        let hidden = try outside.call(.semanticSearch, query)
+        #expect(hidden["items"]?.array?.isEmpty == true)
+    }
+
     @Test func hybridRRFRespectsScopeAuthorizationsBriefParityCursorPinningAndV1Fallback() throws {
         let (paths, store) = try makeStore()
         defer { try? FileManager.default.removeItem(at: paths.home) }
