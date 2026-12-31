@@ -274,7 +274,7 @@ actor ArchiveIndexer {
         let index: Int
         let sync: HEVCDecoder.SyncPoint?
         let open: Bool
-        let hints: OCRHints
+        var hints: OCRHints
     }
 
     private static let videoCallBundles: Set<String> = [
@@ -473,10 +473,13 @@ actor ArchiveIndexer {
                 var readyForOCR: [(job: ImageJob, image: CGImage)] = []
                 let maxConcurrentOCR = fastCatchUp ? 2 : 1
 
-                for job in jobs {
+                for var job in jobs {
                     guard picturesActive && !Task.isCancelled else { break }
                     let image: CGImage
                     let live = frames.snapshot(id: job.id)
+                    // The same batch can mix ring hits and disk decodes. Remember this
+                    // snapshot even if the ring advances while we await a different frame.
+                    if live != nil && !forceDrainPictures { job.hints.source = .liveRing }
                     if let live {
                         EnergyCounters.shared.increment(\.nv12TicksTotal)
                         if deduplicatePictures, let previous = segmentVisuals[job.segmentID],

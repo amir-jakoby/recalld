@@ -37,8 +37,48 @@ Each `BENCH` row records paired wall-clock median, nearest-rank p95 and median p
 - The 40-visit MCP reply measurement includes encoding the disclosure, preparing the text fallback and converting structured content to SDK values. Disk I/O for the audit and the JSON-RPC transport are outside this measurement. Normal tests compare the audit length, serialized wire fields, image separation and the error envelope when the audit fails.
 - The picker compares complete range summaries. The HUD layout test compares gap bands and label boundaries for up to 6,000 visits, 2,000 gaps and 500 meetings. The `paint-6000` and `meeting-labels-24` cases compare bitmap bytes for the narrow visit lane and cached English and Hebrew meeting titles. Title drawing uses the original AppKit layout and truncation. The view resolves fallback fonts once for plain Hebrew letters mixed with printable ASCII. Other scripts and combining marks retain automatic per-draw fallback. Display refresh and input-to-present latency require a real interactive session.
 - Speaker attribution compares the full plan for a two-hour meeting with 1,440 turns, 4,800 hints and 720 transcript spans. Separate timings measure publication of unchanged and changed labels.
-- Rivok reads 100 moving mixed Hebrew and English boxes with 0%, 50%, 90% or 98% byte-identical crops. Each scenario starts with an empty cache. Compare prediction bytes, confidence bits, fallback decisions, boxes, logical text and encoded RCL1. Detection and Vision are outside this interval.
+- Rivok reads 100 moving mixed Hebrew and English boxes with 0%, 50%, 90% or 98% byte-identical crops. Each scenario starts with an empty cache. Compare prediction bytes, confidence bits, fallback decisions, boxes, logical text and encoded RCL1. Detection and Vision are outside this interval. The separate `rivokRepeatedAndDenseParity` test checks the same output against uncached inference. Two copies of each of 50 inputs should require 50 inferences on the first pass and zero on the second. A 540-input pass should reuse all 512 retained results when those inputs move, leaving 28 to recompute. `rivokPeerParity` checks two workers loaded with the same recognizer. The second worker must reuse all 12 moved inputs, then run only the one that changes. Both workers must match the uncached predictions and geometry.
 - HEVC compares preview followed by an immediate exact request. The smaller budget fits the quarter-size image only. The production 96 MiB budget fits both. Compare pixel bytes and the number of decoder submissions on settle. The immediate settle measurements exclude the HUD debounce. The warm HUD measurements include it. When VideoToolbox returns `-12911`, the test uses a local Homebrew FFmpeg binary to decode the same movie. Its wall time includes subprocess startup and its CPU time excludes the child. The application always uses its production decoder.
+
+## Live OCR
+
+The released app automatically accelerates word recognition for eligible live frames when the pinned Rivok pack is installed. On the first request it uses the packaged ONNX Runtime (ORT) to optimize the original INT8 graph, then rewrites it locally in Swift. No extra download, Python runtime or model installation step is required. The source weights stay unchanged. The app can reuse a verified 19.7 MB file named `.recalld-live-<digest>.onnx` alongside the source. A missing or damaged cache is rebuilt. If the directory is read-only, the graph stays in memory.
+
+Only pixels from the live frame ring qualify, even in a batch that also contains decoded video. Manual drains, video catch-up and on-demand OCR use the stock reader. Prediction cache keys distinguish readers within one shared budget. Set `RECALLD_ENERGY_LIVE_CTC=0` at launch to use stock throughout.
+
+The app checks the runtime version, original model and alphabet, the optimized graph body and the final graph digest before running new code. It checks cached graphs against the same final digest. The accelerated graph replaces 65 dense operations and ten convolutions with Accelerate kernels. The reference compiler checks that the sum of absolute products is below 2²⁴ for every output. Quantization stays in ORT. Scaling and bias addition use separate operations to preserve rounding. Detection, Vision, language hints, crop selection and decoding stay unchanged.
+
+Unsupported configurations use stock. A load or inference failure disables acceleration for that pipeline and retries the pass on stock. Cancellation stops the pass. Pausing releases the session. The last overlapping pass releases the scratch mappings.
+
+### Verify a packaged app
+
+Use a scratch model pack as above. The following command exercises both readers on synthetic crops without opening a database or starting capture. Run twice to check preparation and reuse.
+
+```sh
+export RECALLD_HOME="$(mktemp -d)"
+pack=rivok-paddleocr-hebrew
+mkdir -p "$RECALLD_HOME/models/$pack/server-svtrv2"
+cp "$RECALLD_PERF_MODELS/$pack/charset_v2f.txt" "$RECALLD_HOME/models/$pack/"
+cp "$RECALLD_PERF_MODELS/$pack/server-svtrv2/ctc.int8.onnx" "$RECALLD_HOME/models/$pack/server-svtrv2/"
+/Applications/Recalld.app/Contents/MacOS/Recalld --bench live-ocr
+```
+
+A successful run reports 230,580 bit-identical scores across 15 widths, including warm-up. The two medians measure inference on one sweep of synthetic crops. They exclude session preparation, detection, screen capture and indexing. They do not measure whole-app CPU or battery use.
+
+### Verify the graph independently
+
+For development, build a reference file from the vendored ORT and scratch models. The opt-in tests compare the Swift output with this file and exercise 592,920 scores, concurrent loads, cache repair, fallback and reloads.
+
+```sh
+export RECALLD_HOME="$(mktemp -d)"
+export RECALLD_LIVE_CTC_MODEL="$RECALLD_HOME/ctc.live.onnx"
+python3 scripts/pack-live-ctc.py \
+  "$RECALLD_PERF_MODELS/rivok-paddleocr-hebrew/server-svtrv2/ctc.int8.onnx" \
+  "$RECALLD_LIVE_CTC_MODEL"
+RECALLD_PERF_BENCH=1 swift test --no-parallel --filter 'liveCTC|LiveCTCReader|readerFollowsPixels'
+```
+
+Release builds contain no Rivok weights. For a local comparison, `RECALLD_LIVE_CTC_MODEL` also lets `scripts/bundle.sh` include the verified reference graph. To confirm routing, compare `live_ctc_loads`, `live_ctc_batches`, `live_ctc_fallbacks` and `stock_ctc_batches` in the in-process energy counters. Keep the first frame, steady use, overlapping frames and video controls separate.
 
 ## Synthetic HEVC fixture
 

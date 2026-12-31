@@ -36,7 +36,15 @@ public enum HUDTimePanelMode: Equatable, Sendable {
 }
 
 public enum HUDAction: Sendable, Equatable, CaseIterable {
-    case copyAX, copyOCR, copyImage, open, timeline
+    case copyAX, copyOCR, copyImage, open, timeline, exportClip, selectMeetingRange
+}
+
+extension MeetingDetail {
+    // The range bar includes its right edge. Don't select the next call's first millisecond.
+    var clipRange: ClosedRange<Int64>? {
+        guard startMS < endMS else { return nil }
+        return startMS...(endMS - 1)
+    }
 }
 
 public struct HUDActionItem: Sendable, Equatable {
@@ -109,6 +117,7 @@ public final class HUDViewModel {
     /// The flag says whether the app that was in front should get focus back.
     public var onDismiss: ((Bool) -> Void)?
     public var onMeetingLanguage: ((MeetingLanguageMode) -> Void)?
+    var onExportClip: (() -> Void)?
 
     // MARK: State
 
@@ -507,6 +516,13 @@ public final class HUDViewModel {
     }
 
     /// Narrows (or resets) the duration window for search results, recent clips, and timeline framing.
+    func selectTimelineRange(_ range: ClosedRange<Int64>) {
+        stopScreenPlayback()
+        playback?.pause()
+        if sidebarCollapsed { toggleSidebar() }
+        setTimeRange(.custom(startMS: range.lowerBound, endMS: range.upperBound))
+    }
+
     public func setTimeRange(_ next: TimeRangeFilter) {
         let wasPanelOpen = timePanelMode != nil
         timePanelMode = nil
@@ -1713,7 +1729,7 @@ public final class HUDViewModel {
         let text = context.flatMap { $0.frameID == currentMoment?.id ? $0 : nil }
         let target = text.flatMap(Self.target)
         let ocr = text.map { $0.text(.paddleOCRHe) != nil || $0.text(.visionOCR) != nil } ?? false
-        return [
+        var items = [
             HUDActionItem(action: .copyAX, title: "Copy AX Text", enabled: text?.text(.axLite) != nil),
             HUDActionItem(action: .copyOCR, title: "Copy OCR Text", enabled: ocr),
             HUDActionItem(action: .copyImage, title: "Copy Frame Image", enabled: currentMoment != nil),
@@ -1723,6 +1739,13 @@ public final class HUDViewModel {
             HUDActionItem(
                 action: .timeline, title: "Jump to Surrounding Timeline", enabled: currentMoment != nil),
         ]
+        if case .custom = timeRange, timeRangeBounds != nil, onExportClip != nil {
+            items.append(HUDActionItem(action: .exportClip, title: "Export Selected Clip…", enabled: true))
+        }
+        if meeting?.clipRange != nil {
+            items.append(HUDActionItem(action: .selectMeetingRange, title: "Select Meeting Range", enabled: true))
+        }
+        return items
     }
 
     public func toggleActions() {
@@ -1760,6 +1783,10 @@ public final class HUDViewModel {
         case .copyImage: copyImage()
         case .open: openSelection()
         case .timeline: showSurroundingTimeline()
+        case .exportClip:
+            if case .custom = timeRange, timeRangeBounds != nil { onExportClip?() }
+        case .selectMeetingRange:
+            if let range = meeting?.clipRange { selectTimelineRange(range) }
         }
     }
 

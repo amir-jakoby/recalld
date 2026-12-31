@@ -52,6 +52,19 @@ install -m 755 Vendor/onnxruntime.xcframework/macos-arm64/libonnxruntime.1.dylib
 install -m 755 "$bin/Recalld" "$contents/MacOS/Recalld"
 install -m 755 "$bin/recalld-cli" "$contents/Helpers/recalld"
 install -m 755 scripts/fetch-models.sh "$contents/Resources/fetch-models.sh"
+if [[ -n "${RECALLD_LIVE_CTC_MODEL:-}" ]]; then
+    # Optional local build. Never overwrite a provisioned model or put the graph in the helper.
+    live="$contents/Resources/ctc.live.onnx"
+    install -m 644 "$RECALLD_LIVE_CTC_MODEL" "$live"
+    expected=c4ee3e94c67d7d1226b20e81c6ccf3c7542ea5c68e2165f240a95511e7178042
+    if [[ "$(shasum -a 256 "$live" | awk '{print $1}')" != "$expected" ]]; then
+        echo "Unexpected live CTC graph" >&2
+        exit 1
+    fi
+    echo "Included the verified live CTC graph" >&2
+else
+    echo "Live OCR will prepare its accelerator on device when Rivok is installed" >&2
+fi
 companions="$contents/Resources/meeting-followup"
 mkdir -p "$companions"
 for file in recalld-followup.py recalld-recap.py recalld_speakers.py; do

@@ -214,7 +214,40 @@ struct VisualTests {
         }
         try await writer.seal()
         #expect(await ocr.calls == [false, true, true])
+        #expect(await ocr.sources == [.liveRing, .liveRing, .liveRing])
         await indexer.setEnabled(false)
+    }
+
+    @Test(arguments: [false, true]) func readerFollowsPixelsAcrossEvictionAndForceDrain(force: Bool) async throws {
+        let store = try captureStore()
+        let frames = LiveFrameRing()
+        let ocr = ReplayOCR()
+        let indexer = ArchiveIndexer(
+            store: store, frames: frames, ocr: ocr, speech: ReplaySpeech(), adaptivePacing: true)
+        let writer = HEVCChunkWriter(store: store)
+        // The first two-frame task group gets one video decode and one ring hit.
+        // Only the evicted frame lacks a Hebrew hint, so task order is immaterial.
+        for i in 0...frames.capacity {
+            let pixels = try capturePixels(yuv: true)
+            let input = captureFrame(Int64(i), pixels: pixels)
+            let written = try await writer.append(frame: input.frame, pixels: pixels, hebrewHint: i > 0)
+            frames.insert(input, id: written.id)
+        }
+        try await writer.seal()
+        if force {
+            await indexer.forceIndexNow()
+        } else {
+            await indexer.setEnabled(true)
+        }
+        await indexer.waitUntilIdle()
+        await indexer.setEnabled(false)
+        let sources = await ocr.sources
+        let hints = await ocr.calls
+        #expect(sources.count == frames.capacity + 1)
+        #expect(hints.filter { $0 }.count == frames.capacity)
+        for (source, inRing) in zip(sources, hints) {
+            #expect(source == (inRing && !force ? .liveRing : .archive))
+        }
     }
 
     @Test func configuredHebrewAppsAndConfirmedWindowsRunFullHebrewOCR() async throws {

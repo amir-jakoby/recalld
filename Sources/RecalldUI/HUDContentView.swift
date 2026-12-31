@@ -198,6 +198,8 @@ private final class ActionListView: NSView {
         case .copyImage: "photo"
         case .open: "arrow.up.forward.square"
         case .timeline: "arrow.left.and.right"
+        case .exportClip: "square.and.arrow.up"
+        case .selectMeetingRange: "waveform"
         }
     }
 
@@ -837,12 +839,8 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         timeline.onVisibleRange = { [weak self] in self?.model.timelineVisible($0) }
         timeline.onSkim = { [weak self] in self?.model.skim(to: $0?.timeMS) }
         timeline.onPlayheadBadgeClick = { [weak self] in self?.model.toggleTimePanel(.jump) }
-        timeline.onBrushRange = { [weak self] range in
-            guard let self else { return }
-            self.model.stopScreenPlayback()
-            if self.model.sidebarCollapsed { self.model.toggleSidebar() }
-            self.model.setTimeRange(.custom(startMS: range.lowerBound, endMS: range.upperBound))
-        }
+        timeline.onBrushRange = { [weak self] range in self?.model.selectTimelineRange(range) }
+        meetingBar.lanes.onBrushRange = timeline.onBrushRange
         clear.onClick = { [weak self] in
             self?.model.setQuery("")
             self?.focusField()
@@ -1567,8 +1565,14 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             renderTimeFilterChrome()
             timeline.highlightedRange = model.resolvedTimeRange
             if case .custom = model.timeRange {
+                meetingBar.lanes.highlightedRange = model.timeRangeBounds
+                timeline.onExportRange = railRangeBanner.exportButton.onClick
+                meetingBar.lanes.onExportRange = timeline.onExportRange
                 timeline.onDeleteRange = railRangeBanner.deleteButton.onClick
             } else {
+                meetingBar.lanes.highlightedRange = nil
+                timeline.onExportRange = nil
+                meetingBar.lanes.onExportRange = nil
                 timeline.onDeleteRange = nil
             }
             needsLayout = true

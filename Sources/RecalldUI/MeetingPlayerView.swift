@@ -350,8 +350,17 @@ private final class TranscriptTextView: NSTextView {
 final class TrackLanesView: NSView {
     static let height: CGFloat = 34
     var onSeek: ((Int64) -> Void)?
+    var onBrushRange: ((ClosedRange<Int64>) -> Void)?
+    var onExportRange: (() -> Void)?
+    var highlightedRange: ClosedRange<Int64>? { didSet { if oldValue != highlightedRange { needsDisplay = true } } }
+    private var brushStart: Int64?
+    private var preview: ClosedRange<Int64>? { didSet { needsDisplay = true } }
     var meeting: MeetingDetail? {
         didSet {
+            if meeting?.id != oldValue?.id {
+                brushStart = nil
+                preview = nil
+            }
             envelopes.removeAll()
             needsDisplay = true
         }
@@ -429,20 +438,101 @@ final class TrackLanesView: NSView {
             }
         }
 
+        if let range = preview ?? highlightedRange {
+            let left = x(range.lowerBound, meeting)
+            let right = x(range.upperBound, meeting)
+            if right > left {
+                context.setFillColor(HUDTheme.accent.withAlphaComponent(0.18).cgColor)
+                context.fill(CGRect(x: left, y: 0, width: right - left, height: bounds.height))
+                context.setFillColor(HUDTheme.accent.cgColor)
+                for edge in [left, right] {
+                    context.fill(CGRect(x: edge - 0.75, y: 0, width: 1.5, height: bounds.height))
+                }
+            }
+        }
         // Crisp blue playhead needle (no glow bloom)
         context.setFillColor(HUDTheme.accent.cgColor)
         context.fill([CGRect(x: played - 0.75, y: 2, width: 1.5, height: bounds.height - 4)])
     }
 
-    private func seek(_ event: NSEvent) {
-        guard let meeting, span > 0 else { return }
+    private func time(_ event: NSEvent) -> Int64? {
+        guard let meeting, span > 0 else { return nil }
         let fraction = (convert(event.locationInWindow, from: nil).x - gutter) / span
         let length = Double(meeting.endMS - meeting.startMS)
-        onSeek?(meeting.startMS + Int64(length * Double(min(1, max(0, fraction)))))
+        return meeting.startMS + Int64(length * Double(min(1, max(0, fraction))))
     }
 
-    override func mouseDown(with event: NSEvent) { seek(event) }
-    override func mouseDragged(with event: NSEvent) { seek(event) }
+    override func menu(for event: NSEvent) -> NSMenu? {
+        clipMenu ?? super.menu(for: event)
+    }
+
+    private var clipMenu: NSMenu? {
+        guard let range = meeting?.clipRange, onBrushRange != nil else { return nil }
+        let menu = NSMenu()
+        if onExportRange != nil, highlightedRange?.overlaps(range) == true {
+            menu.addItem(
+                withTitle: "Export Selected Clip…", action: #selector(exportSelection), keyEquivalent: ""
+            ).target = self
+        }
+        menu.addItem(withTitle: "Select Meeting Range", action: #selector(selectMeeting), keyEquivalent: "")
+            .target = self
+        return menu
+    }
+
+    override func accessibilityPerformPress() -> Bool { accessibilityPerformShowMenu() }
+
+    override func accessibilityPerformShowMenu() -> Bool {
+        guard window?.isVisible == true, !isHiddenOrHasHiddenAncestor, let menu = clipMenu else { return false }
+        // Return to the accessibility client before AppKit starts tracking the menu.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.window?.isVisible == true, !self.isHiddenOrHasHiddenAncestor else { return }
+            menu.popUp(positioning: nil, at: CGPoint(x: self.bounds.midX, y: self.bounds.maxY), in: self)
+        }
+        return true
+    }
+
+    @objc private func selectMeeting() {
+        if let range = meeting?.clipRange { onBrushRange?(range) }
+    }
+
+    @objc private func exportSelection() {
+        guard let range = meeting?.clipRange, highlightedRange?.overlaps(range) == true else { return }
+        onExportRange?()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let time = time(event) else { return }
+        if event.modifierFlags.contains(.shift), onBrushRange != nil {
+            brushStart = time
+            preview = time...time
+        } else {
+            onSeek?(time)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let time = time(event) else { return }
+        if let brushStart {
+            preview = min(brushStart, time)...max(brushStart, time)
+        } else {
+            onSeek?(time)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer {
+            brushStart = nil
+            preview = nil
+        }
+        guard let brushStart, let time = time(event), let meeting, time != brushStart,
+            meeting.endMS > meeting.startMS
+        else { return }
+        // The timeline includes the last millisecond. Keep a drag to the
+        // right edge out of a back-to-back call that starts at endMS.
+        let end = min(max(time, brushStart), meeting.endMS - 1)
+        let start = min(time, brushStart)
+        if start < end { onBrushRange?(start...end) }
+    }
 }
 
 /// Unified meeting header + transport bar spanning BOTH workspace panes above Split /
@@ -474,7 +564,7 @@ final class MeetingBarView: NSView {
     private let forward = HUDButton(title: "+10s", tip: "Forward 10 seconds", look: .bare)
     private let clock = hudLabel(12.5, .semibold, color: HUDTheme.primaryText, digits: true)
     private let length = hudLabel(11.5, .regular, color: HUDTheme.tertiaryText, digits: true)
-    private let lanes = TrackLanesView()
+    let lanes = TrackLanesView()
     private let speed = HUDButton(title: "1×", tip: "Playback speed", look: .bare)
     private let languagePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let copyBtn = HUDButton(title: "Copy", tip: "Copy full transcript locally", look: .bare)
@@ -528,6 +618,11 @@ final class MeetingBarView: NSView {
             self.onRate?(rates[((rates.firstIndex(of: self.rate) ?? 0) + 1) % rates.count])
         }
         lanes.onSeek = { [weak self] in self?.onSeek?($0) }
+        lanes.toolTip = "Drag to seek. Shift-drag to select a clip. Right-click for meeting and export actions."
+        lanes.setAccessibilityElement(true)
+        lanes.setAccessibilityRole(.menuButton)
+        lanes.setAccessibilityLabel("Meeting waveform actions")
+        lanes.setAccessibilityHelp(lanes.toolTip)
         copyBtn.onClick = { [weak self] in self?.onCopyTranscript?() }
         layoutSplit.onClick = { [weak self] in self?.onLayoutMode?(.split) }
         layoutTranscript.onClick = { [weak self] in self?.onLayoutMode?(.transcript) }

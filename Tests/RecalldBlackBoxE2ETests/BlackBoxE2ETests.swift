@@ -384,6 +384,23 @@ struct BlackBoxE2ETests {
             ])
     }
 
+    @Test func liveOCRProbeHonorsDisableAndNeverOpensAnArchive() throws {
+        let home = RecalldPaths.testScratch()
+        func probe(_ flag: String) throws -> ChildResult {
+            try Self.runBinary(
+                URL(filePath: "/usr/bin/env"),
+                args: ["RECALLD_ENERGY_LIVE_CTC=" + flag, Self.appBinary.path, "--bench", "live-ocr"], home: home)
+        }
+        let disabled = try probe("0")
+        #expect(disabled.status == 0)
+        let result = try JSONDecoder().decode(Object.self, from: disabled.stdout)
+        #expect(result == ["enabled": .bool(false)])
+        let missingPack = try probe("1")
+        #expect(missingPack.status != 0)
+        #expect(missingPack.stdout.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: RecalldPaths(home: home).database.path))
+    }
+
     @Test func bundledHelperAndReplayPassUnderSandboxWithAllNetworkDenied() throws {
         let home = FileManager.default.temporaryDirectory.appending(path: "recalld-bb-sb-\(UUID().uuidString).noindex")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)

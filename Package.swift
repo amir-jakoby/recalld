@@ -52,7 +52,8 @@ let package = Package(
                 "RecalldCore", database, "onnxruntime",
                 .product(name: "WhisperKit", package: "argmax-oss-swift"),
                 .product(name: "SpeakerKit", package: "argmax-oss-swift"),
-            ], swiftSettings: warnings, linkerSettings: runtimePaths),
+            ], swiftSettings: warnings + [.unsafeFlags(["-Xcc", "-DACCELERATE_NEW_LAPACK"])],
+            linkerSettings: runtimePaths),
         .target(
             name: "RecalldCapture", dependencies: ["RecalldCore", "RecalldEmbed", "RecalldMedia", database],
             swiftSettings: warnings),

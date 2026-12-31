@@ -28,14 +28,15 @@ private struct SyntheticScreen {
         }
     }
 
-    /// Move all 100 boxes. A single pixel tags the crop and changes on exactly
+    /// Move every box. A single pixel tags the crop and changes on exactly
     /// the requested fraction of boxes each frame. Detection is outside timing.
-    func detection(reused: Int, round: Int) -> RivokOCR.Detection {
-        let width = 900, height = 400
+    func detection(reused: Int, round: Int, count: Int = 100, pairs: Bool = false) -> RivokOCR.Detection {
+        let width = 900, height = ((count + 9) / 10) * 40
         var image = BGRImage(width: width, height: height, data: Array(repeating: 255, count: width * height * 3))
         var boxes: [(x1: Int, y1: Int, x2: Int, y2: Int)] = []
-        for index in 0..<100 {
-            let glyph = glyphs[index % glyphs.count]
+        for index in 0..<count {
+            let tag = pairs ? index / 2 : index
+            let glyph = glyphs[tag % glyphs.count]
             let x = 90 * (index % 10) + round % 7
             let y = 40 * (index / 10) + round % 5
             boxes.append((x, y, x + glyph.width, y + glyph.height))
@@ -45,8 +46,9 @@ private struct SyntheticScreen {
                 image.data[first..<(first + glyph.width * 3)] = glyph.data[start..<(start + glyph.width * 3)]
             }
             let pixel = (y * width + x) * 3
-            image.data[pixel] = UInt8(index)
-            image.data[pixel + 1] = index < reused ? 0 : UInt8(round + 1)
+            image.data[pixel] = UInt8(truncatingIfNeeded: tag)
+            image.data[pixel + 1] = tag < reused ? 0 : UInt8(round + 1)
+            if tag >= 256 { image.data[pixel + 2] = UInt8(tag >> 8) }
         }
         return RivokOCR.Detection(image: image, boxes: boxes, result: OCRResult())
     }
@@ -78,7 +80,9 @@ private struct Output: Equatable {
     }
 }
 
-private func recognizer(bytes: Int) throws -> RivokOCR {
+private func recognizer(
+    bytes: Int, recognitionModels: LiveCTCModels? = nil, firstSource: OCRHints.Source = .archive
+) throws -> RivokOCR {
     var config = RivokOCRConfiguration.word
     config.ctc = "server-svtrv2/ctc.int8.onnx"
     config.nrtrHebrewOnlyGate = true
@@ -90,10 +94,56 @@ private func recognizer(bytes: Int) throws -> RivokOCR {
     config.recognitionCacheBytes = bytes
     config.concurrentBatches = min(3, max(2, ProcessInfo.processInfo.activeProcessorCount / 5))
     return try RivokOCR(
-        runtime: OrtRuntime(intraOpThreads: 1), modelsDirectory: models.rivok.path, configuration: config)
+        runtime: OrtRuntime(intraOpThreads: 1), modelsDirectory: models.rivok.path, configuration: config,
+        recognitionModels: recognitionModels, firstSource: firstSource)
 }
 
 extension PerformanceTests {
+    @Test(.enabled(if: models.rivokReady, "Set RECALLD_PERF_MODELS to the locally provisioned models directory"))
+    func rivokPeerParity() throws {
+        let screen = try SyntheticScreen()
+        let group = LiveCTCModels()
+        let direct = try recognizer(bytes: 0)
+        let first = try recognizer(bytes: 8 << 20, recognitionModels: group)
+        let next = try recognizer(bytes: 8 << 20, recognitionModels: group)
+        for round in 0..<3 {
+            let detection = screen.detection(reused: round == 2 ? 11 : 12, round: round, count: 12)
+            let worker = round == 0 ? first : next
+            let before = worker.recognitionCache.inferredBatches
+            let expected = try direct.read(detection, latinRegions: [])
+            let actual = try worker.read(detection, latinRegions: [])
+            let lhs = try Output(expected, image: detection.image)
+            let rhs = try Output(actual, image: detection.image)
+            try #require(expected.crops.count == 12 && lhs == rhs)
+            // The second worker sees moved identical crops, then one changed image.
+            try #require(worker.recognitionCache.inferredBatches - before == [12, 0, 1][round])
+        }
+    }
+
+    @Test(.enabled(if: models.rivokReady, "Set RECALLD_PERF_MODELS to the locally provisioned models directory"))
+    func rivokRepeatedAndDenseParity() throws {
+        let screen = try SyntheticScreen()
+        let reference = try recognizer(bytes: 0)
+        for pairs in [true, false] {
+            let cached = try recognizer(bytes: 8 << 20)
+            let count = pairs ? 100 : 540
+            for round in 0..<2 {
+                let detection = screen.detection(reused: count, round: round, count: count, pairs: pairs)
+                let before = cached.recognitionCache.inferredBatches
+                let expected = try reference.read(detection, latinRegions: [])
+                let actual = try cached.read(detection, latinRegions: [])
+                try #require(expected.crops.count == count)
+                let lhs = try Output(expected, image: detection.image)
+                let rhs = try Output(actual, image: detection.image)
+                try #require(lhs == rhs)
+                // The dense second pass should reuse all 512 retained batches.
+                let calls = pairs ? [50, 0] : [540, 28]
+                try #require(cached.recognitionCache.inferredBatches - before == calls[round])
+                try #require(cached.recognitionCache.payloadBytes <= 8 << 20)
+            }
+        }
+    }
+
     @Test(.enabled(if: models.rivokReady, "Set RECALLD_PERF_MODELS to the locally provisioned models directory"))
     func rivokReuse() throws {
         defer { Bench.resources("rivokReuse") }
@@ -143,5 +193,71 @@ extension PerformanceTests {
             let right = try new.read(moved, latinRegions: [], forceFull: forceFull)
             try #require(try Output(left, image: moved.image) == Output(right, image: moved.image))
         }
+    }
+}
+
+private let liveGraph = ProcessInfo.processInfo.environment["RECALLD_LIVE_CTC_MODEL"].map { URL(filePath: $0) }
+
+extension PerformanceTests {
+    @Test(.enabled(if: models.rivokReady))
+    func liveCTCRoutesAndRetries() throws {
+        let scratch = RecalldPaths.testScratch()
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        let graph = scratch.appending(path: LiveCTCGraph.cacheName)
+        let detection = try SyntheticScreen().detection(reused: 16, round: 1, count: 16)
+        let group = LiveCTCModels(liveResource: nil, cache: graph)
+        let reader = try recognizer(bytes: 8 << 20, recognitionModels: group)
+        func output(_ worker: RivokOCR, _ source: OCRHints.Source, full: Bool = true) throws -> Output {
+            let result = try worker.read(detection, latinRegions: [], forceFull: full, source: source)
+            return try Output(result, image: detection.image)
+        }
+        let start = EnergyCounters.shared.snapshot()
+        let original = try output(reader, .archive)
+        #expect(!FileManager.default.fileExists(atPath: graph.path))
+        #expect(EnergyCounters.shared.snapshot().liveCTCLoads == start.liveCTCLoads)
+        #expect(try output(reader, .liveRing) == original)
+        let firstBuild = try #require(LiveCTCModels.Revision(path: graph.path))
+        let attributes = try FileManager.default.attributesOfItem(atPath: graph.path)
+        #expect(attributes[.posixPermissions] as? Int == 0o600)
+        if let liveGraph {
+            #expect(FileManager.default.contentsEqual(atPath: graph.path, andPath: liveGraph.path))
+        }
+        #expect(try output(reader, .archive) == original)
+        let other = try recognizer(bytes: 0, recognitionModels: group, firstSource: .liveRing)
+        #expect(try output(other, .liveRing, full: false) == output(other, .archive, full: false))
+        let hot = EnergyCounters.shared.snapshot()
+        #expect(hot.liveCTCLoads - start.liveCTCLoads == 1)
+        #expect(hot.liveCTCBatches - start.liveCTCBatches > 16)
+        #expect(hot.stockCTCBatches - start.stockCTCBatches > 16)
+        #expect(hot.liveCTCFallbacks == start.liveCTCFallbacks)
+        group.live.unload()
+        #expect(try output(other, .liveRing) == original)
+        #expect(EnergyCounters.shared.snapshot().liveCTCLoads - start.liveCTCLoads == 2)
+        #expect(LiveCTCModels.Revision(path: graph.path) == firstBuild)
+
+        // The verifier must reject even a same-length modification, regenerate
+        // from the pinned source, and never send the damaged bytes to ORT.
+        group.live.unload()
+        let verified = try Data(contentsOf: graph)
+        var corrupted = verified
+        corrupted[corrupted.count / 2] ^= 1
+        try corrupted.write(to: graph, options: .atomic)
+        #expect(try output(other, .liveRing) == original)
+        let repaired = try Data(contentsOf: graph)
+        #expect(verified == repaired)
+
+        // Corrupt only a disposable resource. Even after restoring it, the
+        // same pipeline must keep using stock, without a retry storm.
+        let broken = scratch.appending(path: "invalid.onnx")
+        try Data([0, 1, 2]).write(to: broken)
+        let damaged = try recognizer(
+            bytes: 0, recognitionModels: LiveCTCModels(liveResource: broken), firstSource: .liveRing)
+        #expect(try output(damaged, .liveRing) == original)
+        try Data(contentsOf: graph).write(to: broken)
+        #expect(try output(damaged, .liveRing) == original)
+        let after = EnergyCounters.shared.snapshot()
+        #expect(after.liveCTCLoads - start.liveCTCLoads == 3)
+        #expect(after.liveCTCFallbacks - start.liveCTCFallbacks == 1)
+        #expect(after.stockCTCBatches - hot.stockCTCBatches == 32)
     }
 }

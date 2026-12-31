@@ -313,6 +313,7 @@ final class RailRangeBannerView: NSView {
     static let preferredHeight: CGFloat = 40
     var onEdit: (() -> Void)?
     var onClear: (() -> Void)?
+    let exportButton = HUDButton(symbol: "square.and.arrow.up", tip: "Export selected clip…", pointSize: 12)
     let deleteButton = HUDButton(symbol: "trash", tip: "Delete screens in selection…", pointSize: 12)
 
     private let titleLabel = hudLabel(11, .semibold, color: HUDTheme.accent)
@@ -329,8 +330,11 @@ final class RailRangeBannerView: NSView {
             string: "Clear",
             attributes: [.font: HUDTheme.font(10.5, .medium), .foregroundColor: HUDTheme.secondaryText])
         clearBtn.onClick = { [weak self] in self?.onClear?() }
+        exportButton.isHidden = true
         deleteButton.isHidden = true
-        for v: NSView in [titleLabel, spanLabel, metaLabel, clearBtn, deleteButton, rule] { addSubview(v) }
+        for v: NSView in [titleLabel, spanLabel, metaLabel, clearBtn, exportButton, deleteButton, rule] {
+            addSubview(v)
+        }
         applyTheme()
     }
 
@@ -344,10 +348,12 @@ final class RailRangeBannerView: NSView {
         nowMS: Int64
     ) {
         if case .custom = filter {
+            exportButton.isHidden = exportButton.onClick == nil
             deleteButton.isHidden = deleteButton.onClick == nil
             titleLabel.stringValue = HUDTheme.selectionSpan(bounds)
             spanLabel.stringValue = TimeRangeFilter.formatDuration(bounds.upperBound - bounds.lowerBound)
         } else {
+            exportButton.isHidden = true
             deleteButton.isHidden = true
             titleLabel.stringValue = filter.presetTitle
             spanLabel.stringValue = TimeRangeFilter.compactSpanLabel(
@@ -372,7 +378,9 @@ final class RailRangeBannerView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        if self.bounds.contains(pt), !clearBtn.frame.contains(pt), !deleteButton.frame.contains(pt) {
+        if self.bounds.contains(pt), !clearBtn.frame.contains(pt), !deleteButton.frame.contains(pt),
+            !exportButton.frame.contains(pt)
+        {
             onEdit?()
         }
     }
@@ -394,13 +402,15 @@ final class RailRangeBannerView: NSView {
         let w = bounds.width
         clearBtn.frame = CGRect(x: w - 46, y: 8, width: 38, height: 22)
         deleteButton.frame = deleteButton.isHidden ? .zero : CGRect(x: w - 74, y: 7, width: 26, height: 26)
-        let controlsX = deleteButton.isHidden ? clearBtn.frame.minX : deleteButton.frame.minX
+        let nextX = deleteButton.isHidden ? clearBtn.frame.minX : deleteButton.frame.minX
+        exportButton.frame = exportButton.isHidden ? .zero : CGRect(x: nextX - 30, y: 7, width: 26, height: 26)
+        let controlsX = exportButton.isHidden ? nextX : exportButton.frame.minX
         let titleW = min(titleLabel.textWidth, max(0, controlsX - 18))
         titleLabel.frame = CGRect(x: 14, y: 5, width: titleW, height: 14)
         spanLabel.frame = CGRect(
             x: titleLabel.frame.maxX + 6, y: 5, width: max(0, controlsX - titleLabel.frame.maxX - 10),
             height: 14)
-        spanLabel.isHidden = !deleteButton.isHidden && spanLabel.textWidth > spanLabel.frame.width
+        spanLabel.isHidden = spanLabel.textWidth > spanLabel.frame.width
         metaLabel.frame = CGRect(x: 14, y: 21, width: max(0, controlsX - 18), height: 13)
         rule.frame = CGRect(x: 0, y: bounds.height - 1, width: w, height: 1)
     }

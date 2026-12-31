@@ -145,6 +145,17 @@ Inside the demo HUD, try searching `error[E0382]`, `שלום`, or `ה-deploy`, s
 
 For small print, pause on a screen and zoom in or click **Select text**. Recalld reads the smaller regions locally and saves newly recognized text on that frame so you can search for it later. Drag over the image or highlight a phrase in the pane below. Press `⌘C` to copy, or right-click and choose **Find Everywhere** to search all your screens and meetings. If a word is still missing, hold Option and drag a box around it to open the crop menu.
 
+### Export a meeting or work clip
+
+1. Shift-drag on the timeline or a meeting waveform. For the full call, right-click the waveform and choose **Select Meeting Range**. Drag either edge on the timeline or press **⌘T** to enter exact times.
+2. Click the share icon beside the selected range, or right-click the timeline or waveform and choose **Export Selected Clip…**.
+   Both commands are also available from **⌘K**.
+3. Check the source, duration and any gaps. Click **Choose Location…** and save under a new name. Recalld keeps the original recording intact.
+
+**Meetings** default to **Meeting window**, which includes anything visible inside the call, including shared screens and chat. If the window wasn't captured, choose **Desktop** explicitly to include everything visible on screen, even with search filters on. Available microphone and system audio start enabled. Turn on **Save transcript** for a matching UTF-8 `.txt` file with timestamps relative to your clip. At a cut, only complete timed words are included.
+
+**Work sessions** export as silent desktop MP4s. If a selection spans work and calls, choose one meeting in the source menu to keep its audio, or choose the full silent desktop range. Recalld uses saved frames and preserves elapsed time. Long gaps appear black. During a call, the newest media may still be saving.
+
 ### Delete part of your screen history
 
 Shift-drag across the timeline and drag either edge to adjust the selection. Click the trash icon beside **Clear**, or right-click the timeline and choose **Delete Screens in Selection…**. Check both times and the frame count before clicking **Delete Screens**. **Clear** only removes the time filter.
@@ -297,6 +308,8 @@ Recalld runs immediately with Apple Vision English OCR and AX-lite. To enable lo
 ```
 
 *(Omit `--prod` — or set `RECALLD_HOME` explicitly — when targeting the development archive `recalld-dev.noindex`.)*
+
+If you already have the supported Rivok pack, faster live OCR turns on automatically. Recalld prepares about 20 MB of local data on first use. No second download is needed. Video indexing keeps using the original reader. [How it works](docs/PERFORMANCE.md#live-ocr)
 
 <details>
 <summary><strong>Model packs &amp; full local verification commands</strong> (click to expand)</summary>

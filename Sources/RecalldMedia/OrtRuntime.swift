@@ -1,5 +1,6 @@
 // Minimal Swift 6 wrapper over the ONNX Runtime C API (no Objective-C bindings needed).
 import Foundation
+import Synchronization
 import onnxruntime
 
 struct OrtError: Error, CustomStringConvertible { let description: String }
@@ -95,6 +96,10 @@ enum OrtScratch {
 
 /// One environment per process. Not Sendable: confine to the OCR worker.
 final class OrtRuntime {
+    // ORT registers allocators and the first custom domain in shared registries.
+    // Protect concurrent cold starts, including stock sessions reading those maps.
+    // Run calls never hold this lock.
+    fileprivate static let creation = Mutex(())
     let api: UnsafePointer<OrtApi>
     let env: OpaquePointer
     let cpuMemory: OpaquePointer
@@ -128,7 +133,7 @@ final class OrtRuntime {
             self.env = env
             self.allocator = allocator
             cpuMemory = memory
-            usesScratch = OrtScratch.register(api, env)
+            usesScratch = Self.creation.withLock { _ in OrtScratch.register(api, env) }
         } catch {
             api.pointee.ReleaseEnv(env)
             throw error
@@ -141,6 +146,25 @@ final class OrtRuntime {
     }
 
     var versionString: String { String(cString: OrtGetApiBase().pointee.GetVersionString()!) }
+
+    /// Export the CPU optimizer's graph once. Use the checked bytes rather
+    /// than reopening the model while a model-pack update may be in progress.
+    func exportOptimizedModel(_ bytes: consuming Data, to url: URL) throws {
+        var options: OpaquePointer?
+        try check(api.pointee.CreateSessionOptions(&options))
+        defer { api.pointee.ReleaseSessionOptions(options) }
+        try check(api.pointee.DisablePerSessionThreads(options))
+        try check(api.pointee.DisableCpuMemArena(options))
+        try check(api.pointee.SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL))
+        try check(api.pointee.SetOptimizedModelFilePath(options, url.path))
+        try Self.creation.withLock { _ in
+            var session: OpaquePointer?
+            defer { if let session { api.pointee.ReleaseSession(session) } }
+            try bytes.withUnsafeBytes { data in
+                try check(api.pointee.CreateSessionFromArray(env, data.baseAddress, data.count, options, &session))
+            }
+        }
+    }
 
     static func check(_ api: UnsafePointer<OrtApi>, _ status: OpaquePointer?) throws {
         guard let status else { return }
@@ -202,7 +226,20 @@ final class OrtSession {
     let inputs: [OrtTensorInfo]
     let outputs: [OrtTensorInfo]
 
-    init(runtime: OrtRuntime, modelPath: String, useCoreML: Bool = false) throws {
+    private enum Model {
+        case file(String)
+        case live(LiveCTCGraph)
+    }
+
+    convenience init(runtime: OrtRuntime, modelPath: String, useCoreML: Bool = false) throws {
+        try self.init(runtime: runtime, model: .file(modelPath), useCoreML: useCoreML)
+    }
+
+    convenience init(runtime: OrtRuntime, graph: LiveCTCGraph) throws {
+        try self.init(runtime: runtime, model: .live(graph), useCoreML: false)
+    }
+
+    private init(runtime: OrtRuntime, model: Model, useCoreML: Bool) throws {
         self.runtime = runtime
         let api = runtime.api
         var options: OpaquePointer?
@@ -227,7 +264,19 @@ final class OrtSession {
             }
         }
         var session: OpaquePointer?
-        try runtime.check(api.pointee.CreateSession(runtime.env, modelPath, options, &session))
+        try OrtRuntime.creation.withLock { _ in
+            switch model {
+            case .file(let path):
+                try runtime.check(api.pointee.CreateSession(runtime.env, path, options, &session))
+            case .live(let graph):
+                try WordReaderOperators.add(to: options)
+                try graph.bytes.withUnsafeBytes { data in
+                    try runtime.check(
+                        api.pointee.CreateSessionFromArray(runtime.env, data.baseAddress, data.count, options, &session)
+                    )
+                }
+            }
+        }
         guard let session else { throw OrtError(description: "Missing ORT session") }
         do {
             inputs = try Self.describe(runtime, session, isInput: true)
