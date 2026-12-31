@@ -190,6 +190,8 @@ def run_agent_for_job(
     event: dict[str, Any],
     agent_cmd: list[str],
     recalld_bin: str,
+    *,
+    scoped: bool = False,
 ) -> int:
     out_dir = state_dir / "followups" / str(meeting_id)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -211,6 +213,9 @@ def run_agent_for_job(
                 return 0
 
     env = os.environ.copy()
+    if scoped:
+        # The visual reader intentionally rejects app-scoped access.
+        env["RECALLD_FOLLOWUP_APP_SCOPED"] = "1"
     env.update(
         {
             "RECALLD_BIN": recalld_bin,
@@ -295,7 +300,7 @@ def run_agent_for_job(
 
 
 def drain_queued_jobs(
-    conn: sqlite3.Connection, state_dir: Path, agent_cmd: list[str], recalld_bin: str
+    conn: sqlite3.Connection, state_dir: Path, agent_cmd: list[str], recalld_bin: str, *, scoped: bool = False
 ) -> None:
     """Coalesces multiple queued revisions for the same meeting and runs only the newest."""
     rows = conn.execute(
@@ -318,7 +323,7 @@ def drain_queued_jobs(
         if not job:
             continue
         event = json.loads(job["event_json"])
-        run_agent_for_job(conn, state_dir, meeting_id, latest_rev, event, agent_cmd, recalld_bin)
+        run_agent_for_job(conn, state_dir, meeting_id, latest_rev, event, agent_cmd, recalld_bin, scoped=scoped)
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -381,7 +386,7 @@ def run_watch(args: argparse.Namespace, state_dir: Path, conn: sqlite3.Connectio
         watch_cmd[-1] = checkpoint
     if resume and agent_cmd:
         # A previous process may have committed a job just before it stopped.
-        drain_queued_jobs(conn, state_dir, agent_cmd, recalld_bin)
+        drain_queued_jobs(conn, state_dir, agent_cmd, recalld_bin, scoped=bool(args.apps))
     proc = subprocess.Popen(watch_cmd, stdout=subprocess.PIPE, text=True)
     assert proc.stdout is not None
     try:
@@ -403,7 +408,7 @@ def run_watch(args: argparse.Namespace, state_dir: Path, conn: sqlite3.Connectio
                 file=sys.stderr,
             )
             if agent_cmd and status == "queued":
-                drain_queued_jobs(conn, state_dir, agent_cmd, recalld_bin)
+                drain_queued_jobs(conn, state_dir, agent_cmd, recalld_bin, scoped=bool(args.apps))
     except KeyboardInterrupt:
         proc.terminate()
         proc.wait()

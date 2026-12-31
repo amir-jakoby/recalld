@@ -88,7 +88,7 @@ class TestRecap(unittest.TestCase):
             return data
 
         with patch.dict(g, query=query):
-            rev, rows = g["read_meeting"]("fixture", event)
+            rev, rows, _ = g["read_meeting"]("fixture", event)
         return rev, rows, calls
 
     def test_legacy_does_two_unpinned_reads_only_for_closed_synthetic(self):
@@ -268,7 +268,7 @@ class TestRecap(unittest.TestCase):
                 patch.object(sys, "stdin", io.StringIO(json.dumps(event))),
                 patch.dict(
                     g,
-                    read_meeting=lambda *a: (1, [ROW]),
+                    read_meeting=lambda *a: (1, [ROW], BRIEF),
                     query=lambda *a: {"items": [BRIEF]},
                     summarize=lambda *a: BODY,
                 ),

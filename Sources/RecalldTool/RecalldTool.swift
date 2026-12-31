@@ -139,13 +139,17 @@ enum RecalldTool {
                     options.values.count == 1,
                     let raw = options.values["if_revision"], let rev = Int64(raw), rev > 0
                 else { throw ArchiveError.invalid }
-                let cues = try await ZoomSpeakerCues.collect(
-                    store: DatabaseStore(paths), meetingID: id, revision: rev, scope: options.scope)
+                let review = try await ZoomSpeakerCues.review(
+                    store: DatabaseStore(paths), meetingID: id, revision: rev, scope: options.scope,
+                    label: nil, near: nil)
                 try emit(
                     [
                         "meeting_id": .int(id), "transcript_revision": .int(rev),
+                        "scan_complete": .bool(review.scanComplete),
+                        "frames_planned": .int(Int64(review.framesPlanned)),
+                        "frames_examined": .int(Int64(review.framesExamined)),
                         "items": .array(
-                            cues.map {
+                            review.hints.map {
                                 .object([
                                     "observed_at_ms": .int($0.observedAtMS),
                                     "name": .string($0.speakerName), "source": .string($0.source),

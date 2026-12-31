@@ -66,6 +66,32 @@ class RecalldFollowupTests(unittest.TestCase):
                     self.assertEqual(call.args[0][-2:], ["--after", "me1.start"])
                     self.assertEqual(call.args[0][2:-1], initial.call_args.args[0][2:-1])
 
+    def test_app_scope_reaches_live_and_resumed_agent_jobs(self):
+        with tempfile.TemporaryDirectory() as td:
+            args = ["--state-dir", td, "--recalld-bin", "fake", "run", "--apps", "example.meeting",
+                    "--agent-cmd", "agent", "--min-speech-ms", "0"]
+            event = dict(event="transcript_ready", meeting_id=2, revision=1,
+                         speech_ms=55000, quality="complete", checkpoint="me1.first")
+            child = mock.Mock(stdout=[json.dumps(event)])
+            child.wait.return_value = 0
+            ok = mock.Mock(returncode=0, stdout='{"checkpoint":"me1.start"}')
+            with mock.patch.object(rf.subprocess, "run", return_value=ok) as run, mock.patch.object(
+                rf.subprocess, "Popen", return_value=child
+            ):
+                self.assertEqual(rf.main(args), 0)
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args.kwargs["env"]["RECALLD_FOLLOWUP_APP_SCOPED"], "1")
+                conn = rf.open_state_db(Path(td))
+                with conn:
+                    key = conn.execute("SELECT filter_key FROM feed_state").fetchone()[0]
+                    rf.ingest_event(conn, dict(event, meeting_id=3, checkpoint="me1.next"), filter_key=key,
+                                    min_speech_ms=0, allow_partial=False, allow_interrupted=False)
+                conn.close()
+                child.stdout = []
+                self.assertEqual(rf.main(args), 0)
+                self.assertEqual(run.call_count, 3)
+                self.assertEqual(run.call_args.kwargs["env"]["RECALLD_FOLLOWUP_APP_SCOPED"], "1")
+
     def test_pending_jobs_do_not_follow_a_change_of_agent(self):
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)
