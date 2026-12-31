@@ -189,7 +189,7 @@ The HUD uses one inclusive selection for a timeline or a meeting waveform. Expor
 
 The review counts saved frames and time without video from timestamps alone. Encoding starts only after the user picks a new destination. `ClipMovie` decodes selected frames on demand and writes an H.264 MP4 using AVFoundation. Gaps appear black, preserving elapsed time without borrowing content from outside the range. Meeting audio, if selected, mixes the call's microphone and system slices to mono AAC. `ClipTranscript` writes a separate UTF-8 file with times relative to the clip. It omits partial turns without usable word timings.
 
-The export stages files in a private directory alongside the destination, outside the archive. It checks the selected inputs again before moving completed files into place with exclusive renames. Canceling discards staged files. If a transcript collision occurs after the movie is saved, Recalld keeps the movie and reports the partial result. No database write, new capture loop, network request or automatic sharing is involved.
+The export stages files in a private directory alongside the destination, outside the archive. Before encoding, it tries an exclusive rename on an empty file inside that directory. Unsupported drives are rejected before any video or transcript is written. It checks the selected inputs again before moving completed files into place with exclusive renames. Canceling discards staged files. If a transcript collision occurs after the movie is saved, Recalld keeps the movie and reports the partial result. No database write, new capture loop, network request or automatic sharing is involved.
 
 #### Screen history edits
 

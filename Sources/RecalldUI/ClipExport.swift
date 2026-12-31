@@ -41,7 +41,8 @@ struct ClipExport: Sendable {
         from archive: ClipArchive, progress: @escaping Progress,
         render: Renderer = { frames, audio, range, file, report in
             try await ClipMovie.write(frames: frames, audio: audio, range: range, to: file, progress: report)
-        }
+        },
+        publish: @Sendable (URL, URL) throws -> Void = ClipExport.publish
     ) async throws -> Result {
         try Task.checkCancellation()
         let fileManager = FileManager.default
@@ -69,6 +70,12 @@ struct ClipExport: Sendable {
         try fileManager.createDirectory(
             at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fileManager.removeItem(at: scratch) }
+        // Some removable drives and network shares cannot publish without overwriting.
+        // Exercise the exact move on an empty file before rendering any private content.
+        let probe = scratch.appending(path: "probe")
+        try Data().write(to: probe, options: .withoutOverwriting)
+        try publish(probe, scratch.appending(path: "checked"))
+        try Task.checkCancellation()
         let temporaryMovie = scratch.appending(path: "clip.mp4")
         let temporaryText = scratch.appending(path: "clip.txt")
         try await render(frames, audio, choice.range, temporaryMovie, progress)
@@ -88,10 +95,10 @@ struct ClipExport: Sendable {
         }
         try Task.checkCancellation()
         if transcript && fileManager.fileExists(atPath: text.path) { throw ClipArchive.Failure.nameInUse }
-        try Self.publish(temporaryMovie, at: movie)
+        try publish(temporaryMovie, movie)
         guard transcript else { return .movie }
         do {
-            try Self.publish(temporaryText, at: text)
+            try publish(temporaryText, text)
             return .movieAndTranscript
         } catch {
             // A second file cannot be renamed atomically with the first. Never

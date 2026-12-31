@@ -462,6 +462,30 @@ struct ClipExportTests {
         #expect(try Data(contentsOf: newFile) == previous)
     }
 
+    @Test func unsupportedDriveStopsBeforeRenderingAndLeavesNoFiles() async throws {
+        let archive = try await fixture()
+        let choice = try await archive.choices(in: selected, preferredMeeting: 1)[0]
+        let url = try output()
+        let request = ClipExport(choice: choice, sound: false, transcript: true, destination: url)
+        await #expect(throws: ClipArchive.Failure.unsupportedVolume) {
+            try await request.save(
+                from: archive, progress: { _ in },
+                render: { _, _, _, _, _ in
+                    Issue.record("The encoder started on a drive without exclusive rename support")
+                    throw CancellationError()
+                },
+                publish: { source, target in
+                    let scratch = source.deletingLastPathComponent()
+                    #expect(scratch.lastPathComponent.hasPrefix(".recalld-clip-"))
+                    #expect(target.deletingLastPathComponent() == scratch)
+                    #expect(source != target)
+                    #expect(try Data(contentsOf: source).isEmpty)
+                    throw ClipArchive.Failure.unsupportedVolume
+                })
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path).isEmpty)
+    }
+
     @Test func archiveChangeDuringRenderingInvalidatesBothFiles() async throws {
         let archive = try await fixture()
         let choices = try await archive.choices(in: selected, preferredMeeting: nil)
