@@ -80,6 +80,28 @@ RECALLD_PERF_BENCH=1 swift test --no-parallel --filter 'liveCTC|LiveCTCReader|re
 
 Release builds contain no Rivok weights. For a local comparison, `RECALLD_LIVE_CTC_MODEL` also lets `scripts/bundle.sh` include the verified reference graph. To confirm routing, compare `live_ctc_loads`, `live_ctc_batches`, `live_ctc_fallbacks` and `stock_ctc_batches` in the in-process energy counters. Keep the first frame, steady use, overlapping frames and video controls separate.
 
+### Overlapping live frames
+
+With the same scratch models and environment, run `liveCTCPairedScreens` in Release. It compares two simultaneous frames against independent stock reads with no cache. The fixture checks text, confidence bits and position data. Compare the `PAIRED` lines for two disjoint 160-word frames, two with 144 common words and two 600-word frames with 580 common words. Scheduling can affect inference counts. Use repeated runs on the same hardware and compare both CPU time and wall time.
+
+## Idle indexing
+
+On AC power the capture coordinator waits for user inactivity or display sleep. The production worker pauses 40 ms between embedding windows and checks eligibility before each encode and after pacing. Catch-up can take longer. This delay does not change capture frequency, the live OCR reader, speech recognition or the number of windows per item.
+
+The first pass walks briefs, final transcript chunks and visits in that order. Within each visit it uses capture order and checks the exact observation revision before committing. A cursor advances even when an item cannot be embedded. The worker reuses vectors for matching model inputs within one model lease and releases them on pause, memory pressure or completion.
+
+After draining, committed screen inserts wake the affected visits. The worker keeps up to 256 observation IDs in memory. Edits, deletions, meeting changes, larger bursts and interrupted or restarted sessions request a full pass. Rollbacks and the indexer's own writes do not wake it.
+
+For the optional comparison, point `RECALLD_TEST_BEKKO_PACK` at a scratch test pack. Run the same command again with `RECALLD_TEST_NEURAL_PACING=1` to reproduce the production delay. Compare the counts and vector digests as well as CPU and wall time. The fixtures use synthetic text.
+
+```sh
+RECALLD_HOME="$(mktemp -d)" swift test -c release --no-parallel --filter measureSyntheticIndex
+```
+
+## Measuring display filtering
+
+Measure Recalld and the same system `replayd` process separately. Match power source, display configuration, time since last input and capture health, and exclude builds or benchmark runs. Compare periods with and without a synthetic excluded window. Record process lookup counts and stream starts without saving raw window metadata. A temporary drop after reinitializing a stream is insufficient evidence. Continue through subsequent filter changes. Other capture clients may also use the daemon.
+
 ## Synthetic HEVC fixture
 
 `Tests/RecalldBenchTests/hevc-seek.fixture` is a 102-frame MOV with a moving rectangle and closed GOPs of 12, 30 and 60 frames. The checked-in bytes keep tests independent of encoder availability and version. To recreate the scene in scratch space with FFmpeg and libx265, run
