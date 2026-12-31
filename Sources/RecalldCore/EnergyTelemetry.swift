@@ -12,6 +12,8 @@ public struct EnergySwitches: Sendable, Equatable {
     public var closedMenuOptimization: Bool
     /// I4: Prefer a warm idle Hebrew OCR worker instead of round-robin cold-loading extra lanes.
     public var warmHebrewWorker: Bool
+    /// Enable the optional, pinned Accelerate word reader for in-memory live frames.
+    public var liveCTC: Bool
     /// G1 (Amendment A1): Per-window blank-title resolution cache with 60 s reconciliation and auto-fallback.
     public var blankWindowCache: Bool
     /// G1 shadow verification mode: run SCK even on cache hits and count matches/mismatches.
@@ -25,6 +27,7 @@ public struct EnergySwitches: Sendable, Equatable {
         processLookupCache: Bool = true,
         closedMenuOptimization: Bool = true,
         warmHebrewWorker: Bool = true,
+        liveCTC: Bool = true,
         blankWindowCache: Bool = true,
         blankWindowShadow: Bool = false,
         selectiveNV12Locality: Bool = true,
@@ -33,6 +36,7 @@ public struct EnergySwitches: Sendable, Equatable {
         self.processLookupCache = processLookupCache
         self.closedMenuOptimization = closedMenuOptimization
         self.warmHebrewWorker = warmHebrewWorker
+        self.liveCTC = liveCTC
         self.blankWindowCache = blankWindowCache
         self.blankWindowShadow = blankWindowShadow
         self.selectiveNV12Locality = selectiveNV12Locality
@@ -54,6 +58,7 @@ public struct EnergySwitches: Sendable, Equatable {
             processLookupCache: flag("RECALLD_ENERGY_I2", default: true),
             closedMenuOptimization: flag("RECALLD_ENERGY_I3", default: true),
             warmHebrewWorker: flag("RECALLD_ENERGY_I4", default: true),
+            liveCTC: flag("RECALLD_ENERGY_LIVE_CTC", default: true),
             blankWindowCache: flag("RECALLD_ENERGY_G1", default: true),
             blankWindowShadow: flag("RECALLD_ENERGY_G1_SHADOW", default: false),
             selectiveNV12Locality: flag("RECALLD_ENERGY_G2", default: true),
@@ -93,6 +98,10 @@ public final class EnergyCounters: Sendable {
         public var hebrewWarmReuses: Int64 = 0
         public var hebrewColdSpills: Int64 = 0
         public var hebrewWorkerLoads: Int64 = 0
+        public var liveCTCLoads: Int64 = 0
+        public var liveCTCBatches: Int64 = 0
+        public var liveCTCFallbacks: Int64 = 0
+        public var stockCTCBatches: Int64 = 0
 
         // G1 (A1): General background meeting discovery & dedicated in-call scans
         public var meetingPollTotal: Int64 = 0
@@ -138,6 +147,10 @@ public final class EnergyCounters: Sendable {
                 "hebrew_warm_reuses": hebrewWarmReuses,
                 "hebrew_cold_spills": hebrewColdSpills,
                 "hebrew_worker_loads": hebrewWorkerLoads,
+                "live_ctc_loads": liveCTCLoads,
+                "live_ctc_batches": liveCTCBatches,
+                "live_ctc_fallbacks": liveCTCFallbacks,
+                "stock_ctc_batches": stockCTCBatches,
                 "meeting_poll_total": meetingPollTotal,
                 "meeting_poll_skipped_no_apps": meetingPollSkippedNoApps,
                 "meeting_poll_skipped_cg": meetingPollSkippedCG,

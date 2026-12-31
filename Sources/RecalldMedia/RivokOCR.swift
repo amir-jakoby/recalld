@@ -358,7 +358,7 @@ struct RivokOCRConfiguration {
 
 // The session is retained until all calls return. The mutable NRTR sessions stay on the worker.
 // SAFETY: The CPU session supports concurrent Run. Each call owns its inputs, outputs and error state.
-private struct CTCRunner: @unchecked Sendable {
+struct CTCRunner: @unchecked Sendable {
     let session: OrtSession
 
     func run(_ input: OrtInput) throws -> OrtFloatOutput {
@@ -387,6 +387,55 @@ private struct CTCRunner: @unchecked Sendable {
     }
 }
 
+/// The live workers in a pipeline all use the same input transform. Only share
+/// predictions from the same model generation and byte-exact decoder alphabet.
+final class LiveCTCModels: Sendable {
+    let live: LiveCTCReader
+
+    init(liveResource: URL? = Bundle.main.url(forResource: "ctc.live", withExtension: "onnx"), cache: URL? = nil) {
+        live = LiveCTCReader(resource: liveResource, cache: cache)
+    }
+
+    struct Revision: Equatable, Sendable {
+        let device, inode, bytes: UInt64
+        let modified: Date
+
+        init?(path: String) {
+            guard let file = try? FileManager.default.attributesOfItem(atPath: path),
+                file[.type] as? FileAttributeType == .typeRegular,
+                let device = file[.systemNumber] as? NSNumber, let inode = file[.systemFileNumber] as? NSNumber,
+                let bytes = file[.size] as? NSNumber, let modified = file[.modificationDate] as? Date
+            else { return nil }
+            self.device = device.uint64Value
+            self.inode = inode.uint64Value
+            self.bytes = bytes.uint64Value
+            self.modified = modified
+        }
+    }
+
+    private struct Group: Sendable {
+        let model: Revision
+        let alphabet: [UInt8]
+        let peers = CTCRecognitionCache.Peers()
+    }
+
+    private let current = Mutex<Group?>(nil)
+
+    func peers(
+        before: Revision?, after: Revision?, alphabet: [UInt8]
+    ) -> CTCRecognitionCache.Peers? {
+        guard let before, before == after else { return nil }
+        return current.withLock { group in
+            if let existing = group, existing.model == before, existing.alphabet == alphabet {
+                return existing.peers
+            }
+            let replacement = Group(model: before, alphabet: alphabet)
+            group = replacement
+            return replacement.peers
+        }
+    }
+}
+
 /// Not Sendable (owns ORT sessions): keep one instance inside the OCR worker.
 final class RivokOCR {
     let configuration: RivokOCRConfiguration
@@ -394,8 +443,10 @@ final class RivokOCR {
     private let encoderPath: String
     private let decoderPath: String
     private let detector: OrtSession
-    private let ctc: OrtSession
-    let recognitionCache: CTCRecognitionCache
+    private let ctcPath: String
+    private var ctc: OrtSession?
+    private var liveCTC: (reader: LiveCTCReader, source: LiveCTCGraph.Source)?
+    private(set) var recognitionCache: CTCRecognitionCache
     // NRTR models total ~95 MB on disk and are only needed when CTC falls back to NRTR.
     // Load them lazily so screens that CTC resolves directly never pay their RAM cost.
     private var encoderSession: OrtSession?
@@ -413,17 +464,30 @@ final class RivokOCR {
     // parity: recogniser normalisation stays in float32.
     private let recognizerLUT: [Float] = (0..<256).map { (Float($0) / 255 - 0.5) / 0.5 }
 
-    init(runtime: OrtRuntime, modelsDirectory: String, configuration: RivokOCRConfiguration = .word) throws {
+    init(
+        runtime: OrtRuntime, modelsDirectory: String, configuration: RivokOCRConfiguration = .word,
+        recognitionModels: LiveCTCModels? = nil, firstSource: OCRHints.Source = .archive
+    ) throws {
         self.runtime = runtime
         self.configuration = configuration
-        recognitionCache = CTCRecognitionCache(byteLimit: configuration.recognitionCacheBytes)
         func path(_ relative: String) -> String { modelsDirectory + "/" + relative }
         encoderPath = path(configuration.nrtrEncoder)
         decoderPath = path(configuration.nrtrDecoderStep)
         detector = try OrtSession(
             runtime: runtime, modelPath: path(configuration.detector), useCoreML: configuration.useCoreML)
         // CTC uses variable crop widths; CoreML EP recompiles per shape on dynamic widths, so keep CTC on CPU.
-        ctc = try OrtSession(runtime: runtime, modelPath: path(configuration.ctc), useCoreML: false)
+        let modelPath = path(configuration.ctc)
+        ctcPath = modelPath
+        let before = recognitionModels.flatMap { _ in LiveCTCModels.Revision(path: modelPath) }
+        let eligible =
+            configuration.batchSize == 1 && configuration.maxWidth == 256
+            && configuration.maxNRTRFallbacks == 0 && recognitionModels != nil
+        // Keep stock initialization unchanged for video. A worker starting on a live
+        // frame can avoid retaining both models until its first actual video job.
+        if firstSource != .liveRing || !eligible || before == nil || !EnergySwitches.current.liveCTC {
+            ctc = try OrtSession(runtime: runtime, modelPath: modelPath)
+        }
+        let after = recognitionModels.flatMap { _ in LiveCTCModels.Revision(path: modelPath) }
         let text = try String(contentsOfFile: path(configuration.charset), encoding: .utf8)
         var characters = text.components(separatedBy: "\n")
         if characters.last == "" { characters.removeLast() }
@@ -433,8 +497,30 @@ final class RivokOCR {
         else {
             throw OrtError(description: "Incompatible Rivok models")
         }
+        if eligible, let recognitionModels, let before, before == after {
+            liveCTC = (recognitionModels.live, .init(path: modelPath, revision: before, alphabet: Data(text.utf8)))
+        } else {
+            liveCTC = nil
+        }
+        let peers = recognitionModels?.peers(before: before, after: after, alphabet: Array(text.utf8))
+        recognitionCache = CTCRecognitionCache(byteLimit: configuration.recognitionCacheBytes, peers: peers)
         ctcVocabulary = ["blank"] + characters + [" "]
         nrtrVocabulary = ["blank", "<unk>", "<s>", "</s>"] + characters + [" "]
+    }
+
+    private func stockCTC() throws -> OrtSession {
+        if let ctc { return ctc }
+        try Task.checkCancellation()
+        let before = LiveCTCModels.Revision(path: ctcPath)
+        let session = try OrtSession(runtime: runtime, modelPath: ctcPath)
+        if before == nil || before != liveCTC?.source.revision || before != LiveCTCModels.Revision(path: ctcPath) {
+            // The file changed since the live worker was created. Keep this
+            // session's cache private rather than publishing to an older generation.
+            recognitionCache = CTCRecognitionCache(byteLimit: configuration.recognitionCacheBytes)
+            liveCTC = nil
+        }
+        ctc = session
+        return session
     }
 
     private func nrtrSessions() throws -> (encoder: OrtSession, decoder: OrtSession) {
@@ -568,6 +654,7 @@ final class RivokOCR {
     }
 
     func ctcText(_ tensor: [Float], width: Int) throws -> String {
+        let ctc = try stockCTC()
         let output = try ctc.run([(ctc.inputs[0].name, .float32(tensor, shape: [1, 3, 48, Int64(width)]))])[0]
         try output.validate([1, width / 8, ctcVocabulary.count])
         return decodeCTC(output.values[...], steps: output.shape[1], classes: output.shape[2]).text
@@ -653,7 +740,10 @@ final class RivokOCR {
     }
 
     /// parity: PlanECascade.rec_crops(mode="cascade").
-    func recognize(_ crops: [BGRImage], traces: inout [OCRCropTrace], timings: inout [String: Double]) throws -> Int {
+    func recognize(
+        _ crops: [BGRImage], traces: inout [OCRCropTrace], timings: inout [String: Double],
+        source: OCRHints.Source = .archive
+    ) throws -> Int {
         var widths = [Int?](repeating: nil, count: crops.count)
         var start = ContinuousClock.now
         for (index, crop) in crops.enumerated() where crop.height >= 2 && crop.width >= 2 {
@@ -679,14 +769,13 @@ final class RivokOCR {
             }
         }
 
-        let runner = CTCRunner(session: ctc)
         let workers = max(1, configuration.concurrentBatches)
         let limit = workers > 1 ? workers * 4 : 1
         var fallback: [Int] = []
-        for offset in stride(from: 0, to: batches.count, by: limit) {
-            try Task.checkCancellation()
-            let group = batches[offset..<min(offset + limit, batches.count)]
-            let decodedBatches = try recognitionCache.resolve(group, crops: crops) { missing in
+        func decode(_ runner: CTCRunner, accelerated: Bool) throws -> [[CTCRecognitionCache.Prediction]] {
+            try recognitionCache.resolve(
+                batches[...], crops: crops, groupLimit: limit, accelerated: accelerated
+            ) { missing in
                 let prepStart = ContinuousClock.now
                 let inputs = missing.map { width, indices -> OrtInput in
                     var pixels: [Float] = []
@@ -696,8 +785,12 @@ final class RivokOCR {
                 }
                 prepMS += elapsedMs(since: prepStart)
                 let outputs = try runner.run(inputs, workers: workers)
-                return try zip(missing, outputs).map { batch, output in
-                    try output.validate([batch.indices.count, batch.width / 8, ctcVocabulary.count])
+                let decoded = try zip(missing, outputs).map { batch, output in
+                    if accelerated {
+                        try LiveCTCGraph.validate(output, width: batch.width)
+                    } else {
+                        try output.validate([batch.indices.count, batch.width / 8, ctcVocabulary.count])
+                    }
                     let steps = output.shape[1], classes = output.shape[2]
                     return (0..<batch.indices.count).map { position in
                         let first = position * steps * classes
@@ -705,16 +798,37 @@ final class RivokOCR {
                             output.values[first..<(first + steps * classes)], steps: steps, classes: classes)
                     }
                 }
+                if accelerated {
+                    LiveCTCReader.recordBatches(missing.count)
+                } else {
+                    EnergyCounters.shared.increment(\.stockCTCBatches, by: Int64(missing.count))
+                }
+                return decoded
             }
-            for (batch, predictions) in zip(group, decodedBatches) {
-                for (index, decoded) in zip(batch.indices, predictions) {
-                    traces[index].ctcText = decoded.text
-                    traces[index].confidence = decoded.confidence
-                    if configuration.needsNRTR(text: decoded.text, confidence: decoded.confidence) {
-                        fallback.append(index)
-                    } else {
-                        traces[index].prediction = decoded.text
-                    }
+        }
+
+        func livePass() throws -> [[CTCRecognitionCache.Prediction]]? {
+            guard source == .liveRing, let liveCTC, EnergySwitches.current.liveCTC, !batches.isEmpty,
+                bucketOrder.allSatisfy(LiveCTCGraph.supports(width:))
+            else { return nil }
+            return try liveCTC.reader.attempt {
+                guard let runner = try liveCTC.reader.runner(source: liveCTC.source, runtime: runtime) else {
+                    return nil
+                }
+                return try WordReaderOperators.withWorkspace { try decode(runner, accelerated: true) }
+            }
+        }
+
+        let decodedBatches =
+            batches.isEmpty ? [] : try livePass() ?? decode(CTCRunner(session: stockCTC()), accelerated: false)
+        for (batch, predictions) in zip(batches, decodedBatches) {
+            for (index, decoded) in zip(batch.indices, predictions) {
+                traces[index].ctcText = decoded.text
+                traces[index].confidence = decoded.confidence
+                if configuration.needsNRTR(text: decoded.text, confidence: decoded.confidence) {
+                    fallback.append(index)
+                } else {
+                    traces[index].prediction = decoded.text
                 }
             }
         }
@@ -876,7 +990,7 @@ final class RivokOCR {
 
     func read(
         _ detection: Detection, latinRegions: [CGRect], latinWords: [CGRect] = [],
-        strictASCII: [CGRect] = [], forceFull: Bool = true
+        strictASCII: [CGRect] = [], forceFull: Bool = true, source: OCRHints.Source = .archive
     ) throws -> OCRResult {
         let image = detection.image
         var result = detection.result
@@ -899,7 +1013,8 @@ final class RivokOCR {
                 probeCrops.append(crop)
                 result.crops.append(OCRCropTrace(box: box))
             }
-            result.fallbackCount = try recognize(probeCrops, traces: &result.crops, timings: &result.timings)
+            result.fallbackCount = try recognize(
+                probeCrops, traces: &result.crops, timings: &result.timings, source: source)
             if Self.probeDetectsHebrew(result.crops) {
                 var restCrops: [BGRImage] = []
                 var restTraces: [OCRCropTrace] = []
@@ -910,7 +1025,8 @@ final class RivokOCR {
                 }
                 if !restCrops.isEmpty {
                     var restTimings: [String: Double] = [:]
-                    result.fallbackCount += try recognize(restCrops, traces: &restTraces, timings: &restTimings)
+                    result.fallbackCount += try recognize(
+                        restCrops, traces: &restTraces, timings: &restTimings, source: source)
                     result.crops.append(contentsOf: restTraces)
                     for (k, v) in restTimings { result.timings[k, default: 0] += v }
                 }
@@ -925,7 +1041,7 @@ final class RivokOCR {
                 crops.append(crop)
                 result.crops.append(OCRCropTrace(box: box))
             }
-            result.fallbackCount = try recognize(crops, traces: &result.crops, timings: &result.timings)
+            result.fallbackCount = try recognize(crops, traces: &result.crops, timings: &result.timings, source: source)
         }
 
         let start = ContinuousClock.now

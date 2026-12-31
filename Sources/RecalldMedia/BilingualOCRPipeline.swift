@@ -6,6 +6,9 @@ import RecalldCore
 import Synchronization
 
 public struct OCRHints: Sendable {
+    public enum Source: Sendable { case archive, liveRing }
+    /// Only an actual capture ring hit opts in. Disk, catch-up and on-demand OCR default to stock.
+    public var source: Source = .archive
     public var hebrewKeyboard: Bool
     public var hebrewApp: Bool
     public var hebrewScript: Bool
@@ -84,14 +87,24 @@ public struct OCRExtraction: Sendable {
 
 public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
     private let vision = VisionOCREngine()
+    private let recognitionModels: LiveCTCModels
     private let workers: [HebrewWorker]
     private let workerPool: HebrewWorkerLeasePool
     public var hebrewLaneCount: Int { workers.count }
 
     public init(models: LocalModels, nrtrHebrewOnlyGate: Bool = true) {
+        self.init(
+            models: models, nrtrHebrewOnlyGate: nrtrHebrewOnlyGate,
+            recognitionModels: LiveCTCModels(cache: models.liveCTCCache))
+    }
+
+    init(models: LocalModels, nrtrHebrewOnlyGate: Bool = true, recognitionModels: LiveCTCModels) {
+        self.recognitionModels = recognitionModels
         let cores = ProcessInfo.processInfo.activeProcessorCount
         let lanes = min(4, max(2, cores / 4))
-        workers = (0..<lanes).map { _ in HebrewWorker(models: models, gated: nrtrHebrewOnlyGate) }
+        workers = (0..<lanes).map { _ in
+            HebrewWorker(models: models, gated: nrtrHebrewOnlyGate, recognitionModels: recognitionModels)
+        }
         workerPool = HebrewWorkerLeasePool(laneCount: lanes)
     }
 
@@ -102,6 +115,7 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
             await worker.unload()
             workerPool.markUnloaded(idx)
         }
+        recognitionModels.live.unload()
     }
 
     /// Distinguishes genuine Hebrew text on screen (>= 1 word with >= 3 Hebrew letters, or
@@ -184,7 +198,7 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
         let detection: RivokOCR.Detection?
         if let leasedIndex {
             let hebrew = workers[leasedIndex]
-            detection = try? await hebrew.detect(prepared)
+            detection = try? await hebrew.detect(prepared, source: hints.source)
             leasedLoaded = detection != nil ? true : await hebrew.isLoaded
         } else {
             detection = nil
@@ -196,7 +210,7 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
             let hebrew = workers[leasedIndex]
             mixed = try? await hebrew.recognize(
                 detection, latinRegions: primary?.latinRegions ?? [], latinWords: primary?.latinWords ?? [],
-                strictASCII: primary?.strictASCII ?? [], forceFull: forceFull)
+                strictASCII: primary?.strictASCII ?? [], forceFull: forceFull, source: hints.source)
         } else {
             mixed = nil
         }
@@ -271,11 +285,13 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
     private actor HebrewWorker {
         let models: LocalModels
         let gated: Bool
+        let recognitionModels: LiveCTCModels
         var engine: RivokOCR?
         var isLoaded: Bool { engine != nil }
         var available: Bool { engine != nil || models.rivokReady }
 
-        init(models: LocalModels, gated: Bool) {
+        init(models: LocalModels, gated: Bool, recognitionModels: LiveCTCModels) {
+            self.recognitionModels = recognitionModels
             self.models = models
             self.gated = gated
         }
@@ -284,7 +300,7 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
             engine = nil
         }
 
-        func detect(_ image: CGImage) throws -> RivokOCR.Detection {
+        func detect(_ image: CGImage, source: OCRHints.Source = .archive) throws -> RivokOCR.Detection {
             try Task.checkCancellation()
             if engine == nil {
                 guard models.rivokReady else { throw ModelError.notProvisioned(models.rivok.lastPathComponent) }
@@ -304,7 +320,8 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
                 config.recognitionCacheBytes = 8 << 20
                 config.concurrentBatches = min(3, max(2, ProcessInfo.processInfo.activeProcessorCount / 5))
                 engine = try RivokOCR(
-                    runtime: OrtRuntime(intraOpThreads: 1), modelsDirectory: models.rivok.path, configuration: config)
+                    runtime: OrtRuntime(intraOpThreads: 1), modelsDirectory: models.rivok.path, configuration: config,
+                    recognitionModels: recognitionModels, firstSource: source)
                 EnergyCounters.shared.increment(\.hebrewWorkerLoads)
             }
             guard let engine else { throw ModelError.inferenceFailed }
@@ -313,13 +330,13 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
 
         func recognize(
             _ detection: RivokOCR.Detection, latinRegions: [CGRect], latinWords: [CGRect],
-            strictASCII: [CGRect], forceFull: Bool
+            strictASCII: [CGRect], forceFull: Bool, source: OCRHints.Source = .archive
         ) throws -> Observation {
             try Task.checkCancellation()
             guard let engine else { throw ModelError.inferenceFailed }
             let lines = try engine.read(
                 detection, latinRegions: latinRegions, latinWords: latinWords,
-                strictASCII: strictASCII, forceFull: forceFull
+                strictASCII: strictASCII, forceFull: forceFull, source: source
             ).lines
             return RivokOCR.observation(lines, width: detection.image.width, height: detection.image.height)
         }

@@ -73,12 +73,14 @@ final class ReplayAX: AXInspecting {
 
 actor ReplayOCR: ScreenTextExtracting {
     private(set) var calls: [Bool] = []
+    private(set) var sources: [OCRHints.Source] = []
     private var ready = true
     func setHebrewReady(_ value: Bool) { ready = value }
     func hasHebrewModel() async -> Bool { ready }
     func warmUp() {}
     func recognize(_ image: CGImage, hints: OCRHints) async -> OCRExtraction {
         calls.append(hints.needsHebrew)
+        sources.append(hints.source)
         var observations = [Observation(.visionOCR, "Synthetic deployment complete")]
         if hints.needsHebrew && !ready { return OCRExtraction(observations, failed: true) }
         if hints.needsHebrew { observations.append(Observation(.paddleOCRHe, "בדיקת פריסה")) }

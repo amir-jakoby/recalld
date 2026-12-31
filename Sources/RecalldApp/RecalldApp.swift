@@ -50,6 +50,9 @@ struct RecalldApp: App {
     }
 
     private static func headless(_ args: [String], _ paths: RecalldPaths) throws -> Object {
+        if args == ["--bench", "live-ocr"] {
+            return try LiveOCRProbe.run(models: LocalModels(paths: paths))
+        }
         let store = try DatabaseStore(paths, readOnly: false)
         let driver = ReplayDriver(store: store)
         if args[0] == "--bench" {

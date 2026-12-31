@@ -11,6 +11,9 @@ public enum ModelError: Error, Equatable, Sendable {
 /// Mirrors scripts/fetch-models.sh. No path here is a repository identifier.
 public struct LocalModels: Sendable {
     public let root: URL
+    // Only app-managed packs get a persistent cache. A caller supplying
+    // its own model directory never needs to grant write access.
+    let liveCTCCache: URL?
     public var rivok: URL { root.appending(path: "rivok-paddleocr-hebrew") }
     public var whisper: URL { root.appending(path: "whisper") }
     public var english: URL { whisper.appending(path: "openai_whisper-large-v3-v20240930") }
@@ -18,8 +21,16 @@ public struct LocalModels: Sendable {
     public var tokenizer: URL { whisper.appending(path: "tokenizer-openai-whisper-large-v3") }
     public var speakerDiarization: URL { root.appending(path: "speakerkit-coreml") }
 
-    public init(paths: RecalldPaths) { self.init(root: paths.home.appending(path: "models")) }
-    public init(root: URL) { self.root = root }
+    public init(paths: RecalldPaths) {
+        root = paths.home.appending(path: "models")
+        liveCTCCache = root.appending(path: "rivok-paddleocr-hebrew/server-svtrv2")
+            .appending(path: LiveCTCGraph.cacheName)
+    }
+
+    public init(root: URL) {
+        self.root = root
+        liveCTCCache = nil
+    }
 
     private func present(_ directory: URL, _ names: [String]) -> Bool {
         guard directory.isFileURL else { return false }
