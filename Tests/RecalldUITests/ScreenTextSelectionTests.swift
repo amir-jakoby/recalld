@@ -8,13 +8,15 @@ import Testing
 
 @MainActor
 struct ScreenTextSelectionTests {
-    private func inspectWideScreen(_ data: FakeData, width: Int = 5120, extra: [FrameText] = []) async throws
+    private func inspectWideScreen(_ data: FakeData, width: Int = 5120, extra: [FrameText] = [], second: CGImage? = nil)
+        async throws
         -> HUDViewModel
     {
         let picture = picture(width: width, height: 960)
         let engine = ScrubEngine(
             sources: .init(
-                live: { _ in picture }, thumbnail: { _ in nil }, decoder: FakeDecoder(), still: { _ in picture },
+                live: { id in id == 2 ? second ?? picture : picture }, thumbnail: { _ in nil }, decoder: FakeDecoder(),
+                still: { _ in picture },
                 adjacentSync: { _, _, _ in nil }))
         let model = HUDViewModel(data: data, capture: DetachedCapture(), engine: engine)
         let indexed = FrameText(
@@ -450,26 +452,34 @@ struct ScreenTextSelectionTests {
         #expect(reads.withLock { $0 } == 3)
     }
 
-    @Test func movingToANewMomentCancelsTheRemainingCropsAndDiscardsOldText() async throws {
+    @Test(arguments: [false, true])
+    func movingToANewMomentCancelsTheRemainingCropsAndDiscardsOldText(nextFinishesFirst: Bool) async throws {
         let data = FakeData()
         let gate = Mutex<CheckedContinuation<[FrameText], Never>?>(nil)
-        let calls = Mutex(0)
+        // Both images split into two full-height tiles. Heights identify the frame
+        // even when the inspector starts reading the new frame before the old read returns.
+        let heights = Mutex<[Int]>([])
         data.state.withLock { state in
-            state.readText = { _ in
-                let call = calls.withLock {
-                    $0 += 1; return $0
+            state.readText = { tile in
+                let first = heights.withLock {
+                    $0.append(tile.height)
+                    return $0.count == 1
                 }
-                guard call == 1 else { return [] }
+                guard first else { return [] }
                 return await withCheckedContinuation { continuation in gate.withLock { $0 = continuation } }
             }
         }
-        let model = try await inspectWideScreen(data)
+        let model = try await inspectWideScreen(data, second: picture(width: 5120, height: 800))
         defer { model.deactivate() }
         model.setTextInspector(true)
         let pending = try #require(model.liveOCRTask)
         try await eventually { gate.withLock { $0 != nil } }
         model.step(1)
-        await model.contextTask?.value
+        #expect(pending.isCancelled)
+        if nextFinishesFirst {
+            await model.contextTask?.value
+            if let next = model.liveOCRTask, next != pending { await next.value }
+        }
         let stale = FrameText(
             source: .visionOCR, body: "stale",
             lines: [
@@ -477,9 +487,11 @@ struct ScreenTextSelectionTests {
             ])
         gate.withLock { $0 }?.resume(returning: [stale])
         await pending.value
+        await model.contextTask?.value
+        await model.liveOCRTask?.value
         #expect(model.context?.frameID == 2)
         #expect(model.context?.geometry?.body == "heading")
-        #expect(calls.withLock { $0 } == 1)
+        #expect(heights.withLock { $0 } == [960, 800, 800])
         #expect(data.state.withLock { $0.indexedDetails.isEmpty })
     }
 
