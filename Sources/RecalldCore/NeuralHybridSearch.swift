@@ -1,5 +1,16 @@
+import CryptoKit
 import Foundation
 import GRDB
+
+/// Shared by the writer's transaction guard and the reader selecting the matching excerpt.
+package enum NeuralSourceRevision {
+    package static func digest(kind: String, itemID: Int64, publishedSeq: Int64, content: String) -> Data {
+        var hasher = SHA256()
+        hasher.update(data: Data("\(kind)|\(itemID)|\(publishedSeq)|".utf8))
+        hasher.update(data: Data(content.utf8))
+        return Data(hasher.finalize())
+    }
+}
 
 extension SearchService {
     private static let rrfK: Double = 60.0
@@ -122,6 +133,7 @@ extension SearchService {
             guard
                 let item = try materializeHybridItem(
                     db, request: request, key: entry.key, score: entry.displayScore,
+                    denseGeneration: denseRankByKey[entry.key] == nil ? nil : neural.generation,
                     queryAnalysis: queryAnalysis, seenSegments: &seenSegments, seenSnippets: &seenSnippets)
             else { continue }
             materialized.append(item)
@@ -470,7 +482,7 @@ extension SearchService {
     }
 
     private func materializeHybridItem(
-        _ db: Database, request: Request, key: ItemKey, score: Double,
+        _ db: Database, request: Request, key: ItemKey, score: Double, denseGeneration: String?,
         queryAnalysis: CrossLingualEmbedder.QueryAnalysis,
         seenSegments: inout Set<Int64>, seenSnippets: inout Set<String>
     ) throws -> Object? {
@@ -483,20 +495,37 @@ extension SearchService {
             f.clauses.append("o.frame_id = \(f.bind(key.id))")
             f.clauses.append("o.published_seq <= \(f.bind(request.frozen.max_published_seq))")
             filters.applyScreen(to: &f, alias: "o")
-            guard
-                let row = try Row.fetchOne(
+            let choices = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT o.frame_id, o.segment_id, o.captured_at_ms, o.body, o.published_seq,
+                           a.name AS app_name, a.bundle_id, s.window_title, s.url
+                    FROM text_observations o
+                    JOIN frames r ON r.id = o.frame_id
+                    JOIN segments s ON s.id = r.segment_id
+                    JOIN apps a ON a.id = o.app_id
+                    WHERE \(f.sql)
+                    ORDER BY o.source_code ASC, o.id ASC
+                    """, arguments: f.arguments)
+            guard var row = choices.first else { return nil }
+            // At most three authorized sources per frame. For a dense hit, prefer the
+            // precise evidence behind its vector over a short or repeated Vision row.
+            if choices.count > 1, let denseGeneration,
+                let revision = try Data.fetchOne(
                     db,
                     sql: """
-                        SELECT o.frame_id, o.segment_id, o.captured_at_ms, o.body,
-                               a.name AS app_name, a.bundle_id, s.window_title, s.url
-                        FROM text_observations o
-                        JOIN frames r ON r.id = o.frame_id
-                        JOIN segments s ON s.id = r.segment_id
-                        JOIN apps a ON a.id = o.app_id
-                        WHERE \(f.sql)
-                        ORDER BY o.source_code ASC, o.id ASC LIMIT 1
-                        """, arguments: f.arguments)
-            else { return nil }
+                        SELECT source_revision FROM neural_windows
+                        WHERE generation = ? AND item_kind = 'frame' AND item_id = ?
+                          AND ordinal = 0 AND indexed_seq <= ?
+                        """, arguments: [denseGeneration, key.id, request.frozen.max_published_seq])
+            {
+                row =
+                    choices.first { candidate in
+                        NeuralSourceRevision.digest(
+                            kind: "frame", itemID: key.id, publishedSeq: candidate["published_seq"],
+                            content: candidate["body"]) == revision
+                    } ?? row
+            }
             let segID: Int64 = row["segment_id"]
             guard seenSegments.insert(segID).inserted else { return nil }
             let body: String = row["body"] ?? ""

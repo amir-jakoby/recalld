@@ -95,7 +95,10 @@ public actor CaptureCoordinator {
             meetingGraceWindow: .seconds(20),
             meetingReopenWindow: .seconds(600),
             picturePace: .milliseconds(40), pictureStartDelay: .milliseconds(800), audioStartDelay: .seconds(4),
-            deduplicatePictures: true, adaptivePacing: true, neuralBackend: neuralBackend)
+            deduplicatePictures: true, adaptivePacing: true, neuralBackend: neuralBackend,
+            // Pace only the optional idle-on-AC embedding backlog. Keep the per-window
+            // eligibility checks, full search coverage and normal OCR/ASR cadence.
+            neuralPolicy: NeuralIndexingPolicy(interWindowPause: .milliseconds(40)))
     }
 
     public init(
@@ -460,7 +463,7 @@ public actor CaptureCoordinator {
             && !sleeping && conditions.pauseReason == nil && !inLiveCall
             && neuralReasonAllowed && neuralIdle
         await neuralIndexer?.setEnabled(canNeuralIndex)
-        if canNeuralIndex { await neuralIndexer?.schedule() }
+        if canNeuralIndex { await neuralIndexer?.scheduleIfNeeded() }
 
         if reason == nil {
             let next: CaptureExclusions
