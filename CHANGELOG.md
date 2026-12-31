@@ -7,9 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-31
+
 ### Added
 
 - Export a selected time range as a local MP4. Shift-drag the timeline or a meeting waveform, then use **Export Selected Clip…**. Meeting clips default to the call window with available audio and an optional timestamped transcript. Choose **Desktop** explicitly to include other apps. Work sessions export silently. Review any gaps before saving.
+
+### Changed
+
+- Faster live Hebrew and mixed-language OCR turns on automatically with the supported Rivok pack. Recalld prepares the reader on your Mac, reuses it across launches and falls back to the original reader if needed. Video indexing still uses the original reader.
 
 ## [0.1.13] - 2026-12-31
 
@@ -154,7 +160,8 @@ Initial public release of `recalld` — a local-first macOS visual and audio mem
 - **13-tool read-only stdio MCP server & CLI:** `recalld` helper binary with `--since`/`--apps` scoping and separate `audit.db`.
 - **Verification & licensing:** Deterministic replay harness, ASan/TSan CI, TLA+ formal models, SLSA release attestations, Apple Developer ID signing/notarization, and Apache-2.0 license.
 
-[Unreleased]: https://github.com/amir-jakoby/recalld/compare/v0.1.13...HEAD
+[Unreleased]: https://github.com/amir-jakoby/recalld/compare/v0.1.14...HEAD
+[0.1.14]: https://github.com/amir-jakoby/recalld/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/amir-jakoby/recalld/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/amir-jakoby/recalld/compare/v0.1.11...v0.1.12
 [0.1.6]: https://github.com/amir-jakoby/recalld/compare/v0.1.5...v0.1.6
