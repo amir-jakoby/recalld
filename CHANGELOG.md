@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Export a selected time range as a local MP4. Shift-drag the timeline or a meeting waveform, then use **Export Selected Clip…**. Meeting clips default to the call window with available audio and an optional timestamped transcript. Choose **Desktop** explicitly to include other apps. Work sessions export silently. Review any gaps before saving.
+
 ## [0.1.13] - 2026-12-31
 
 ### Added

@@ -233,7 +233,7 @@ struct FixtureScreen {
     /// Draws a plain window: title bar, optional address field, then the text. With `boxes`
     /// each line is fitted into its box. Without, lines flow from the top and their exact
     /// boxes are returned. Hebrew lines hang from the right margin, as in a real window.
-    private static func draw(_ frame: Frame, text: String, boxes: [LineBox], in context: CGContext) -> [LineBox] {
+    fileprivate static func draw(_ frame: Frame, text: String, boxes: [LineBox], in context: CGContext) -> [LineBox] {
         let width = Double(frame.display.width)
         let height = Double(frame.display.height)
         let scale = max(1, frame.display.scale)
@@ -460,7 +460,8 @@ extension HUDFixture {
     /// A generated bilingual working morning that ends shortly before `nowMS`: a compiler
     /// error and its fix, a Hebrish chat, a web page, a meeting with two audio lanes and a
     /// word-timed transcript, and one stretch with capture paused. All of it is invented.
-    public static func installDemo(into store: DatabaseStore, nowMS: Int64) async throws {
+    public static func installDemo(into store: DatabaseStore, nowMS: Int64, includeCallWindow: Bool = true) async throws
+    {
         let base = nowMS - (scenes.map(\.ago).max() ?? 0) * 1000
         var events: [CaptureEvent] = []
         var count = 0
@@ -482,6 +483,27 @@ extension HUDFixture {
         try await install(events, into: store)
 
         let start = nowMS - meetingAgo * 1000
+        // Give the offline demo a genuine second source for the export chooser.
+        // Its call content is generated separately from the synthetic desktop.
+        if includeCallWindow {
+            let windows = HEVCChunkWriter(store: store)
+            let call = Display(uuid: "call_window-42", width: 1280, height: 720, scale: 2)
+            for elapsed in stride(from: Int64(0), to: meetingMS, by: 6000) {
+                let frame = Frame(
+                    timeMS: start + elapsed, monotonicNS: (start + elapsed - base) * 1_000_000, display: call,
+                    bundle: "us.zoom.xos", app: "zoom.us", title: "Release sync", window: 42)
+                let lines = utterances.filter { $0.from <= elapsed }.suffix(3).map {
+                    ($0.channel == "mic" ? "Me" : "Remote") + "\n" + $0.text
+                }
+                let text =
+                    (["Release sync     ·     \(TimeRangeFilter.formatDuration(elapsed))", "Live captions"] + lines)
+                    .joined(separator: "\n\n")
+                let canvas = try StillStore.canvas(width: call.width, height: call.height)
+                _ = FixtureScreen.draw(frame, text: text, boxes: [], in: canvas)
+                guard let image = canvas.makeImage() else { throw ArchiveError.unavailable }
+                _ = try await windows.appendBackgroundStill(frame: frame, image: image)
+            }
+        }
         // Mic and system audio are separate files that overlap in time, as live capture writes them.
         let tracks = [("mic", start, "fixture-mic.m4a", 196.0), ("system", start + 300, "fixture-system.m4a", 294.0)]
         var words: [Int: [WordTiming]] = [:]

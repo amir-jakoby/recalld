@@ -182,6 +182,14 @@ See [performance experiments](PERFORMANCE.md) for the paired Release workloads a
 
 ### Encryption, Spotlight, Backup & Retention
 
+#### Selected clip export
+
+The HUD uses one inclusive selection for a timeline or a meeting waveform. Export converts it to a half-open interval in milliseconds. `ClipArchive` reads only finalized or recovered media. Its source menu defaults to one call at a time, bounded to that call. Private frames must be call-window stills with matching background-capture provenance and calling app, with no other meeting active at that instant. A missing private source stays unavailable until the user chooses another source. A desktop clip never uses watched-window or call-window captures.
+
+The review counts saved frames and time without video from timestamps alone. Encoding starts only after the user picks a new destination. `ClipMovie` decodes selected frames on demand and writes an H.264 MP4 using AVFoundation. Gaps appear black, preserving elapsed time without borrowing content from outside the range. Meeting audio, if selected, mixes the call's microphone and system slices to mono AAC. `ClipTranscript` writes a separate UTF-8 file with times relative to the clip. It omits partial turns without usable word timings.
+
+The export stages files in a private directory alongside the destination, outside the archive. It checks the selected inputs again before moving completed files into place with exclusive renames. Canceling discards staged files. If a transcript collision occurs after the movie is saved, Recalld keeps the movie and reports the partial result. No database write, new capture loop, network request or automatic sharing is involved.
+
 #### Screen history edits
 
 Only the app's writer can remove a time range. The HUD converts its inclusive selection to a half-open millisecond interval and previews display and watched-window frames. A two-minute confirmation binds that archive and the precise frame IDs and times. The writer checks the target set again before staging and inside the final transaction. Call-window frames and meeting tables stay outside this operation. No CLI or MCP deletion entry point exists.

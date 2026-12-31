@@ -278,6 +278,11 @@ struct FixtureTests {
             let meeting = try #require(model.meeting)
             let start = now - 3_600_000
             #expect(meeting.title == "Release sync" && meeting.startMS == start && meeting.endMS == start + 66_000)
+            let sources = try await ClipArchive(store: store).choices(
+                in: start..<(start + 30_000), preferredMeeting: meeting.id)
+            #expect(sources.map(\.window) == [true, false])
+            #expect(sources.first?.frameCount == 5)
+            #expect(sources.allSatisfy { $0.frameCount > 0 && $0.hasTranscript && $0.channels == ["mic", "system"] })
             // Two overlapping lanes: the microphone, and system audio that began 300 ms later.
             #expect(meeting.tracks.map(\.channel) == ["mic", "system"])
             #expect(meeting.tracks.map(\.startMS) == [start, start + 300])
@@ -322,7 +327,8 @@ struct FixtureTests {
     @Test func backgroundCallWindowStillsStayIsolatedFromDisplayTimelineAndSwitchInMeetingView() async throws {
         let store = try scratchStore()
         let now: Int64 = 1_800_000_000_000
-        try await HUDFixture.installDemo(into: store, nowMS: now)
+        // This test injects a single custom window with known geometry and timestamp.
+        try await HUDFixture.installDemo(into: store, nowMS: now, includeCallWindow: false)
         let start = now - 3_600_000
         let writer = HEVCChunkWriter(store: store)
         let colorSpace = CGColorSpaceCreateDeviceRGB()

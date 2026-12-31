@@ -546,6 +546,7 @@ public final class TimelineScrubView: NSView {
     public var onBrushRange: ((ClosedRange<Int64>) -> Void)?
     var onEditTimeRange: (() -> Void)?
     var onDeleteRange: (() -> Void)?
+    var onExportRange: (() -> Void)?
     /// When narrowed by a HUD time filter, dims outside the range and brackets its edges.
     public var highlightedRange: ClosedRange<Int64>? {
         didSet {
@@ -627,7 +628,8 @@ public final class TimelineScrubView: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.slider)
         setAccessibilityLabel("Timeline")
-        toolTip = "Shift-drag to select a time range. Drag either edge to adjust, then right-click to delete screens."
+        toolTip =
+            "Shift-drag to select a time range. Adjust either edge, then right-click to export a clip or delete screens."
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleTimeZoneChange), name: .NSSystemTimeZoneDidChange, object: nil)
         viewDidChangeEffectiveAppearance()
@@ -951,17 +953,24 @@ public final class TimelineScrubView: NSView {
         menu.autoenablesItems = false
         let edit = menu.addItem(withTitle: "Set Time Range…", action: #selector(editRange), keyEquivalent: "")
         edit.target = self
+        if onExportRange != nil {
+            let export = menu.addItem(
+                withTitle: "Export Selected Clip…", action: #selector(exportRange), keyEquivalent: "")
+            export.target = self
+        }
         if onDeleteRange != nil {
             let remove = menu.addItem(
                 withTitle: "Delete Screens in Selection…", action: #selector(reviewRemoval), keyEquivalent: "")
             remove.target = self
-        } else {
-            menu.addItem(withTitle: "Shift-drag to select screens", action: nil, keyEquivalent: "").isEnabled = false
+        } else if onExportRange == nil {
+            menu.addItem(withTitle: "Shift-drag to select a time range", action: nil, keyEquivalent: "").isEnabled =
+                false
         }
         return menu
     }
 
     @objc private func editRange() { onEditTimeRange?() }
+    @objc private func exportRange() { onExportRange?() }
     @objc private func reviewRemoval() { onDeleteRange?() }
 
     public override func mouseDown(with event: NSEvent) {

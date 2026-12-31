@@ -132,6 +132,24 @@ struct SnapshotTests {
         try await settle()
         try write("5-meeting")
 
+        if let call = model.meeting {
+            let start = call.startMS + 12_000
+            model.setTimeRange(.custom(startMS: start, endMS: start + 23_999))
+            try await settle()
+            try write("5-selection")
+            let range = start..<(start + 24_000)
+            let choices = try await ClipArchive(store: store).choices(in: range, preferredMeeting: call.id)
+            let review = ClipExportReview(choices: choices, selection: range, archiveHome: store.paths.home)
+            review.alert.layout()
+            let sheet = try #require(review.alert.window.contentView)
+            sheet.layoutSubtreeIfNeeded()
+            let image = try #require(sheet.bitmapImageRepForCachingDisplay(in: sheet.bounds))
+            sheet.cacheDisplay(in: sheet.bounds, to: image)
+            let png = try #require(image.representation(using: .png, properties: [:]))
+            try png.write(to: directory.appending(path: "5-export.png"))
+            model.setTimeRange(.any)
+        }
+
         model.setSource(.all)
         model.setQuery("")
         try await settle()

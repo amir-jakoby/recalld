@@ -92,6 +92,7 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
     private var localGestureMonitor: Any?
     private var appliedFullScreen = false
     private(set) var screenRemovalTask: Task<Void, Never>?
+    let clipExporter = ClipExportController()
     private var confirmingScreenRemoval = false
     private var committingScreenRemoval = false
     var confirmScreenRemoval: @MainActor (NSAlert, NSWindow) async -> NSApplication.ModalResponse = { alert, panel in
@@ -112,6 +113,14 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
         panel.gestureRouter = { [weak self] in self?.handleGesture($0) ?? false }
         content.onFullScreenChange = { [weak self] full in self?.applyFullScreen(full) }
         model.onDismiss = { [weak self] in self?.hide(restoreFocus: $0) }
+        if let archive = data as? HUDArchive {
+            model.onExportClip = { [weak self] in
+                guard let self, self.screenRemovalTask == nil else { return }
+                self.clipExporter.start(
+                    archive: ClipArchive(store: archive.store), model: self.model, panel: self.panel)
+            }
+            content.railRangeBanner.exportButton.onClick = model.onExportClip
+        }
         if let archive = data as? HUDArchive, archive.store.thumbs != nil,
             capture is CaptureCoordinator || capture is DetachedCapture
         {
@@ -123,7 +132,9 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
     }
 
     private func reviewScreenRemoval(in store: DatabaseStore, coordinator: CaptureCoordinator?) {
-        guard screenRemovalTask == nil, case .custom = model.timeRange, let selection = model.timeRangeBounds else {
+        guard screenRemovalTask == nil, clipExporter.task == nil, case .custom = model.timeRange,
+            let selection = model.timeRangeBounds
+        else {
             return
         }
         guard selection.lowerBound >= 0, selection.upperBound <= model.now(), selection.upperBound < Int64.max
@@ -449,6 +460,7 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
         hiding = true
         defer { hiding = false }
         if !committingScreenRemoval { screenRemovalTask?.cancel() }
+        clipExporter.cancel(in: panel)
         if confirmingScreenRemoval, let sheet = panel.attachedSheet { panel.endSheet(sheet, returnCode: .cancel) }
         removeGestureMonitors()
         appliedFullScreen = false
@@ -465,7 +477,7 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
 
     /// A click in another app dismisses the HUD and leaves focus where the user put it.
     public func windowDidResignKey(_ notification: Notification) {
-        guard !confirmingScreenRemoval, panel.attachedSheet == nil else { return }
+        guard !confirmingScreenRemoval, !clipExporter.presenting, panel.attachedSheet == nil else { return }
         hide(restoreFocus: false)
     }
 }
