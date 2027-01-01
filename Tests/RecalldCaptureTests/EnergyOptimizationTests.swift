@@ -460,14 +460,19 @@ struct EnergyOptimizationTests {
             for i in (140 * stride)..<(220 * stride) { bytes[i] = 200 }
         }
         let stream = UUID()
-        await indexer.setEnabled(true)
         for (index, pixels) in [a, b, a, a, c, b].enumerated() {
             var input = captureFrame(Int64(index), pixels: pixels, bundle: index == 5 ? "us.zoom.xos" : "app.test")
             input.visionStream = stream
             let written = try await writer.append(frame: input.frame, pixels: pixels, hebrewHint: false)
             chunks.append(written.chunkID)
             frames.insert(input, id: written.id)
-            await indexer.schedulePictures()
+            // Enabling starts the initial scan. Publish the first ring entry
+            // before that scan can race ahead and read the finalized still from disk.
+            if index == 0 {
+                await indexer.setEnabled(true)
+            } else {
+                await indexer.schedulePictures()
+            }
             await indexer.waitUntilIdle()
         }
         await indexer.setEnabled(false)
