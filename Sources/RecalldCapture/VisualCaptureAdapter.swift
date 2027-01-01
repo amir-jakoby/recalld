@@ -97,7 +97,7 @@ public enum VisualFilterPlanner: Sendable {
         return blocked
     }
 
-    private static func matchesFrame(_ a: CGRect, _ b: CGRect) -> Bool {
+    static func matchesFrame(_ a: CGRect, _ b: CGRect) -> Bool {
         guard a.width > 0, a.height > 0, b.width > 0, b.height > 0 else { return false }
         let tol: CGFloat = 6
         return abs(a.minX - b.minX) <= tol && abs(a.minY - b.minY) <= tol
@@ -374,16 +374,19 @@ public final class VisualCaptureAdapter: VisualCapturing {
         return map
     }
 
-    private func localWindowDescriptors(from bundlesByPID: [pid_t: String]) -> [VisualWindowDescriptor]? {
+    nonisolated static func localWindowDescriptors(
+        from bundlesByPID: [pid_t: String], owner: pid_t? = nil
+    ) -> [VisualWindowDescriptor]? {
         guard
             let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]]
         else { return nil }
         return windows.compactMap { window in
             guard let id = window[kCGWindowNumber as String] as? Int else { return nil }
+            let ownerPID = window[kCGWindowOwnerPID as String] as? pid_t ?? 0
+            if let owner, ownerPID != owner { return nil }
             let name = (window[kCGWindowName as String] as? String) ?? ""
             let layer = window[kCGWindowLayer as String] as? Int ?? 0
-            let ownerPID = window[kCGWindowOwnerPID as String] as? pid_t ?? 0
             var rect = CGRect.zero
             if let dict = window[kCGWindowBounds as String] as? NSDictionary {
                 _ = CGRectMakeWithDictionaryRepresentation(dict as CFDictionary, &rect)
@@ -410,7 +413,7 @@ public final class VisualCaptureAdapter: VisualCapturing {
         let bundles = runningBundleMap()
         bundleByPID = bundles
         let selfPID = getpid()
-        guard let localWindows = localWindowDescriptors(from: bundles) else {
+        guard let localWindows = Self.localWindowDescriptors(from: bundles) else {
             // A failed snapshot must not silently clear every window exemption.
             unresolvedOwner = true
             if current == nil { throw VisualCaptureError.unavailable }

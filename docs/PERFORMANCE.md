@@ -114,6 +114,12 @@ The first complete frame after filter confirmation is eligible even when the scr
 
 Run `RECALLD_HOME="$(mktemp -d)" swift test --filter VisualStreamFilterTests` to exercise the filter lifecycle and delayed sample checks without starting capture.
 
+### Distinguishing capture from storage
+
+`VisualFilter.published` counts samples offered to the coordinator. The separate `FrameAdmission` debug category reports cumulative counts every twelve active heartbeats. Compare changes over the same interval. `received` counts samples that reached the coordinator, `saved` counts successful writes, `withheld` combines exclusions, `unverified` counts inconclusive privacy checks and `failed` counts write errors. Within `unverified`, `focus` counts missing foreground evidence, `chrome` counts incomplete native control scans and `window` counts unstable or ambiguous window matches. The remainder includes timeouts and cancellations. `omitted` is the subset of saved frames that skipped optional page metadata. Neither log includes titles, URLs, text, or window identities. A static screen may produce no changed frames at all.
+
+Run `RECALLD_HOME="$(mktemp -d)" swift test --filter 'BrowserInspectionTests|CaptureCoordinatorTests.*[bB]rowser'` to replay the checks without inspecting a real browser.
+
 Measure Recalld and the same system `replayd` process separately. Match power source, display configuration, time since last input and capture health, and exclude builds or benchmark runs. Compare periods with and without a synthetic excluded window. Record process lookup counts and stream starts without saving raw window metadata. A temporary drop after reinitializing a stream is insufficient evidence. Continue through subsequent filter changes. Other capture clients may also use the daemon.
 
 ## Synthetic HEVC fixture

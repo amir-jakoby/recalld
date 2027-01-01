@@ -134,6 +134,85 @@ struct CaptureCoordinatorTests {
         #expect(recorded == [normalDia.frame.timeMS, terminal.frame.timeMS])
     }
 
+    @Test func browserProofCannotSurvivePermissionLossDuringRead() async throws {
+        let test = try ReplaySession()
+        let capture = test.coordinator
+        test.ax.trustOnRead.withLock { $0 = false }
+        try await capture.start()
+        let pixels = try capturePixels()
+        await test.screens.send(captureFrame(1, pixels: pixels, bundle: "com.apple.Safari"))
+        try await eventually { await capture.admission.unverified == 1 }
+        #expect(capture.liveFrames.latest == nil)
+        #expect(try test.count("SELECT count(*) FROM frames") == 0)
+        test.ax.trustOnRead.withLock { $0 = true }
+        test.ax.scriptedReplies.withLock { $0 = [nil] }
+        await test.screens.send(captureFrame(2, pixels: pixels, bundle: "com.apple.Safari"))
+        try await eventually { await capture.admission.unverified == 2 }
+        await test.screens.send(captureFrame(3, pixels: pixels, bundle: "com.apple.Safari"))
+        try await eventually { await capture.admission.saved == 1 }
+        #expect(try test.count("SELECT count(*) FROM frames") == 1)
+        try await capture.stop()
+    }
+
+    @Test func browserKeepsKnownPrivateWindowBlockedDuringPermissionLoss() async throws {
+        let test = try ReplaySession()
+        let capture = test.coordinator
+        test.ax.scriptedReplies.withLock { $0 = [AXSnapshot(isPrivateWindow: true), nil, AXSnapshot(title: "Notes")] }
+        try await capture.start()
+        let pixels = try capturePixels()
+        await test.screens.send(captureFrame(1, pixels: pixels, bundle: "company.thebrowser.dia"))
+        try await eventually { await capture.admission.withheld == 1 }
+        test.ax.trusted.withLock { $0 = false }
+        await test.screens.send(captureFrame(2, pixels: pixels, bundle: "company.thebrowser.dia"))
+        try await eventually { await capture.admission.unverified == 1 }
+        #expect(capture.liveFrames.latest == nil)
+        test.ax.trusted.withLock { $0 = true }
+        await test.screens.send(captureFrame(3, pixels: pixels, bundle: "company.thebrowser.dia"))
+        try await eventually { await capture.admission.saved == 1 }
+        #expect(try test.count("SELECT count(*) FROM frames") == 1)
+        try await capture.stop()
+    }
+
+    @Test func browserRecoveryDoesNotBackfillOrIndexWithheldFrames() async throws {
+        let test = try ReplaySession()
+        let capture = test.coordinator
+        try await test.store.pool.write { db in
+            try db.execute(
+                sql: "INSERT INTO capture_exclusions(rule_type,pattern) VALUES ('window_title_regex','^Blocked')")
+        }
+        try await capture.start()
+        let pixels = try capturePixels()
+        let focus = BrowserInspection.Focus(
+            window: 7, title: "Notes", bounds: CGRect(x: 1, y: 2, width: 800, height: 600), isPrivate: false)
+        let pageTimedOut = BrowserInspection.read(
+            focus: { focus }, chrome: { _ in (false, true) }, enrichment: { _ in nil }, confirm: { _ in true })
+        test.ax.scriptedReplies.withLock {
+            $0 = [
+                AXSnapshot(title: "Notes", text: "one"),
+                AXSnapshot(title: "Notes", text: "withheld", isPrivateWindow: true),
+                nil, AXSnapshot(text: "withheld", privateCheckComplete: false),
+                AXSnapshot(title: "Blocked by rule", text: "withheld"),
+                pageTimedOut, AXSnapshot(title: "Notes", text: "two"),
+            ]
+        }
+        for index: Int64 in [1, 2, 3, 150, 300, 301, 302] {
+            await test.screens.send(
+                captureFrame(index, pixels: pixels, bundle: "company.thebrowser.dia", title: "Notes"))
+        }
+        try await eventually { await capture.admission.saved == 3 }
+        let counts = await capture.admission
+        #expect(counts.received == 7 && counts.withheld == 2 && counts.unverified == 2)
+        #expect(counts.omittedPage == 1 && counts.failed == 0)
+        #expect(await test.screens.starts == 1)
+        try await capture.stop()
+        let times = try await test.store.pool.read { db in
+            try Int64.fetchAll(db, sql: "SELECT captured_at_ms FROM frames ORDER BY id")
+        }
+        #expect(times == [12_000, 612_000, 614_000])
+        #expect(try test.count("SELECT count(*) FROM text_observations WHERE source_code=1") == 2)
+        #expect(try test.count("SELECT count(*) FROM text_observations WHERE body='withheld'") == 0)
+    }
+
     @Test func replayVisualDeferredBilingualAndSearch() async throws {
         let test = try ReplaySession()
         let capture = test.coordinator

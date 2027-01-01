@@ -12,6 +12,16 @@ public struct AXSnapshot: Sendable {
     /// False when a known browser's private-window check could not complete within the AX budget
     /// (e.g. page-load stall or transient nil window) so capture fails closed instead of leaking.
     public let privateCheckComplete: Bool
+    var omittedPage = false
+    enum VerificationFailure: Sendable { case focus, chrome, window }
+    var verificationFailure: VerificationFailure?
+
+    static func unverified(_ reason: VerificationFailure) -> AXSnapshot {
+        var result = AXSnapshot(privateCheckComplete: false)
+        result.verificationFailure = reason
+        return result
+    }
+
     public init(
         title: String? = nil, url: String? = nil, text: String? = nil,
         isPrivateWindow: Bool = false, privateCheckComplete: Bool = true
@@ -27,11 +37,13 @@ public struct AXSnapshot: Sendable {
 public protocol AXInspecting: Sendable {
     var isTrusted: Bool { get }
     func read(pid: pid_t) async -> AXSnapshot?
+    func read(pid: pid_t, frame: Frame) async -> AXSnapshot?
     func cancel()
 }
 
 extension AXInspecting {
     public var isTrusted: Bool { true }
+    public func read(pid: pid_t, frame: Frame) async -> AXSnapshot? { await read(pid: pid) }
 }
 
 /// Read-only accessibility queries. A slow or changing target must never
@@ -96,13 +108,14 @@ public final class AXLiteAdapter: AXInspecting, Sendable {
                     result.incomplete.insert(pid)
                     continue
                 }
-                let id = (values[0] as? String) ?? ""
-                let title = (values[1] as? String) ?? ""
-                let desc = (values[2] as? String) ?? ""
+                let id = BrowserInspection.optionalLabel(values[0])
+                let title = BrowserInspection.optionalLabel(values[1])
+                let desc = BrowserInspection.optionalLabel(values[2])
+                if id == nil || title == nil || desc == nil { result.incomplete.insert(pid) }
                 let isPrivate =
-                    PrivateBrowsingDetector.isPrivateWindowTitle(bundleID: bundleID, title: title)
+                    PrivateBrowsingDetector.isPrivateWindowTitle(bundleID: bundleID, title: title ?? "")
                     || PrivateBrowsingDetector.isPrivateChromeElement(
-                        role: "AXWindow", identifier: id, title: title, description: desc)
+                        role: "AXWindow", identifier: id ?? "", title: title ?? "", description: desc ?? "")
                 guard isPrivate else { continue }
                 var origin = CGPoint.zero
                 var size = CGSize.zero
@@ -129,8 +142,17 @@ public final class AXLiteAdapter: AXInspecting, Sendable {
     }
 
     public func read(pid: pid_t) async -> AXSnapshot? {
+        await inspect(pid: pid, frame: nil)
+    }
+
+    public func read(pid: pid_t, frame: Frame) async -> AXSnapshot? {
+        await inspect(pid: pid, frame: frame)
+    }
+
+    private func inspect(pid: pid_t, frame: Frame?) async -> AXSnapshot? {
         guard pid > 0, !Task.isCancelled else { return nil }
         let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+        if let frame, frame.bundle != bundleID { return nil }
         let isBrowser = PrivateBrowsingDetector.isKnownBrowser(bundleID: bundleID)
         EnergyCounters.shared.increment(isBrowser ? \.axBrowserReads : \.axNonBrowserReads)
         let budget = isBrowser ? Self.browserBudgetNS : Self.budgetNS
@@ -150,7 +172,11 @@ public final class AXLiteAdapter: AXInspecting, Sendable {
                         request.complete(nil)
                         return
                     }
-                    request.complete(request.snapshot(pid: pid))
+                    let result =
+                        isBrowser
+                        ? request.browserSnapshot(pid: pid, frame: frame)
+                        : request.snapshot(pid: pid)
+                    request.complete(result)
                 }
                 DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: request.deadline) {
                     request.complete(nil)
@@ -207,13 +233,13 @@ public final class AXLiteAdapter: AXInspecting, Sendable {
             return Float(deadline.uptimeNanoseconds - now) / 1e9
         }
 
-        private func ready(_ element: AXUIElement) -> Bool {
-            let timeout = remaining
+        private func ready(_ element: AXUIElement, reserving seconds: Float = 0) -> Bool {
+            let timeout = remaining - seconds
             return timeout > 0 && AXUIElementSetMessagingTimeout(element, timeout) == .success
         }
 
-        private func value(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
-            guard ready(element) else { return nil }
+        private func value(_ element: AXUIElement, _ key: String, reserving seconds: Float = 0) -> CFTypeRef? {
+            guard ready(element, reserving: seconds) else { return nil }
             var result: CFTypeRef?
             guard AXUIElementCopyAttributeValue(element, key as CFString, &result) == .success else { return nil }
             return result
@@ -229,13 +255,15 @@ public final class AXLiteAdapter: AXInspecting, Sendable {
             return array
         }
 
-        private func element(_ root: AXUIElement, _ name: String) -> AXUIElement? {
-            guard let value = value(root, name), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        private func element(_ root: AXUIElement, _ name: String, reserving seconds: Float = 0) -> AXUIElement? {
+            guard let value = value(root, name, reserving: seconds),
+                CFGetTypeID(value) == AXUIElementGetTypeID()
+            else { return nil }
             return unsafeDowncast(value, to: AXUIElement.self)
         }
 
-        private func visible(_ target: AXUIElement) -> String? {
-            guard let raw = value(target, kAXVisibleCharacterRangeAttribute),
+        private func visible(_ target: AXUIElement, reserving seconds: Float = 0) -> String? {
+            guard let raw = value(target, kAXVisibleCharacterRangeAttribute, reserving: seconds),
                 CFGetTypeID(raw) == AXValueGetTypeID()
             else { return nil }
             var range = CFRange()
@@ -244,7 +272,7 @@ public final class AXLiteAdapter: AXInspecting, Sendable {
             else { return nil }
             range.length = min(range.length, byteLimit)
             guard range.location <= Int.max - range.length,
-                let parameter = AXValueCreate(.cfRange, &range), ready(target)
+                let parameter = AXValueCreate(.cfRange, &range), ready(target, reserving: seconds)
             else { return nil }
             var text: CFTypeRef?
             guard
@@ -253,6 +281,16 @@ public final class AXLiteAdapter: AXInspecting, Sendable {
                     parameter, &text) == .success, let string = text as? String
             else { return nil }
             return AXLiteAdapter.capped(string)
+        }
+
+        private func chromeChildren(_ node: AXUIElement) -> [AXUIElement]? {
+            guard ready(node) else { return nil }
+            var raw: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &raw) {
+            case .success: return raw as? [AXUIElement]
+            case .attributeUnsupported, .noValue: return []
+            default: return nil
+            }
         }
 
         /// Shallow breadth-first inspection of native browser window chrome (`AXWindow`, `AXToolbar`,
@@ -266,44 +304,109 @@ public final class AXLiteAdapter: AXInspecting, Sendable {
                 kAXRoleAttribute, kAXIdentifierAttribute, kAXTitleAttribute,
                 kAXDescriptionAttribute, kAXHelpAttribute, kAXValueAttribute,
             ]
-            var queue: [(AXUIElement, Int)] = [(window, 0)]
-            var index = 0
-            var visited = 0
-            let maxNodes = 48
-            let maxDepth = 4
-            var timedOut = false
-            while index < queue.count, visited < maxNodes {
-                guard remaining > 0.010 else {
-                    timedOut = true
-                    break
-                }
-                let (node, depth) = queue[index]
-                index += 1
-                visited += 1
-                guard let vals = multiValues(node, chromeAttrs) else {
-                    if depth == 0 { timedOut = true; break }
-                    continue
-                }
-                let role = (vals[0] as? String) ?? ""
-                if depth > 0, skippedRoles.contains(role) { continue }
-                let identifier = (vals[1] as? String) ?? ""
-                let title = (vals[2] as? String) ?? ""
-                let desc = (vals[3] as? String) ?? ""
-                let help = (vals[4] as? String) ?? ""
-                let val = role == "AXStaticText" ? ((vals[5] as? String) ?? "") : ""
-                if PrivateBrowsingDetector.isPrivateChromeElement(
-                    role: role, identifier: identifier, title: title, description: desc, help: help, value: val)
-                {
-                    return (true, true)
-                }
-                guard depth < maxDepth else { continue }
-                if let children = value(node, kAXChildrenAttribute) as? [AXUIElement] {
-                    for child in children.prefix(24) where queue.count < maxNodes {
-                        queue.append((child, depth + 1))
+            return BrowserInspection.scan(
+                window,
+                classify: { node, depth in
+                    guard self.remaining > 0.010 else { return nil }
+                    guard let vals = multiValues(node, chromeAttrs), let role = vals[0] as? String,
+                        !role.isEmpty, depth > 0 || role == "AXWindow"
+                    else { return nil }
+                    if depth > 0, skippedRoles.contains(role) { return .skip }
+                    guard let identifier = BrowserInspection.optionalLabel(vals[1]),
+                        let title = BrowserInspection.optionalLabel(vals[2]),
+                        let desc = BrowserInspection.optionalLabel(vals[3]),
+                        let help = BrowserInspection.optionalLabel(vals[4]),
+                        let val = role == "AXStaticText" ? BrowserInspection.optionalLabel(vals[5]) : ""
+                    else { return nil }
+                    if PrivateBrowsingDetector.isPrivateChromeElement(
+                        role: role, identifier: identifier, title: title, description: desc, help: help, value: val)
+                    {
+                        return .privateWindow
                     }
-                }
+                    return .inspect
+                }, children: chromeChildren)
+        }
+
+        // NSWorkspace already supplied the frontmost process for the sample. Ask that
+        // process directly instead of waiting for the system-wide AX focus broker.
+        // The app, window and on-screen identity must all agree before admission.
+        func browserSnapshot(pid: pid_t, frame: Frame?) -> AXSnapshot? {
+            let app = AXUIElementCreateApplication(pid)
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(app, &owner) == .success, owner == pid else { return nil }
+            return BrowserInspection.read(
+                focus: { self.browserFocus(app, pid: pid) },
+                chrome: { self.detectPrivateBrowserChrome(window: $0) },
+                enrichment: { self.browserPage(app, window: $0) },
+                confirm: { focus in
+                    guard self.remaining > 0, AXLiteAdapter.trusted,
+                        let active = NSRunningApplication(processIdentifier: pid),
+                        active.isActive, active.bundleIdentifier == self.bundleID
+                    else { return false }
+                    guard let frame else { return true }
+                    guard
+                        let windows = VisualCaptureAdapter.localWindowDescriptors(
+                            from: [pid: self.bundleID], owner: pid)
+                    else { return false }
+                    return BrowserInspection.matches(
+                        windows, pid: pid, windowID: frame.window, title: frame.title, focus: focus)
+                })
+        }
+
+        private func browserFocus(_ app: AXUIElement, pid: pid_t) -> BrowserInspection.Focus<AXUIElement>? {
+            var owner: pid_t = 0
+            guard
+                let state = multiValues(
+                    app, [kAXFrontmostAttribute, kAXFocusedWindowAttribute, kAXMainWindowAttribute]),
+                CFGetTypeID(state[0]) == CFBooleanGetTypeID(), state[0] as? Bool == true,
+                let window = BrowserInspection.selectedWindow(focused: state[1], main: state[2])
+            else { return nil }
+            var origin = CGPoint.zero
+            var size = CGSize.zero
+            guard AXUIElementGetPid(window, &owner) == .success, owner == pid,
+                let attributes = multiValues(
+                    window,
+                    [
+                        kAXRoleAttribute, kAXIdentifierAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+                        kAXPositionAttribute, kAXSizeAttribute,
+                    ]),
+                attributes[0] as? String == "AXWindow",
+                let identity = BrowserInspection.optionalLabel(attributes[1]),
+                let title = BrowserInspection.optionalLabel(attributes[2]),
+                let description = BrowserInspection.optionalLabel(attributes[3]),
+                CFGetTypeID(attributes[4]) == AXValueGetTypeID(), CFGetTypeID(attributes[5]) == AXValueGetTypeID(),
+                AXValueGetValue(unsafeDowncast(attributes[4], to: AXValue.self), .cgPoint, &origin),
+                AXValueGetValue(unsafeDowncast(attributes[5], to: AXValue.self), .cgSize, &size),
+                size.width > 0, size.height > 0
+            else { return nil }
+            let isPrivate =
+                PrivateBrowsingDetector.isPrivateWindowTitle(bundleID: bundleID, title: title)
+                || PrivateBrowsingDetector.isPrivateChromeElement(
+                    role: "AXWindow", identifier: identity, title: title, description: description)
+            return .init(
+                window: window, title: title, bounds: CGRect(origin: origin, size: size),
+                isPrivate: isPrivate, usingMain: BrowserInspection.missing(state[1]))
+        }
+
+        /// Leave time for the mandatory second focus check. No provisional
+        /// result is delivered by the timer if an AX provider misses its deadline.
+        private func browserPage(_ app: AXUIElement, window: AXUIElement) -> BrowserInspection.Enrichment? {
+            let reserve: Float = 0.030
+            guard remaining > reserve else { return nil }
+            let focused = element(app, kAXFocusedUIElementAttribute, reserving: reserve)
+            if let focused, focused != window, element(focused, kAXWindowAttribute, reserving: reserve) != window {
+                return nil
             }
-            return (false, !timedOut)
+            let rawURL =
+                focused.flatMap { value($0, kAXURLAttribute, reserving: reserve) }
+                ?? value(window, kAXDocumentAttribute, reserving: reserve)
+            let url = (rawURL as? URL)?.absoluteString ?? (rawURL as? String)
+            let text = focused.flatMap { visible($0, reserving: reserve) }
+            guard remaining > reserve,
+                focused == element(app, kAXFocusedUIElementAttribute, reserving: reserve),
+                remaining > reserve
+            else { return nil }
+            return .init(url: url.map(AXLiteAdapter.capped), text: text)
         }
 
         func snapshot(pid: pid_t) -> AXSnapshot? {
@@ -311,39 +414,7 @@ public final class AXLiteAdapter: AXInspecting, Sendable {
             guard let app = element(system, kAXFocusedApplicationAttribute) else { return nil }
             var actual: pid_t = 0
             guard AXUIElementGetPid(app, &actual) == .success, actual == pid else { return nil }
-            let isKnownBrowser = PrivateBrowsingDetector.isKnownBrowser(bundleID: bundleID)
             let window = element(app, kAXFocusedWindowAttribute) ?? element(app, kAXMainWindowAttribute)
-            if isKnownBrowser {
-                guard let window else {
-                    return AXSnapshot(isPrivateWindow: false, privateCheckComplete: false)
-                }
-                // Fast-path top-level AXWindow check in 1 IPC call (catches Dia's `bigIncognitoBrowserWindow_*`,
-                // Chrome Incognito, Safari Private, Firefox Private Browsing in < 1 ms).
-                if let winVals = multiValues(
-                    window, [kAXIdentifierAttribute, kAXTitleAttribute, kAXDescriptionAttribute])
-                {
-                    let winID = (winVals[0] as? String) ?? ""
-                    let winTitle = (winVals[1] as? String) ?? ""
-                    let winDesc = (winVals[2] as? String) ?? ""
-                    if PrivateBrowsingDetector.isPrivateWindowTitle(bundleID: bundleID, title: winTitle)
-                        || PrivateBrowsingDetector.isPrivateChromeElement(
-                            role: "AXWindow", identifier: winID, title: winTitle, description: winDesc)
-                    {
-                        return AXSnapshot(
-                            title: winTitle.isEmpty ? nil : AXLiteAdapter.capped(winTitle),
-                            isPrivateWindow: true, privateCheckComplete: true)
-                    }
-                }
-                let chromeCheck = detectPrivateBrowserChrome(window: window)
-                if chromeCheck.isPrivate {
-                    let title = value(window, kAXTitleAttribute) as? String
-                    return AXSnapshot(
-                        title: title.map(AXLiteAdapter.capped), isPrivateWindow: true, privateCheckComplete: true)
-                }
-                if !chromeCheck.complete {
-                    return AXSnapshot(isPrivateWindow: false, privateCheckComplete: false)
-                }
-            }
             let focused = element(app, kAXFocusedUIElementAttribute)
             let title = window.flatMap { value($0, kAXTitleAttribute) as? String }
             let rawURL =
