@@ -671,11 +671,17 @@ public actor CaptureCoordinator {
 
     private func refreshVisual() async {
         guard screens != nil else { return }
-        do { try await visual.refresh() } catch { await failVisual() }
+        do {
+            try await visual.refresh()
+        } catch {
+            screens?.cancel()
+            await failVisual()
+        }
     }
 
     private func failVisual() async {
-        screens?.cancel()
+        // A natural stream end runs on the consumer itself. Cancelling it here
+        // aborts the async database commit that finalizes the outgoing movie.
         screens = nil
         visualFailed = true
         await visual.stop()

@@ -12,6 +12,7 @@ actor ReplayFeed<Value: Sendable> {
     private var continuation: AsyncStream<Value>.Continuation?
     private(set) var starts = 0
     private(set) var stops = 0
+    private(set) var cancelledStops = 0
     var active: Bool { continuation != nil }
 
     func connect() -> AsyncStream<Value> {
@@ -24,6 +25,7 @@ actor ReplayFeed<Value: Sendable> {
     func send(_ value: Value) { continuation?.yield(value) }
     func stop() {
         stops += 1
+        if Task.isCancelled { cancelledStops += 1 }
         continuation?.finish()
         continuation = nil
     }

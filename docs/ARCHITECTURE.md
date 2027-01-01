@@ -111,7 +111,7 @@ Media is persisted first; text extraction runs asynchronously so capture never s
    - **Monotonic elapsed-time PTS** inside the stream, with UTC wall-clock capture timestamps stored separately in SQLite (immune to NTP/clock jumps).
 3. **Crash-Safe Fragmented Containers & macOS 27 AVFoundation APIs:**
    - Write fragmented `.mov` chunks (max 15 minutes) with **`movieFragmentInterval = 10 s`** using macOS 27's non-deprecated `AVAssetWriter.inputReceiver(for:)`, `SampleBufferReceiver.append`, and `start()`.
-   - **Seal on idle:** Seal the open chunk after **30 s** with no new frames, and immediately on system sleep or screen lock.
+   - **Seal on idle:** Seal the open chunk after **30 s** with no new frames, and immediately on system sleep or screen lock. A stream that ends during a display change must also finish its movie and database commit before handing off. Only an external stop or failed refresh cancels the consumer task.
    - **Startup reconciliation:** On launch, inspect any `media_chunks` row with `status = 'open'`, probe decodable samples (never trusting unfinalized container header frame counts), mark complete prefixes `recovered`, remove/quarantine invalid trailing frame references, and record a `capture_gaps` row for the crash interval.
 4. **Thumbnails & Scrubbing:**
    - The HEVC writer reuses a VideoToolbox transfer session to scale large NV12 frames before making the preview image. Odd output heights and memory-backed NV12 sources use a thumbnail-sized BGRA destination. For full-size stills, memory-backed NV12 is also converted to RGB before ImageIO encoding. An unsupported thumbnail transfer falls back to the original image resize.

@@ -88,6 +88,9 @@ struct PowerAndRecoveryTests {
             try test.count(
                 "SELECT count(*) FROM capture_gaps WHERE reason='screen_unavailable' AND ended_at_ms IS NULL") == 1
         }
+        // The stream's own end callback must finish teardown in a live task.
+        // GRDB checks for cancellation before committing the final movie row.
+        #expect(await test.screens.cancelledStops == 0)
         await capture.handle(.displayChanged)
         #expect(await test.screens.starts == 1)
         test.clock.state.withLock { $0.screenAccess = true }
