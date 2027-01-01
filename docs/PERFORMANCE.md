@@ -15,6 +15,21 @@ RECALLD_HOME="$model_home" ./scripts/fetch-models.sh --only rivok
 export RECALLD_PERF_MODELS="$model_home/models"
 ```
 
+## Measuring CPU during capture
+
+Use passive process counters for a running recorder. macOS `sample` briefly suspends every thread while collecting stacks (see `man sample`). That includes real-time audio callbacks. Even a short profile can cause skipped audio cycles and gaps. Keep stack profiling and debugger stops confined to isolated synthetic workloads. A call can start during a measurement.
+
+For an already running, verified process, set `pid` to its numeric process ID. The meter reads `proc_pid_rusage` once per second and writes only counters and process identity. Run it separately for Recalld and `replayd`.
+
+```sh
+meter_dir="$(mktemp -d)"
+xcrun clang -std=c17 -O2 -Wall -Wextra -Werror scripts/energy-meter.c -o "$meter_dir/meter"
+"$meter_dir/meter" "${pid:?Set pid to the verified process ID}" 60 1000 > "$meter_dir/counters.csv"
+python3 scripts/read-energy-meter.py "$meter_dir/counters.csv" 60 1000 --pid "$pid"
+```
+
+Report call state, power source, display setup and indexing activity for each window. Separate process energy from whole-device battery draw. Exclude any interval that overlaps a suspending profiler from normal-use comparisons. Check audio gap timestamps separately from the recording indicator, which can remain on while individual packets are missed.
+
 ## Larger sweeps
 
 Set `RECALLD_PERF_STRESS=1` alongside `RECALLD_PERF_BENCH=1` to add the archive-scale sweeps. Expect a longer run and several GiB of free memory. The same SwiftPM filter selects both sizes.
