@@ -56,8 +56,18 @@ public final class AXLiteAdapter: AXInspecting, Sendable {
     /// visible private/incognito browser windows even when another app is frontmost.
     /// Uses only public Accessibility APIs (`kAXWindowsAttribute` + batched attribute read).
     public static func privateBrowserWindowBounds(forPIDs bundlesByPID: [pid_t: String]) -> [pid_t: [CGRect]] {
-        guard trusted else { return [:] }
-        var result: [pid_t: [CGRect]] = [:]
+        browserWindowScan(forPIDs: bundlesByPID).bounds
+    }
+
+    struct BrowserWindowScan {
+        var bounds: [pid_t: [CGRect]] = [:]
+        var incomplete: Set<pid_t> = []
+    }
+
+    static func browserWindowScan(forPIDs bundlesByPID: [pid_t: String]) -> BrowserWindowScan {
+        guard !bundlesByPID.isEmpty else { return BrowserWindowScan() }
+        guard trusted else { return BrowserWindowScan(incomplete: Set(bundlesByPID.keys)) }
+        var result = BrowserWindowScan()
         let attrs =
             [
                 kAXIdentifierAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
@@ -70,7 +80,11 @@ public final class AXLiteAdapter: AXInspecting, Sendable {
             var winsRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winsRef) == .success,
                 let wins = winsRef as? [AXUIElement]
-            else { continue }
+            else {
+                result.incomplete.insert(pid)
+                continue
+            }
+            if wins.isEmpty || wins.count > 24 { result.incomplete.insert(pid) }
             var matched: [CGRect] = []
             for win in wins.prefix(24) {
                 AXUIElementSetMessagingTimeout(win, 0.015)
@@ -78,7 +92,10 @@ public final class AXLiteAdapter: AXInspecting, Sendable {
                 guard
                     AXUIElementCopyMultipleAttributeValues(win, attrs, [], &valuesRef) == .success,
                     let values = valuesRef as? [AnyObject], values.count == 5
-                else { continue }
+                else {
+                    result.incomplete.insert(pid)
+                    continue
+                }
                 let id = (values[0] as? String) ?? ""
                 let title = (values[1] as? String) ?? ""
                 let desc = (values[2] as? String) ?? ""
@@ -95,9 +112,11 @@ public final class AXLiteAdapter: AXInspecting, Sendable {
                     size.width > 0, size.height > 0
                 {
                     matched.append(CGRect(origin: origin, size: size))
+                } else {
+                    result.incomplete.insert(pid)
                 }
             }
-            if !matched.isEmpty { result[pid] = matched }
+            if !matched.isEmpty { result.bounds[pid] = matched }
         }
         return result
     }

@@ -1,0 +1,152 @@
+import CoreGraphics
+import Foundation
+import RecalldCore
+import Testing
+
+@testable import RecalldCapture
+
+struct VisualStreamFilterTests {
+    private func selection(
+        display: CGDirectDisplayID = 1, width: CGFloat = 800, scale: Double = 2,
+        blocked: Set<pid_t> = [7], windows: Set<CGWindowID> = []
+    ) -> VisualFilterSelection {
+        VisualFilterSelection(
+            display: display, pixels: CGSize(width: width, height: 600), scale: scale,
+            blockedPIDs: blocked, excludedWindows: windows)
+    }
+
+    @Test func geometryRequiresNewStreamButMasksDoNot() {
+        var state = VisualStreamFilter()
+        #expect(state.action(for: selection()) == .replace)
+        state.start(selection())
+        #expect(state.action(for: selection()) == .keep)
+        #expect(state.action(for: selection(blocked: [7, 42])) == .update)
+        #expect(state.action(for: selection(windows: [45])) == .update)
+        #expect(state.action(for: selection(display: 2)) == .replace)
+        #expect(state.action(for: selection(width: 801)) == .replace)
+        #expect(state.action(for: selection(scale: 1)) == .replace)
+    }
+
+    @Test @MainActor func overlappingRefreshesRunOneFreshPassAfterThePendingLookup() async {
+        let gate = VisualRefreshGate()
+        var passes = 0
+        await gate.run {
+            #expect(gate.running)
+            passes += 1
+            if passes == 1 {
+                for _ in 0..<4 {
+                    await gate.run { Issue.record("Overlapping native filter operation") }
+                }
+            }
+        }
+        #expect(!gate.running)
+        #expect(passes == 2)
+    }
+
+    @Test func filterBurstLimitAllowsOrdinaryUpdatesAndNeverBlocksReplacement() {
+        var state = VisualStreamFilter()
+        state.start(selection())
+        for i in 0..<5 {
+            let allowed = state.beginUpdate(nowNS: Int64(i))
+            #expect(allowed)
+            state.commit(selection(windows: [CGWindowID(i + 1)]), after: UInt64(i + 1))
+        }
+        let overLimit = state.beginUpdate(nowNS: 5)
+        #expect(!overLimit)
+        #expect(!state.updating)
+        #expect(state.action(for: selection(display: 2)) == .replace)
+        var lostClock = state
+        #expect(lostClock.selectionForSample(displayTime: 0) == nil)
+        #expect(lostClock.action(for: selection(windows: [5])) == .replace)
+        let resumed = state.beginUpdate(nowNS: 11_000_000_000)
+        #expect(resumed)
+    }
+
+    @Test func lateFramesNeverCrossAFilterChangeInEitherDirection() {
+        let original = selection()
+        let masked = selection(windows: [45])
+        var state = VisualStreamFilter()
+        state.start(original)
+        #expect(state.selectionForSample(displayTime: 99) == original)
+        for i in 1...60 {
+            let next = i.isMultiple(of: 2) ? original : masked
+            let barrier = UInt64(i) * 1000
+            #expect(state.action(for: next) == .update)
+            let started = state.beginUpdate(nowNS: Int64(i) * 3_000_000_000)
+            #expect(started)
+            #expect(state.selectionForSample(displayTime: barrier - 2) == nil)
+            state.commit(next, after: barrier)
+            #expect(state.selectionForSample(displayTime: barrier - 1) == nil)
+            #expect(state.selectionForSample(displayTime: barrier) == nil)
+            #expect(state.selectionForSample(displayTime: barrier + 1) == next)
+            #expect(state.selectionForSample(displayTime: barrier - 3) == nil)
+        }
+    }
+
+    @Test func failedUpdateCannotRestoreOldSelectionEvenWhenRequestReverts() {
+        var state = VisualStreamFilter()
+        state.start(selection())
+        let started = state.beginUpdate(nowNS: 1)
+        #expect(started)
+        state.failUpdate()
+        #expect(state.needsReplacement)
+        #expect(state.selectionForSample(displayTime: 100) == nil)
+        #expect(state.action(for: selection()) == .replace)
+        state.start(nil)
+        #expect(state.selectionForSample(displayTime: 110) == nil)
+        let masked = selection(windows: [45])
+        state.start(masked)
+        #expect(state.selectionForSample(displayTime: 120) == masked)
+        #expect(state.action(for: selection()) == .replace)
+    }
+
+    @Test func noClockRequiresFreshStreamInsteadOfTrustingCallbackTime() {
+        var state = VisualStreamFilter()
+        state.start(selection())
+        #expect(state.selectionForSample(displayTime: 0) == selection())
+        #expect(state.action(for: selection(windows: [43])) == .replace)
+
+        state = VisualStreamFilter()
+        state.start(selection())
+        let started = state.beginUpdate(nowNS: 1)
+        #expect(started)
+        state.commit(selection(windows: [43]), after: 10)
+        #expect(state.selectionForSample(displayTime: 0) == nil)
+        #expect(state.selectionForSample(displayTime: 41) == nil)
+        #expect(state.needsReplacement)
+        #expect(state.action(for: selection(windows: [43])) == .replace)
+    }
+
+    @Test func partialBrowserScanPreservesOnlyPreviouslyConfirmedVisibleMatches() {
+        let bundle = "company.thebrowser.dia"
+        let rect = CGRect(x: 10, y: 20, width: 400, height: 600)
+        func window(_ id: CGWindowID, _ pid: pid_t, x: CGFloat = 10) -> VisualWindowDescriptor {
+            VisualWindowDescriptor(
+                windowID: id, ownerPID: pid, bundleID: bundle, title: "Page",
+                bounds: CGRect(x: x, y: 20, width: 400, height: 600))
+        }
+        let first = VisualFilterPlanner.browserMatches(
+            windows: [window(21, 8), window(22, 8, x: 450)],
+            scan: .init(bounds: [8: [rect]]), prior: [:])
+        #expect(first == [21: 8])
+        let moved = [window(21, 8, x: 650), window(22, 8, x: 450)]
+        let timeout = AXLiteAdapter.BrowserWindowScan(incomplete: [8, 9])
+        let retained = VisualFilterPlanner.browserMatches(windows: moved, scan: timeout, prior: first)
+        #expect(retained == first)
+        #expect(VisualFilterPlanner.browserMatches(windows: [], scan: timeout, prior: first).isEmpty)
+        #expect(VisualFilterPlanner.browserMatches(windows: [window(21, 9)], scan: timeout, prior: first).isEmpty)
+        #expect(VisualFilterPlanner.browserMatches(windows: moved, scan: .init(), prior: first).isEmpty)
+        let local = VisualFilterPlanner.mask(
+            runningApps: [8: bundle], windows: moved, selfPID: 7, exclusions: CaptureExclusions(),
+            privateWindowBounds: [:], browserMatches: retained)
+        #expect(local.excludedWindows == [21])
+        #expect(!local.needsRefresh(previous: local, applied: selection(windows: [21]), display: 1, windows: moved))
+
+        // An exception owned by a blocked app would invert the exclusion.
+        let blocked = VisualFilterPlanner.mask(
+            runningApps: [8: bundle], windows: moved, selfPID: 7, exclusions: CaptureExclusions(bundles: [bundle]),
+            privateWindowBounds: [:], browserMatches: retained)
+        #expect(blocked.blockedPIDs == [7, 8])
+        #expect(blocked.excludedWindows.isEmpty)
+    }
+}
