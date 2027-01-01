@@ -121,7 +121,7 @@ public actor MeetingDetector: MeetingDetecting {
             }
             if HAL.knownIdle(id) { continue }
             guard let runningIn = try? HAL.read(id, kAudioProcessPropertyIsRunningInput, initial: UInt32(0)),
-                let pid = try? HAL.read(id, kAudioProcessPropertyPID, initial: pid_t(-1))
+                let pid = try? HAL.processID(id)
             else {
                 incomplete = true
                 continue

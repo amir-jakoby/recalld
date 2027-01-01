@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import os
 
@@ -62,6 +63,7 @@ final class VisualRefreshGate {
 struct VisualStreamFilter {
     enum Action { case keep, update, replace }
     private(set) var selection: VisualFilterSelection?
+    var requestedDisplay: CGDirectDisplayID?
     private(set) var updating = false
     private(set) var needsReplacement = false
     private var appliedAfter: UInt64?
@@ -81,6 +83,7 @@ struct VisualStreamFilter {
 
     mutating func start(_ next: VisualFilterSelection?) {
         selection = next
+        requestedDisplay = next?.display
         appliedAfter = nil
         updating = false
         needsReplacement = false
@@ -105,7 +108,9 @@ struct VisualStreamFilter {
     }
 
     mutating func selectionForSample(displayTime: UInt64) -> VisualFilterSelection? {
-        guard !updating, !needsReplacement, let selection else { return nil }
+        // The restart budget may delay a display change. The previous screen
+        // must not supply frames while we wait for the requested screen.
+        guard !updating, !needsReplacement, let selection, selection.display == requestedDisplay else { return nil }
         // On a fresh stream there is only one possible filter. A callback
         // timestamp can never substitute for display time across an update.
         if displayTime == 0 {

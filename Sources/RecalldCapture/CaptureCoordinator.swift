@@ -409,8 +409,13 @@ public actor CaptureCoordinator {
             return
         case .displayChanged:
             await callWindow.invalidateBlankWindowCache()
-            if active { await refreshVisual() }
-            return
+            guard active else { return }
+            if screens != nil {
+                await refreshVisual()
+                return
+            }
+        // A removed display may have ended its stream first. Recheck permissions,
+        // exclusions and pause conditions now instead of waiting for the next tick.
         case .powerChanged: break
         }
         do { try await evaluate() } catch { lastError = "lifecycle_failed" }
@@ -467,9 +472,8 @@ public actor CaptureCoordinator {
         }
         // Background indexing keeps draining queued OCR and audio while recording (or while
         // user-paused with indexWhilePaused), honoring sleep, lock, disk, thermal, and low-battery
-        // guards. During a live call, defer ALL heavy ML (both OCR and Whisper/diarization) and
-        // release model memory so video calls never compete for CPU, RAM, or ANE; indexing resumes
-        // automatically the moment the call ends.
+        // guards. During a live call, defer picture and neural indexing. Audio indexing
+        // follows the user's separate transcription preference.
         let onAC = conditions.batteryPercent == nil
         let meetingHealth = await audio.health
         if meetingHealth.meetingID == nil, callWindowPoller != nil {

@@ -99,6 +99,7 @@ Media is persisted first; text extraction runs asynchronously so capture never s
 
 1. **Persistent `SCStream`:**
    - Captures the **active display at native pixel dimensions** (default `0.5 fps`, adaptive ceiling `1.0 fps`, explicit `queueDepth = 3`).
+   - The filter cache tracks display ID, dimensions in points and backing scale. If the active display disappears from a native snapshot, capture waits for that display or a new active one. A display change can recover an ended stream after the normal privacy and power checks. It never selects an arbitrary monitor from the list.
    - Uses `SCStreamFrameInfo.status` (`.complete` vs `.idle`) and `.dirtyRects` to skip static frames with zero custom Metal diff shader in Phase 1.
    - Use `SCContentFilter(display:excludingApplications:exceptingWindows:)` for the active display. Block Recalld and user-excluded apps by process. Pass matching private or title-filtered windows only when their owner is outside that set. [Apple's exception rules](https://developer.apple.com/documentation/screencapturekit/sccontentfilter/init%28display%3Aexcludingapplications%3Aexceptingwindows%3A%29) toggle membership, so passing a blocked app’s window could make it visible again. Withhold samples while a new rule lacks a native mask or an exception has an ambiguous owner. Changes to unrelated apps do not require rebuilding the list of allowed processes.
    - A checked sample adoption and plane copy release the capture pool promptly. The live ring defaults to three independent pixel buffers. The indexer remembers frame IDs so the comparison cache does not pin additional full-size surfaces.
@@ -214,6 +215,7 @@ Schema v11 stores a single maintenance record containing file names, frame IDs a
   - Free-space guards: **< 20 GiB** stop growing media (evict aggressively); **< 5 GiB** pause visual capture and record a `capture_gaps` entry.
 
 ### Adaptive Power & Thermal Policy
+- An open recording or an external call defers screen OCR and neural indexing. The external check reads a native `pid_t` for each active Core Audio client, ignores Recalld and known system listeners, and requires a supported call window for output-only clients. It also applies when recording is paused and background indexing is enabled. This check schedules work. Only a successful meeting audio write activates the recording indicator.
 - **Keep capturing on battery:** Encoding costs ~1–5 ms/frame while `.accurate` OCR costs ~225–250 ms/frame. Never leave holes in history on battery > 10% — **keep capturing HEVC frames and defer/throttle async OCR** on battery or `.serious` thermals.
 - Pause capture only at **battery ≤ 10%**, **thermal `.critical`**, or **free disk < 5 GiB** (always recording a `capture_gaps` row).
 

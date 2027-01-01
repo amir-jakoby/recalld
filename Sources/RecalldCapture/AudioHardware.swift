@@ -8,8 +8,35 @@ enum AudioCaptureError: Error, Equatable {
     case alreadyRunning
 }
 
+/// Core Audio writes C values. An inferred Swift Optional can be one byte larger
+/// than its payload, even when the caller immediately unwraps it with try?.
+protocol HALPropertyValue {}
+extension Int32: HALPropertyValue {}
+extension UInt32: HALPropertyValue {}
+extension Float64: HALPropertyValue {}
+extension AudioStreamBasicDescription: HALPropertyValue {}
+
+protocol AudioProcessReading {
+    static func read<T: HALPropertyValue & BitwiseCopyable>(
+        _ object: AudioObjectID, _ selector: AudioObjectPropertySelector, initial: T
+    ) throws -> T
+    static func bundleID(_ object: AudioObjectID) throws -> String
+}
+
+extension AudioProcessReading {
+    static func processID(_ id: AudioObjectID) throws -> pid_t {
+        try read(id, kAudioProcessPropertyPID, initial: pid_t(-1))
+    }
+
+    /// A stopped client cannot have active input or output. If the query races a process
+    /// transition or is unsupported, fall through to the original per-stream checks.
+    static func knownIdle(_ id: AudioObjectID) -> Bool {
+        (try? read(id, kAudioProcessPropertyIsRunning, initial: UInt32(0))) == 0
+    }
+}
+
 /// HAL property access is never called from the real-time thread.
-enum HAL {
+enum HAL: AudioProcessReading {
     static let system = AudioObjectID(kAudioObjectSystemObject)
 
     static func check(_ status: OSStatus) throws {
@@ -23,7 +50,7 @@ enum HAL {
             mElement: kAudioObjectPropertyElementMain)
     }
 
-    static func read<T: BitwiseCopyable>(
+    static func read<T: HALPropertyValue & BitwiseCopyable>(
         _ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
         initial: T
     ) throws -> T {
@@ -45,12 +72,6 @@ enum HAL {
             try check(AudioObjectGetPropertyData(system, &address, 0, nil, &size, buffer.baseAddress!))
             initialized = Int(size) / MemoryLayout<AudioObjectID>.stride
         }
-    }
-
-    /// A stopped client cannot have active input or output. If the query races a process
-    /// transition or is unsupported, fall through to the original per-stream checks.
-    static func knownIdle(_ id: AudioObjectID) -> Bool {
-        (try? read(id, kAudioProcessPropertyIsRunning, initial: UInt32(0))) == 0
     }
 
     static func bundleID(_ object: AudioObjectID) throws -> String {

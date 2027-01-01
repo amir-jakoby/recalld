@@ -87,6 +87,37 @@ public enum VisualFilterMode: Sendable, Equatable {
 /// Pure, deterministic planning for `SCContentFilter` and `SCShareableContent` throttling.
 /// Keeps background helper PID churn from ever triggering `SCStream` tear-down storms.
 public enum VisualFilterPlanner: Sendable {
+    /// A display can keep its ID through a resolution or Retina scale change.
+    struct DisplayLayout: Equatable {
+        let id: CGDirectDisplayID
+        let points: CGSize
+        let scale: CGFloat
+
+        /// A hot-plug snapshot can temporarily lack the active display. Capturing
+        /// the first item in the list would silently switch to a different screen.
+        func target<D>(in displays: [D], idOf: (D) -> CGDirectDisplayID) throws -> D {
+            guard let active = displays.first(where: { idOf($0) == id }) else { throw VisualCaptureError.noDisplay }
+            return active
+        }
+    }
+
+    struct DisplayCache {
+        private var layout: DisplayLayout?
+        private var recheck = false
+
+        func canReuse(_ next: DisplayLayout) -> Bool { layout == next && !recheck }
+
+        mutating func record(_ next: DisplayLayout, applied: VisualFilterSelection) {
+            // AppKit can change one refresh before ScreenCaptureKit. Recheck once
+            // without polling forever for a fractional or virtual display.
+            let pixels = CGSize(
+                width: (next.points.width * next.scale).rounded(),
+                height: (next.points.height * next.scale).rounded())
+            recheck = layout != next && (pixels != applied.pixels || next.scale != applied.scale)
+            layout = next
+        }
+    }
+
     public static func blockedPIDs(
         runningApps: [pid_t: String], selfPID: pid_t, exclusions: CaptureExclusions
     ) -> Set<pid_t> {
@@ -326,6 +357,7 @@ public final class VisualCaptureAdapter: VisualCapturing {
     private var bundleByPID: [pid_t: String] = [:]
     private var pendingWindows: Set<CGWindowID> = []
     private var previousLocalMask: VisualFilterPlanner.Mask?
+    private var displayCache = VisualFilterPlanner.DisplayCache()
     private var unresolvedOwner = false
     private var watchdog = StreamRestartWatchdog()
     private var refreshGate = VisualRefreshGate()
@@ -409,7 +441,14 @@ public final class VisualCaptureAdapter: VisualCapturing {
     private func refreshOnce() async throws {
         let refreshGeneration = generation
         defer { counts.tick() }
-        let active = NSScreen.main?.cgDirectDisplayID ?? CGMainDisplayID()
+        let main = NSScreen.main
+        let mainID = main?.cgDirectDisplayID
+        let active = mainID ?? CGMainDisplayID()
+        filterState.requestedDisplay = active
+        let matchedScreen = mainID == nil ? NSScreen.screens.first(where: { $0.cgDirectDisplayID == active }) : main
+        guard let screen = matchedScreen else { throw VisualCaptureError.noDisplay }
+        let layout = VisualFilterPlanner.DisplayLayout(
+            id: active, points: screen.frame.size, scale: screen.backingScaleFactor)
         let bundles = runningBundleMap()
         bundleByPID = bundles
         let selfPID = getpid()
@@ -443,7 +482,7 @@ public final class VisualCaptureAdapter: VisualCapturing {
             exclusions: exclusions, privateWindowBounds: [:], browserMatches: matched)
         if localMask != previousLocalMask || pendingWindows != localMask.excludedWindows { visionStream = UUID() }
         pendingWindows = localMask.excludedWindows
-        if current != nil, !unresolvedOwner, !filterState.needsReplacement,
+        if current != nil, !unresolvedOwner, !filterState.needsReplacement, displayCache.canReuse(layout),
             !localMask.needsRefresh(
                 previous: previousLocalMask, applied: filterState.selection, display: active, windows: localWindows)
         {
@@ -456,8 +495,7 @@ public final class VisualCaptureAdapter: VisualCapturing {
         shareableContentQueries += 1
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard sink != nil, generation == refreshGeneration else { return }
-        guard let display = content.displays.first(where: { $0.displayID == active }) ?? content.displays.first
-        else { throw VisualCaptureError.noDisplay }
+        let display = try layout.target(in: content.displays) { $0.displayID }
         // Some window owners are absent from the application list during launch.
         var apps = Dictionary(content.applications.map { ($0.processID, $0) }, uniquingKeysWith: { first, _ in first })
         for window in content.windows {
@@ -505,6 +543,7 @@ public final class VisualCaptureAdapter: VisualCapturing {
         let action = filterState.action(for: next)
         guard action != .keep else {
             previousLocalMask = localMask
+            displayCache.record(layout, applied: next)
             return
         }
         if let selected = filterState.selection {
@@ -523,6 +562,7 @@ public final class VisualCaptureAdapter: VisualCapturing {
                 filterState.commit(next, after: boundary)
                 output?.filterBoundary.store(boundary, ordering: .releasing)
                 previousLocalMask = localMask
+                displayCache.record(layout, applied: next)
                 counts.updates += 1
                 return
             } catch {
@@ -560,6 +600,7 @@ public final class VisualCaptureAdapter: VisualCapturing {
         guard current === stream, generation == token, sink != nil else { return }
         filterState.start(next)
         previousLocalMask = localMask
+        displayCache.record(layout, applied: next)
         pump = Task { [weak self] in
             for await sample in frames.stream {
                 guard let self, self.generation == token, !Task.isCancelled else { return }
@@ -638,6 +679,7 @@ public final class VisualCaptureAdapter: VisualCapturing {
         pump = nil
         filterState.start(nil)
         previousLocalMask = nil
+        displayCache = VisualFilterPlanner.DisplayCache()
         let stream = current
         let delegate = output
         output = nil

@@ -75,6 +75,37 @@ struct PowerAndRecoveryTests {
         #expect(try test.count("SELECT count(*) FROM capture_gaps WHERE ended_at_ms < started_at_ms") == 0)
     }
 
+    @Test func displayReconnectRecoversOnlyTheMissingStreamAndRespectsAccess() async throws {
+        let test = try ReplaySession()
+        let capture = test.coordinator
+        try await capture.start()
+        try await eventually { await test.system.active }
+        let systemStarts = await test.system.starts
+        let detectorStarts = await test.meetings.starts
+        test.clock.state.withLock { $0.screenAccess = false }
+        await test.screens.stop()
+        try await eventually {
+            try test.count(
+                "SELECT count(*) FROM capture_gaps WHERE reason='screen_unavailable' AND ended_at_ms IS NULL") == 1
+        }
+        await capture.handle(.displayChanged)
+        #expect(await test.screens.starts == 1)
+        test.clock.state.withLock { $0.screenAccess = true }
+        test.clock.advance(200)
+        await capture.handle(.displayChanged)
+        await capture.handle(.displayChanged)
+        #expect(await test.screens.starts == 2)
+        #expect(await test.system.starts == systemStarts)
+        #expect(await test.meetings.starts == detectorStarts)
+        #expect(
+            try test.count(
+                "SELECT count(*) FROM capture_gaps WHERE reason='screen_unavailable' AND ended_at_ms IS NULL") == 0)
+        try await capture.pause()
+        await capture.handle(.displayChanged)
+        #expect(await test.screens.active == false)
+        try await capture.stop()
+    }
+
     @Test func criticalConditionsStopSourcesEvenIfGapWriteFails() async throws {
         let test = try ReplaySession()
         let capture = test.coordinator
