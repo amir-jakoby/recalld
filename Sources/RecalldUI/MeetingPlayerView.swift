@@ -28,7 +28,10 @@ public struct TranscriptLayout {
     private let meetingStartMS: Int64
 
     /// `width` is the text width.
-    public init(_ chunks: [TranscriptChunk], meetingStartMS: Int64? = nil, width: CGFloat = 340) {
+    public init(
+        _ chunks: [TranscriptChunk], meetingStartMS: Int64? = nil, width: CGFloat = 340,
+        previews: [Int64: ZoomSpeakerPreview] = [:]
+    ) {
         self.chunks = chunks
         self.meetingStartMS = meetingStartMS ?? chunks.first?.startMS ?? 0
         let out = NSMutableAttributedString()
@@ -59,14 +62,14 @@ public struct TranscriptLayout {
             body.headIndent = Self.sideInset
             body.tailIndent = -Self.sideInset
 
-            let speakerLabel = chunk.channelBadge
+            let speakerLabel = Self.heading(for: chunk, preview: previews[chunk.id])
             let elapsedMS = max(0, chunk.startMS - self.meetingStartMS)
             let timeText = meetingStartMS != nil ? HUDTheme.duration(elapsedMS) : HUDTheme.time(chunk.startMS)
 
             let isRemote = chunk.channel == "system"
             let isUnnamedRemote =
                 isRemote
-                && (speakerLabel.hasPrefix("Speaker ") || speakerLabel == "System" || speakerLabel == "remote")
+                && SpeakerIdentitySanitizer.isGenericSpeakerLabel(chunk.speaker)
             var speakerAttrs: [NSAttributedString.Key: Any] = [
                 .font: HUDTheme.font(11.5, .medium),
                 .foregroundColor: chunk.channel == "mic" ? HUDTheme.primaryText : HUDTheme.secondaryText,
@@ -122,6 +125,12 @@ public struct TranscriptLayout {
     public func chunkID(at chunk: Int) -> Int64? {
         guard chunks.indices.contains(chunk) else { return nil }
         return chunks[chunk].id
+    }
+
+    static func heading(for chunk: TranscriptChunk, preview: ZoomSpeakerPreview?) -> String {
+        guard let preview, chunk.channel == "system", SpeakerIdentitySanitizer.isGenericSpeakerLabel(chunk.speaker)
+        else { return chunk.channelBadge }
+        return "\(preview.caption) · \(chunk.channelBadge)"
     }
 
     /// Returns the renameable remote speaker label for `chunk`, or nil for the user's own mic track.
@@ -653,7 +662,12 @@ final class MeetingBarView: NSView {
     func show(_ meeting: MeetingDetail?) {
         self.meeting = meeting
         lanes.meeting = meeting
-        guard let meeting else { return }
+        metaLabel.toolTip = nil
+        guard let meeting else {
+            titleLabel.stringValue = ""
+            metaLabel.stringValue = ""
+            return
+        }
         let cleanTitle = meeting.title.trimmingCharacters(in: .whitespacesAndNewlines)
         titleLabel.stringValue = cleanTitle.isEmpty ? "Recorded Call" : HUDTheme.isolate(cleanTitle)
 
@@ -673,6 +687,15 @@ final class MeetingBarView: NSView {
         if !meeting.participants.isEmpty {
             let total = meeting.participants.count + 1
             parts.append("\(total) people")
+            if lower == "us.zoom.xos" {
+                let people = meeting.participants.filter { SpeakerIdentitySanitizer.classify($0) == .human }
+                if !people.isEmpty {
+                    let list = people.prefix(6).map { HUDTheme.isolate($0) }.joined(separator: ", ")
+                    let extra = people.count > 6 ? " + \(people.count - 6) more" : ""
+                    parts.append("You, \(list)\(extra)")
+                    metaLabel.toolTip = "Seen in Zoom · You, \(list)\(extra)"
+                }
+            }
         }
         metaLabel.stringValue = parts.joined(separator: " · ")
         visualSourceChips.isHidden = meeting.callWindowMoments.isEmpty
@@ -809,6 +832,7 @@ public final class MeetingPlayerView: NSView {
     private var meeting: MeetingDetail?
     private var transcribing = false
     private var shownChunk: Int?
+    private var previews: [Int64: ZoomSpeakerPreview] = [:]
     private var measured: CGFloat = 0
 
     public override init(frame: NSRect) {
@@ -953,13 +977,32 @@ public final class MeetingPlayerView: NSView {
     private func layoutTranscript() {
         measured = textWidth
         guard let meeting, !meeting.chunks.isEmpty else { return }
-        transcript = TranscriptLayout(meeting.chunks, meetingStartMS: meeting.startMS, width: textWidth)
+        transcript = TranscriptLayout(
+            meeting.chunks, meetingStartMS: meeting.startMS, width: textWidth, previews: previews)
         storage.setAttributedString(transcript.text)
         text.transcript = transcript
     }
 
+    private func describeTurn(_ turn: TranscriptChunk, startMS: Int64) {
+        let time = HUDTheme.duration(max(0, turn.startMS - startMS))
+        let heading = TranscriptLayout.heading(for: turn, preview: previews[turn.id])
+        text.setAccessibilityHelp("Highlighted turn at \(time), \(heading)")
+    }
+
+    func setSpeakerPreviews(_ updated: [Int64: ZoomSpeakerPreview], activeWord: WordRef?) {
+        guard updated != previews, let meeting else { return }
+        previews = updated
+        // Refresh only header text. Keep the user's scroll, popover, seek and playback state.
+        layoutTranscript()
+        text.word = activeWord.flatMap(transcript.range(of:))
+        if let shownChunk, meeting.chunks.indices.contains(shownChunk) {
+            describeTurn(meeting.chunks[shownChunk], startMS: meeting.startMS)
+        }
+    }
+
     public func show(_ meeting: MeetingDetail?, transcribing: Bool = false) {
         renamePopover?.close()
+        previews = [:]
         self.meeting = meeting
         self.transcribing = transcribing
         shownChunk = nil
@@ -1023,9 +1066,7 @@ public final class MeetingPlayerView: NSView {
             text.setAccessibilityHelp(nil)
             return
         }
-        let turn = meeting.chunks[chunk]
-        let time = HUDTheme.duration(max(0, turn.startMS - meeting.startMS))
-        text.setAccessibilityHelp("Highlighted turn at \(time), \(turn.channelBadge)")
+        describeTurn(meeting.chunks[chunk], startMS: meeting.startMS)
         layoutSubtreeIfNeeded()
         if let card = text.card(chunk) { text.scrollToVisible(card.insetBy(dx: 0, dy: -16)) }
     }

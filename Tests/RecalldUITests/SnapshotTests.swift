@@ -18,6 +18,62 @@ struct SnapshotTests {
     nonisolated static let liveDirectory = ProcessInfo.processInfo.environment["RECALLD_LIVE_SNAPSHOT"]
 
     @Test(.enabled(if: directory != nil))
+    func renderZoomNames() throws {
+        let folder = URL(filePath: try #require(Self.directory), directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let start: Int64 = 1_700_000_000_000
+        let turns = [
+            ("Speaker 1", "en", "Can we send the new build to the design team today?"),
+            ("me", "en", "Yes. I’ll send it over after lunch."),
+            ("Speaker 1", "he", "אבדוק שהחיפוש עובד גם בעברית וגם באנגלית."),
+            ("Speaker 2", "en", "Let’s include the new keyboard shortcuts in the release notes."),
+            ("Speaker 1", "en", "Could we add a short example too?"),
+        ]
+        let chunks = turns.enumerated().map { i, row in
+            let time = start + Int64(i) * 9000
+            return TranscriptChunk(
+                id: Int64(i + 1), audioSegmentID: nil, startMS: time, endMS: time + 8500,
+                channel: row.0 == "me" ? "mic" : "system", speaker: row.0, language: row.1, text: row.2)
+        }
+        let call = MeetingDetail(
+            id: 1, title: "Design review", startMS: start, endMS: start + 45000,
+            sourceBundleID: "us.zoom.xos", chunks: chunks, participants: ["Ari Ellis", "Lee Avery"],
+            transcriptRevision: 1)
+        let hints = [
+            SpeakerHint(observedAtMS: start + 3000, speakerName: "Lee Avery", source: ZoomSpeakerCues.source),
+            SpeakerHint(observedAtMS: start + 21500, speakerName: "Ari Ellis", source: ZoomSpeakerCues.source),
+        ]
+        let previews = ZoomSpeakerPreview.resolve(
+            chunks: chunks, names: call.participants, hints: hints, complete: false)
+        for dark in [false, true] {
+            let bounds = NSRect(x: 0, y: 0, width: 804, height: 452)
+            let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+            window.appearance = HUDTheme.appearance(dark: dark, highContrast: false)
+            let card = NSBox(frame: bounds)
+            card.boxType = .custom
+            card.titlePosition = .noTitle
+            card.borderWidth = 0
+            card.fillColor = HUDTheme.pane
+            window.contentView = card
+            let h = MeetingBarView.preferredHeight
+            let header = MeetingBarView(frame: NSRect(x: 0, y: bounds.height - h, width: bounds.width, height: h))
+            let player = MeetingPlayerView(frame: NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height - h))
+            card.addSubview(header)
+            card.addSubview(player)
+            header.show(call)
+            header.setLayoutMode(.transcript)
+            header.update(positionMS: start, playing: false, rate: 1, hasAudio: true)
+            player.show(call)
+            player.setSpeakerPreviews(previews, activeWord: nil)
+            card.layoutSubtreeIfNeeded()
+            let image = try #require(card.bitmapImageRepForCachingDisplay(in: card.bounds))
+            card.cacheDisplay(in: card.bounds, to: image)
+            let png = try #require(image.representation(using: .png, properties: [:]))
+            try png.write(to: folder.appending(path: dark ? "zoom-speakers.png" : "zoom-speakers-light.png"))
+        }
+    }
+
+    @Test(.enabled(if: directory != nil))
     func renderCallIndicator() throws {
         let folder = URL(filePath: try #require(Self.directory), directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

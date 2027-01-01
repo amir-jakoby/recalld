@@ -1,5 +1,21 @@
 # Checking a speaker from Zoom
 
+## Names when you open a meeting
+
+The header lists people observed in Zoom, with you counted once. Invitations are available in speaker review. A person can attend without speaking.
+
+Opening a finished Zoom meeting starts a short local check if the transcript still has unnamed remote speakers. The player opens immediately. The check combines saved Zoom accessibility signals and printed names inside a green active-speaker border. It accepts only an exact, unambiguous name from the in-call roster and keeps the original recording and speaker labels intact.
+
+- **Zoom highlighted Lee Avery** means Zoom highlighted that person during this segment. Someone else may have spoken during the same segment.
+- **Likely Lee Avery** is an inference for an unobserved turn. It requires a complete check, two or more matching turns at least five seconds apart, evidence on at least half of the numbered speaker's turns, and no conflicting or overlapping attribution. A name already assigned elsewhere cannot be inferred for another speaker.
+- **Speaker 1** on its own means there is no safe name to display. A numbered label can cover different voices.
+
+Only observations at least 750 milliseconds inside a remote turn support a name. A conflicting name near the boundary can still block a guess. A partial check never projects a name across a label. The player keeps these headings in memory. They never edit a transcript, change a voice profile, assign a task, or enter a copied transcript, export or automated recap. Click a heading to listen and confirm a correction. With multiple observed people or a provisional highlight, corrections start on **This segment** with voice learning off.
+
+The check waits for navigation to settle for 275 milliseconds. It prioritizes the selected moment and checks up to 24 saved Zoom stills. On longer calls it favors distinct unnamed turns with existing text near the middle of the turn. It stops requesting image work after 1.5 seconds and tries at most four small nameplate crops. Closing the HUD, switching meetings or refreshing the transcript cancels the work. There is no periodic scan during playback.
+
+## Checking one segment
+
 When you select a speaker, Recalld checks the saved frames closest to that turn first. **This segment** plays the turn you selected. If Zoom highlighted different people during that turn, the panel shows a warning and withholds a name. **All with label** uses a representative sample and evidence from the full label. A name shown for one turn never changes the whole label on its own.
 
 Open a finished meeting and select a numbered speaker. When the saved Zoom window shows a green active-speaker border, Recalld checks the printed name in the bottom-left corner. The suggestion requires an exact match to a person observed in the call. Tile order can change, so the name and border must appear together in the same window at the same time. Recalld does no face recognition.

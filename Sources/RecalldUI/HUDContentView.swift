@@ -1655,6 +1655,9 @@ final class HUDContentView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             player.show(model.meeting, transcribing: isTranscribing)
             needsLayout = true
         }
+        if !change.isDisjoint(with: [.meeting, .speakerPreviews]) {
+            player.setSpeakerPreviews(model.speakerPreviews, activeWord: model.activeWord)
+        }
         if change.contains(.layout) {
             meetingBar.setLayoutMode(model.layoutMode)
             meetingBar.setVisualSource(model.meetingVisualSource)

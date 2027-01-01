@@ -71,7 +71,8 @@ public struct HUDChange: OptionSet, Sendable {
     public static let skim = HUDChange(rawValue: 1 << 12)
     public static let layout = HUDChange(rawValue: 1 << 13)
     public static let timePanel = HUDChange(rawValue: 1 << 14)
-    public static let all = HUDChange(rawValue: (1 << 15) - 1)
+    static let speakerPreviews = HUDChange(rawValue: 1 << 15)
+    public static let all = HUDChange(rawValue: (1 << 16) - 1)
 }
 
 /// What the pointer hovers over on the timeline. It describes the moment a click would open.
@@ -169,7 +170,11 @@ public final class HUDViewModel {
     /// Seconds of history the strip should show. Set by "Jump to Surrounding Timeline".
     public private(set) var timelineSpan: Double?
 
-    public private(set) var meeting: MeetingDetail?
+    public private(set) var meeting: MeetingDetail? {
+        didSet { loadSpeakerPreviews() }
+    }
+    private(set) var speakerPreviews: [Int64: ZoomSpeakerPreview] = [:]
+    private var speakerPreviewTask: Task<Void, Never>?
     public private(set) var playback: MeetingPlaybackController?
     public private(set) var isScreenPlaying = false
     public private(set) var screenPlaybackRate: Float = 1.0
@@ -1990,6 +1995,26 @@ public final class HUDViewModel {
 
     // MARK: Meetings
 
+    private func loadSpeakerPreviews() {
+        speakerPreviewTask?.cancel()
+        speakerPreviewTask = nil
+        speakerPreviews = [:]
+        guard let meeting, ZoomSpeakerPreview.eligible(meeting) else { return }
+        speakerPreviewTask = Task(priority: .utility) { [weak self, data] in
+            // Arrowing through the rail should never start a series of image scans.
+            do { try await Task.sleep(for: .milliseconds(275)) } catch { return }
+            guard let time = self?.playheadMS else { return }
+            let previews = await data.speakerPreviews(for: meeting, near: time)
+            guard !Task.isCancelled, let self, self.meeting?.id == meeting.id,
+                self.meeting?.transcriptRevision == meeting.transcriptRevision
+            else { return }
+            self.speakerPreviewTask = nil
+            guard !previews.isEmpty else { return }
+            self.speakerPreviews = previews
+            self.notify(.speakerPreviews)
+        }
+    }
+
     private func openMeeting(_ id: Int64, chunkID: Int64?, timeMS: Int64, autoPlay: Bool = false) {
         if meeting?.id == id, playback != nil {
             focus(chunkID: chunkID, fallbackTimeMS: timeMS)
@@ -2277,7 +2302,11 @@ public final class HUDViewModel {
             if playheadMS >= chunk.startMS && playheadMS < chunk.endMS { return playheadMS }
             return chunk.startMS + (chunk.endMS - chunk.startMS) / 2
         }
-        return await data.speakerSuggestions(forMeeting: meeting.id, label: label, near: instant)
+        let sheet = await data.speakerSuggestions(forMeeting: meeting.id, label: label, near: instant)
+        guard !Task.isCancelled, self.meeting?.id == meeting.id,
+            self.meeting?.transcriptRevision == meeting.transcriptRevision
+        else { return SpeakerSuggestionSheet(selectedLabel: label) }
+        return sheet.reviewing(speakerPreviews, in: meeting)
     }
 
     /// Jumps to a representative utterance for an unnamed speaker and starts local playback so

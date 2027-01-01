@@ -42,6 +42,7 @@ public protocol HUDDataSource: Sendable {
     func companionBackgroundMoment(at timeMS: Int64, maxAgeMS: Int64) async throws -> Moment?
     func timeline(_ range: ClosedRange<Int64>) async throws -> TimelineData
     func meeting(id: Int64) async throws -> MeetingDetail?
+    func speakerPreviews(for meeting: MeetingDetail, near timeMS: Int64?) async -> [Int64: ZoomSpeakerPreview]
     func thumbnail(frameID: Int64) async -> CGImage?
     func adjacentSync(chunkID: Int64, syncIndex: Int, forward: Bool) async -> SyncRef?
     func knownSpeakers(forMeeting meetingID: Int64?) async -> [String]
@@ -77,6 +78,7 @@ public extension HUDDataSource {
     func rangeSummary(_ range: ClosedRange<Int64>) async throws -> TimeRangeSummary { TimeRangeSummary() }
     func companionBackgroundMoment(at timeMS: Int64, maxAgeMS: Int64) async throws -> Moment? { nil }
     func knownSpeakers(forMeeting meetingID: Int64?) async -> [String] { [] }
+    func speakerPreviews(for meeting: MeetingDetail, near timeMS: Int64?) async -> [Int64: ZoomSpeakerPreview] { [:] }
     func speakerSuggestions(forMeeting meetingID: Int64, label: String) async -> SpeakerSuggestionSheet {
         SpeakerSuggestionSheet(selectedLabel: label)
     }
@@ -948,7 +950,7 @@ public struct HUDArchive: HUDDataSource {
                 languageMode: MeetingLanguageMode(rawValue: row["language_mode"]) ?? .auto,
                 sourceBundleID: row["source_bundle_id"] ?? "", tracks: tracks, chunks: chunks,
                 participants: participants, visualMoments: moments, callWindowMoments: callWindowMoments,
-                brief: brief)
+                brief: brief, transcriptRevision: row["transcript_revision"] ?? 0)
         }
     }
 

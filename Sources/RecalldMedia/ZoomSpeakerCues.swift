@@ -12,6 +12,12 @@ public enum ZoomSpeakerCues {
         let id: Int64
         let time: Int64
         let relative: String
+        var indexed = false
+    }
+
+    struct SamplePlan: Sendable {
+        let frames: [FrameRef]
+        let omittedEvidence: Bool
     }
 
     public struct Review: Sendable {
@@ -105,14 +111,16 @@ public enum ZoomSpeakerCues {
 
     static func samples(
         _ db: Database, meeting: Meeting, meetingID: Int64, label: String?, near timeMS: Int64? = nil,
-        focus: Focus? = nil
-    ) throws -> [FrameRef] {
+        focus: Focus? = nil, preview: Bool = false
+    ) throws -> SamplePlan {
         // Time bounds and the partial call-window index keep this independent of archive age.
         // The app writes background stills for two purposes. Require both provenance records.
         let rows = try Row.fetchAll(
             db,
             sql: """
-                SELECT f.id,f.captured_at_ms,m.file_rel_path
+                SELECT f.id,f.captured_at_ms,m.file_rel_path,
+                    CASE WHEN ? THEN EXISTS(SELECT 1 FROM text_observations o
+                        WHERE o.id=4*f.id AND o.text_content_id IS NOT NULL) ELSE 0 END AS has_vision
                 FROM frames f INDEXED BY idx_frames_call_window_time
                 JOIN background_captures b ON b.frame_id=f.id
                 JOIN segments s ON s.id=f.segment_id JOIN apps a ON a.id=s.app_id
@@ -128,13 +136,59 @@ public enum ZoomSpeakerCues {
                           AND c.is_final=1 AND (? IS NULL OR c.speaker_label=?)
                           AND c.started_at_ms <= f.captured_at_ms AND c.ended_at_ms > f.captured_at_ms)
                 ORDER BY f.captured_at_ms ASC,f.id ASC LIMIT 1800
-                """, arguments: [meeting.start, meeting.end, meetingID, label, label])
+                """, arguments: [preview, meeting.start, meeting.end, meetingID, label, label])
         let frames = rows.map { row in
-            FrameRef(id: row["id"], time: row["captured_at_ms"], relative: row["file_rel_path"])
+            FrameRef(
+                id: row["id"], time: row["captured_at_ms"], relative: row["file_rel_path"], indexed: row["has_vision"])
         }
-        return select(
+        if preview {
+            let candidates = try frames.count > 24 ? previewFrames(db, meetingID: meetingID, frames: frames) : frames
+            // Give a deep link or clicked moment the first decode, then spread
+            // the remaining work over the call. No extra scan while playing.
+            var selected = select(candidates, near: timeMS, limit: 24)
+            if let timeMS, timeMS >= 0,
+                let closest = selected.indices.min(by: {
+                    abs(selected[$0].time - timeMS) < abs(selected[$1].time - timeMS)
+                })
+            {
+                selected.swapAt(0, closest)
+            }
+            return SamplePlan(frames: selected, omittedEvidence: selected.count < frames.count)
+        }
+        let selected = select(
             frames, near: label == nil ? nil : timeMS, limit: label == nil ? 48 : 12,
             interval: focus?.interval)
+        return SamplePlan(frames: selected, omittedEvidence: false)
+    }
+
+    /// On a long call, spend each decode on a different unnamed turn. Prefer an indexed
+    /// frame near its midpoint. Skipping even one eligible still disables label inference.
+    private static func previewFrames(_ db: Database, meetingID: Int64, frames: [FrameRef]) throws -> [FrameRef] {
+        let turns = try Row.fetchCursor(
+            db,
+            sql: """
+                SELECT started_at_ms,ended_at_ms,speaker_label FROM transcript_chunks
+                WHERE meeting_id=? AND channel='system' AND is_final=1
+                ORDER BY started_at_ms,id LIMIT 4096
+                """, arguments: [meetingID])
+        var index = 0
+        var selected: [FrameRef] = []
+        while index < frames.count, let turn = try turns.next() {
+            let start: Int64 = turn["started_at_ms"], end: Int64 = turn["ended_at_ms"]
+            guard start >= 0, end > start, end - start >= 1500,
+                SpeakerIdentitySanitizer.isGenericSpeakerLabel(turn["speaker_label"])
+            else { continue }
+            let midpoint = start + (end - start) / 2
+            while index < frames.count && frames[index].time < start + 750 { index += 1 }
+            let first = index
+            while index < frames.count && frames[index].time <= end - 750 { index += 1 }
+            let best = frames[first..<index].min {
+                if $0.indexed != $1.indexed { return $0.indexed }
+                return abs($0.time - midpoint) < abs($1.time - midpoint)
+            }
+            if let best { selected.append(best) }
+        }
+        return selected
     }
 
     /// Inspect both sides of the clicked instant first. Use the rest of the existing budget
@@ -212,29 +266,60 @@ public enum ZoomSpeakerCues {
             budget: nil, now: { ContinuousClock.now }, readCrop: nil)
     }
 
+    /// Local display evidence only. A preview never enters attribution, export or voice learning.
+    /// Recheck eligibility and the roster after image reads, even if there were no saved stills.
+    package static func preview(
+        store: DatabaseStore, meetingID: Int64, revision: Int64, near timeMS: Int64? = nil
+    ) async throws -> (names: [String], hints: [SpeakerHint], complete: Bool)? {
+        let visual = try await review(
+            store: store, meetingID: meetingID, revision: revision, scope: Scope(), label: nil, near: timeMS,
+            budget: .milliseconds(1500), now: { ContinuousClock.now }, readCrop: nil, preview: true)
+        try Task.checkCancellation()
+        return try await store.pool.read { db in
+            guard let meeting = try meeting(db, id: meetingID, revision: revision, scope: Scope()) else { return nil }
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT observed_at_ms,speaker_name FROM meeting_speaker_hints
+                    WHERE meeting_id=? AND source='zoom_ax' AND observed_at_ms>=? AND observed_at_ms<?
+                    ORDER BY observed_at_ms LIMIT 16385
+                    """, arguments: [meetingID, meeting.start, meeting.end])
+            guard rows.count <= 16384 else { return nil }
+            let hints = rows.map {
+                SpeakerHint(observedAtMS: $0["observed_at_ms"], speakerName: $0["speaker_name"], source: "zoom_ax")
+            }
+            return (meeting.names, hints + visual.hints, visual.scanComplete)
+        }
+    }
+
     static func review(
         store: DatabaseStore, meetingID: Int64, revision: Int64?,
         scope: Scope, label: String?, near timeMS: Int64?,
         budget: Duration?,
         now: @Sendable () -> ContinuousClock.Instant,
-        readCrop: (@Sendable (CGImage, ContinuousClock.Instant) async -> FocusedBadgeReader.Outcome)?
+        readCrop: (@Sendable (CGImage, ContinuousClock.Instant) async -> FocusedBadgeReader.Outcome)?,
+        preview: Bool = false
     ) async throws -> Review {
         guard scope.apps == nil else { throw ArchiveError.denied }
-        let pair = try await store.pool.read { db -> (Meeting, [FrameRef], Focus?)? in
+        let pair = try await store.pool.read { db -> (Meeting, SamplePlan, Focus?)? in
             guard let m = try meeting(db, id: meetingID, revision: revision, scope: scope) else { return nil }
             let focus = try Focus.find(db, meetingID: meetingID, label: label, near: timeMS)
             return (
-                m, try samples(db, meeting: m, meetingID: meetingID, label: label, near: timeMS, focus: focus), focus
+                m,
+                try samples(
+                    db, meeting: m, meetingID: meetingID, label: label, near: timeMS, focus: focus, preview: preview),
+                focus
             )
         }
-        guard let (meetingInfo, frames, focus) = pair, !frames.isEmpty else {
+        guard let (meetingInfo, plan, focus) = pair else {
             return Review(hints: [], incompleteTurnID: nil, scanComplete: false, framesPlanned: 0, framesExamined: 0)
         }
+        let frames = plan.frames
         let deadline = now().advanced(by: budget ?? (label == nil ? .seconds(8) : .milliseconds(1100)))
         let reader = StillStore()
         // Only HUD popovers compete for the one interactive Vision slot. A whole-call
         // review owns one serial reader, so neither scan can starve the other.
-        let badgeReader = label == nil ? FocusedBadgeReader() : .shared
+        let badgeReader: FocusedBadgeReader = preview ? .preview : (label == nil ? FocusedBadgeReader() : .shared)
         let processingIndices = label == nil ? spreadOrder(frames.count) : Array(frames.indices)
         var found = [(index: Int, hint: SpeakerHint)]()
         var retries = 0
@@ -272,7 +357,7 @@ public enum ZoomSpeakerCues {
                 return ZoomTile.name(in: row["body"], lines: lines, badge: badge, roster: meetingInfo.names)
             }) {
                 match = existing
-            } else if label == nil || (missing.contains(frame.id) && retries < 3),
+            } else if preview ? retries < 4 : (label == nil || (missing.contains(frame.id) && retries < 3)),
                 let crop = image.cropping(to: badge.toPixels(image))
             {
                 if now() >= deadline {
@@ -303,6 +388,9 @@ public enum ZoomSpeakerCues {
                 }
                 if timedOut { break }
             }
+            // A partial preview may still describe a particular highlight, but must
+            // never extrapolate it across a label with unreadable nameplates.
+            if preview && match == nil { continue }
             framesExamined += 1
             if let match {
                 missing.remove(frame.id)
@@ -316,7 +404,8 @@ public enum ZoomSpeakerCues {
         guard meetingInfo == current else { throw ArchiveError.revisionChanged }
         let orderedHints = label == nil ? found.sorted { $0.index < $1.index }.map(\.hint) : found.map(\.hint)
         let incomplete = meetingInfo.names.count > 1 && !missing.isEmpty
-        let scanComplete = !timedOut && !frames.isEmpty && framesExamined == frames.count
+        let scanComplete =
+            !plan.omittedEvidence && !timedOut && (preview || !frames.isEmpty) && framesExamined == frames.count
         return Review(
             hints: orderedHints,
             incompleteTurnID: incomplete ? focus?.id : nil,
@@ -336,6 +425,7 @@ actor FocusedBadgeReader {
     }
 
     static let shared = FocusedBadgeReader()
+    static let preview = FocusedBadgeReader()
     private var busy = false
 
     func readOutcome(_ image: CGImage, until deadline: ContinuousClock.Instant) async -> Outcome {
