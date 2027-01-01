@@ -495,6 +495,36 @@ struct MenuHealthTests {
         #expect(face(health) == before)
     }
 
+    @Test func callIndicatorFollowsWriterAndPreservesHealthAndPrivacy() throws {
+        let button = NSButton()
+        var health = Self.healthy()
+        health.recordingMeeting = true
+        health.meetingTitle = "Private fixture"
+        health.activeSpeaker = "Private speaker"
+        let waiting = StatusItemFace(health: health, fixture: nil, production: true)
+        waiting.apply(to: button)
+        #expect(button.title.isEmpty)
+        let active = StatusItemFace(health: health, fixture: nil, production: true, recordingCallAudio: true)
+        active.apply(to: button)
+        #expect(button.title == "● REC" && button.imagePosition == .imageLeading)
+        #expect(button.toolTip == "Recalld, Recording call audio")
+        #expect(
+            button.attributedTitle.attribute(.foregroundColor, at: 2, effectiveRange: nil) as? NSColor == .labelColor)
+        #expect(button.accessibilityLabel() == button.toolTip)
+        #expect(
+            button.attributedTitle.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .systemRed)
+        health.lastError = "mic_unavailable"
+        let warning = StatusItemFace(health: health, fixture: nil, production: false, recordingCallAudio: true)
+        warning.apply(to: button)
+        #expect(warning.symbol == "exclamationmark.triangle")
+        #expect(button.title == "● REC Dev" && button.image != nil)
+        #expect(button.accessibilityLabel() == "Recalld, Recording call audio, Needs Attention")
+        waiting.apply(to: button)
+        #expect(button.title.isEmpty && button.imagePosition == .imageOnly)
+        #expect(button.accessibilityLabel() == "Recalld, Recording")
+        #expect(button.toolTip == "Recalld, Recording")
+    }
+
     @Test func diagnosticsCarryCodesAndCountsOnly() async throws {
         let store = try scratchStore()
         try ReplayDriver(store: store).ingest(Fixtures.load("hebrew-english-terminal"))

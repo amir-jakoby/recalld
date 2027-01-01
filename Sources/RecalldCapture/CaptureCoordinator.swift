@@ -243,6 +243,11 @@ public actor CaptureCoordinator {
         try await audio.setMode(mode)
     }
 
+    /// The menu bar's single stream of confirmed meeting audio transitions.
+    public func meetingRecordingUpdates() async -> AsyncStream<Bool> {
+        await audio.recordingUpdates()
+    }
+
     public func setManualMicrophone(_ enabled: Bool) async throws {
         await gate.enter()
         defer { gate.leave() }

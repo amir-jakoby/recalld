@@ -17,6 +17,37 @@ struct SnapshotTests {
     nonisolated static let directory = ProcessInfo.processInfo.environment["RECALLD_HUD_SNAPSHOT"]
     nonisolated static let liveDirectory = ProcessInfo.processInfo.environment["RECALLD_LIVE_SNAPSHOT"]
 
+    @Test(.enabled(if: directory != nil))
+    func renderCallIndicator() throws {
+        let folder = URL(filePath: try #require(Self.directory), directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for dark in [false, true] {
+            let bounds = NSRect(x: 0, y: 0, width: 204, height: 36)
+            let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+            window.appearance = HUDTheme.appearance(dark: dark, highContrast: false)
+            let bar = NSBox(frame: bounds)
+            bar.boxType = .custom
+            bar.titlePosition = .noTitle
+            bar.borderWidth = 0
+            bar.fillColor = .windowBackgroundColor
+            window.contentView = bar
+            for (x, active, warning) in [(0, false, false), (57, true, false), (130, true, true)] {
+                var health = MenuHealthTests.healthy()
+                if warning { health.lastError = "mic_unavailable" }
+                let button = NSButton(frame: NSRect(x: x, y: 6, width: 68, height: 24))
+                button.isBordered = false
+                bar.addSubview(button)
+                StatusItemFace(health: health, fixture: nil, production: true, recordingCallAudio: active)
+                    .apply(to: button)
+            }
+            bar.layoutSubtreeIfNeeded()
+            let image = try #require(bar.bitmapImageRepForCachingDisplay(in: bar.bounds))
+            bar.cacheDisplay(in: bar.bounds, to: image)
+            let png = try #require(image.representation(using: .png, properties: [:]))
+            try png.write(to: folder.appending(path: dark ? "call-rec.png" : "call-rec-light.png"))
+        }
+    }
+
     @Test(.enabled(if: liveDirectory != nil))
     func renderLiveDualWindow() async throws {
         let directory = URL(filePath: try #require(Self.liveDirectory), directoryHint: .isDirectory)
