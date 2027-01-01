@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import RecalldCore
+import ScreenCaptureKit
 import Testing
 
 @testable import RecalldCapture
@@ -25,6 +26,20 @@ struct VisualStreamFilterTests {
         #expect(state.action(for: selection(display: 2)) == .replace)
         #expect(state.action(for: selection(width: 801)) == .replace)
         #expect(state.action(for: selection(scale: 1)) == .replace)
+    }
+
+    @Test func firstFreshFrameAfterChangingMasksSurvivesEmptyDirtyRects() {
+        func copies(_ host: UInt64, last: UInt64?, status: SCFrameStatus = .complete) -> Bool {
+            ScreenBuffer.shouldCopy(
+                status: status, dirty: [], displayTime: host, boundary: 200, lastCopiedBoundary: last)
+        }
+        #expect(!copies(199, last: 0))
+        #expect(!copies(200, last: 0))
+        #expect(!copies(210, last: 0, status: .idle))
+        #expect(copies(215, last: 0))
+        #expect(!copies(216, last: 200))
+        // Pass a missing clock to the main actor for fail-closed recovery.
+        #expect(copies(0, last: 0))
     }
 
     @Test @MainActor func overlappingRefreshesRunOneFreshPassAfterThePendingLookup() async {
@@ -125,17 +140,23 @@ struct VisualStreamFilterTests {
                 windowID: id, ownerPID: pid, bundleID: bundle, title: "Page",
                 bounds: CGRect(x: x, y: 20, width: 400, height: 600))
         }
-        let first = VisualFilterPlanner.browserMatches(
+        let (first, heldInitially) = VisualFilterPlanner.browserMatches(
             windows: [window(21, 8), window(22, 8, x: 450)],
             scan: .init(bounds: [8: [rect]]), prior: [:])
         #expect(first == [21: 8])
+        #expect(!heldInitially)
+        let direct = VisualFilterPlanner.browserMatches(
+            windows: [window(21, 8)], scan: .init(bounds: [8: [rect]], incomplete: [8]), prior: first)
+        #expect(!direct.retained)
         let moved = [window(21, 8, x: 650), window(22, 8, x: 450)]
         let timeout = AXLiteAdapter.BrowserWindowScan(incomplete: [8, 9])
-        let retained = VisualFilterPlanner.browserMatches(windows: moved, scan: timeout, prior: first)
+        let (retained, held) = VisualFilterPlanner.browserMatches(windows: moved, scan: timeout, prior: first)
+        #expect(held)
         #expect(retained == first)
-        #expect(VisualFilterPlanner.browserMatches(windows: [], scan: timeout, prior: first).isEmpty)
-        #expect(VisualFilterPlanner.browserMatches(windows: [window(21, 9)], scan: timeout, prior: first).isEmpty)
-        #expect(VisualFilterPlanner.browserMatches(windows: moved, scan: .init(), prior: first).isEmpty)
+        #expect(VisualFilterPlanner.browserMatches(windows: [], scan: timeout, prior: first).matches.isEmpty)
+        #expect(
+            VisualFilterPlanner.browserMatches(windows: [window(21, 9)], scan: timeout, prior: first).matches.isEmpty)
+        #expect(VisualFilterPlanner.browserMatches(windows: moved, scan: .init(), prior: first).matches.isEmpty)
         let local = VisualFilterPlanner.mask(
             runningApps: [8: bundle], windows: moved, selfPID: 7, exclusions: CaptureExclusions(),
             privateWindowBounds: [:], browserMatches: retained)

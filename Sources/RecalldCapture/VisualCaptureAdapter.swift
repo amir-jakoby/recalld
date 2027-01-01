@@ -7,6 +7,7 @@ import Foundation
 import RecalldCore
 import RecalldMedia
 import ScreenCaptureKit
+import Synchronization
 
 public struct VisualCaptureTelemetry: Sendable, Equatable {
     public let streamRestartsLastMinute: Int
@@ -108,18 +109,20 @@ public enum VisualFilterPlanner: Sendable {
     static func browserMatches(
         windows: [VisualWindowDescriptor], scan: AXLiteAdapter.BrowserWindowScan,
         prior: [CGWindowID: pid_t]
-    ) -> [CGWindowID: pid_t] {
+    ) -> (matches: [CGWindowID: pid_t], retained: Bool) {
         var matches: [CGWindowID: pid_t] = [:]
-        guard !scan.bounds.isEmpty || !prior.isEmpty else { return matches }
+        var retained = false
+        guard !scan.bounds.isEmpty || !prior.isEmpty else { return (matches, false) }
         for window in windows {
             let pid = window.ownerPID
-            if scan.bounds[pid]?.contains(where: { matchesFrame(window.bounds, $0) }) == true
-                || (scan.incomplete.contains(pid) && prior[window.windowID] == pid)
-            {
+            if scan.bounds[pid]?.contains(where: { matchesFrame(window.bounds, $0) }) == true {
+                matches[window.windowID] = pid
+            } else if scan.incomplete.contains(pid) && prior[window.windowID] == pid {
+                retained = true
                 matches[window.windowID] = pid
             }
         }
-        return matches
+        return (matches, retained)
     }
 
     public static func excludedWindowIDs(
@@ -426,13 +429,10 @@ public final class VisualCaptureAdapter: VisualCapturing {
                 [:]
             }
         let scan = AXLiteAdapter.browserWindowScan(forPIDs: visibleBrowserPIDs)
-        let matched = VisualFilterPlanner.browserMatches(windows: localWindows, scan: scan, prior: browserMatches)
-        if !scan.incomplete.isEmpty {
-            counts.incomplete += 1
-            if matched.contains(where: { scan.incomplete.contains($0.value) && browserMatches[$0.key] == $0.value }) {
-                counts.retained += 1
-            }
-        }
+        let (matched, retained) = VisualFilterPlanner.browserMatches(
+            windows: localWindows, scan: scan, prior: browserMatches)
+        if !scan.incomplete.isEmpty { counts.incomplete += 1 }
+        if retained { counts.retained += 1 }
         if matched != browserMatches { counts.boundsChanges += 1 }
         browserMatches = matched
         let localMask = VisualFilterPlanner.mask(
@@ -516,7 +516,9 @@ public final class VisualCaptureAdapter: VisualCapturing {
                 guard current === stream, generation == refreshGeneration, sink != nil else { return }
                 // SCStreamFrameInfo.displayTime is raw mach absolute time. Ignore
                 // every frame displayed before the new filter was acknowledged.
-                filterState.commit(next, after: mach_absolute_time())
+                let boundary = mach_absolute_time()
+                filterState.commit(next, after: boundary)
+                output?.filterBoundary.store(boundary, ordering: .releasing)
                 previousLocalMask = localMask
                 counts.updates += 1
                 return
@@ -666,6 +668,17 @@ private struct ScreenSample: Sendable {
 }
 
 enum ScreenBuffer {
+    // A new native mask can reveal a static area without dirty rectangles.
+    // Discard stale frames before copying. The main actor checks the time
+    // again, since a filter change can race with copying or queuing.
+    static func shouldCopy(
+        status: SCFrameStatus, dirty: [CGRect]?, displayTime: UInt64,
+        boundary: UInt64, lastCopiedBoundary: UInt64?
+    ) -> Bool {
+        guard displayTime == 0 || displayTime > boundary else { return false }
+        return changed(status: status, dirty: dirty, first: lastCopiedBoundary != boundary)
+    }
+
     static func changed(status: SCFrameStatus, dirty: [CGRect]?, first: Bool) -> Bool {
         guard status == .complete || status == .started else { return false }
         return first || dirty == nil || dirty?.contains(where: { !$0.isEmpty }) == true
@@ -691,7 +704,8 @@ enum ScreenBuffer {
 
 private final class ScreenOutput: NSObject, SCStreamOutput, SCStreamDelegate {
     let sink: AsyncStream<ScreenSample>.Continuation
-    private var first = true  // Only read/written on the serial screen queue.
+    let filterBoundary = Atomic<UInt64>(0)
+    private var lastCopiedBoundary: UInt64?  // Only touched on the serial screen queue.
 
     init(sink: AsyncStream<ScreenSample>.Continuation) { self.sink = sink }
 
@@ -702,18 +716,22 @@ private final class ScreenOutput: NSObject, SCStreamOutput, SCStreamDelegate {
             let raw = info[.status] as? Int, let status = SCFrameStatus(rawValue: raw)
         else { return }
         let dirty = ScreenBuffer.rects(info[.dirtyRects])
-        guard ScreenBuffer.changed(status: status, dirty: dirty, first: first),
+        let boundary = filterBoundary.load(ordering: .acquiring)
+        let host = info[.displayTime] as? UInt64 ?? 0
+        guard
+            ScreenBuffer.shouldCopy(
+                status: status, dirty: dirty, displayTime: host, boundary: boundary,
+                lastCopiedBoundary: lastCopiedBoundary),
             let ready = ScreenBuffer.adopt(sampleBuffer)
         else { return }
         let now = Int64(DispatchTime.now().uptimeNanoseconds)
-        let host = info[.displayTime] as? UInt64 ?? 0
         let ns = host == 0 ? now : Int64((AVAudioTime.seconds(forHostTime: host) * 1e9).rounded())
         let utc = Timestamp.now - (now - ns) / 1_000_000
         guard let pixels = try? ready.content.ownedCopy() else {
             sink.finish()
             return
         }
-        first = false
+        lastCopiedBoundary = boundary
         sink.yield(
             ScreenSample(pixels: pixels, timeMS: utc, monotonicNS: ns, displayTime: host, dirtyRects: dirty ?? []))
     }

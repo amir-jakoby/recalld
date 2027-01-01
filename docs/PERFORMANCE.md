@@ -110,7 +110,7 @@ RECALLD_HOME="$(mktemp -d)" swift test -c release --no-parallel --filter measure
 
 Recalld updates exclusions on the running ScreenCaptureKit stream when the display, pixel dimensions and scale are unchanged. During an update it withholds frames, rotates the live OCR cache identity and discards samples whose original display time is at or before filter confirmation. A missing display clock or an update error requires a clean stream for filter changes. Geometry changes still recreate the stream. Separate rate limits bound native updates and restarts.
 
-An incomplete Accessibility scan preserves a previously matched browser window while its window ID and owner remain visible. A complete scan can clear it. The native filter still excludes blocked owners and applies window exceptions only to other owners. The `VisualFilter` debug category reports cumulative counts every twelve refreshes, without window names, process identifiers or screen content.
+The first complete frame after filter confirmation is eligible even when the screen has no dirty rectangles. An incomplete Accessibility scan preserves a previously matched browser window while its window ID and owner remain visible. A complete scan can clear it. The native filter still excludes blocked owners and applies window exceptions only to other owners. The `VisualFilter` debug category reports cumulative counts every twelve refreshes, without window names, process identifiers or screen content.
 
 Run `RECALLD_HOME="$(mktemp -d)" swift test --filter VisualStreamFilterTests` to exercise the filter lifecycle and delayed sample checks without starting capture.
 
