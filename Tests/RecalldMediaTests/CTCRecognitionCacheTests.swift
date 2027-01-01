@@ -1,5 +1,6 @@
 import Foundation
 import RecalldCore
+import Synchronization
 import Testing
 
 @testable import RecalldMedia
@@ -10,6 +11,101 @@ struct CTCRecognitionCacheTests {
 
     private func crop(_ value: UInt8) -> BGRImage {
         BGRImage(width: 4, height: 2, data: Array(repeating: value, count: 24))
+    }
+
+    @Test func denseJoinExtendsOnlyWhileOwnerAdvancesAndNeverBeyondBudget() {
+        let start = DispatchTime(uptimeNanoseconds: 10_000_000_000)
+        func deadline(_ overlap: Int, _ last: Int?, total: Int? = nil) -> DispatchTime {
+            CTCRecognitionCache.joinDeadline(
+                start: start, waiting: total ?? overlap, overlap: overlap,
+                progress: last.map { start + .milliseconds($0) })
+        }
+        #expect(deadline(1, 50) == start + .milliseconds(20))
+        #expect(deadline(5, 3990, total: 580) == start + .seconds(4))
+        #expect(deadline(580, nil) == start + .seconds(4))
+        #expect(deadline(580, 2950) == start + .seconds(4))
+        #expect(deadline(580, 3970) == start + .milliseconds(4970))
+        #expect(deadline(201, 3999) == start + .milliseconds(4999))
+        #expect(deadline(580, 7900) == start + .seconds(8))
+    }
+
+    enum Progress: CaseIterable, Sendable {
+        case fresh, stalled, belowHalf, ownerCancelled, waiterCancelled
+    }
+
+    @Test(arguments: Progress.allCases)
+    func denseOverlapWaitsForTheWholePassOnlyWhileProgressIsFresh(_ progress: Progress) async throws {
+        // Keep self-cancellation inside a separate task. The owner runs on
+        // a dispatch queue, independently of the synchronous cache client.
+        try await Task { try exerciseDenseOverlap(progress) }.value
+    }
+
+    private func exerciseDenseOverlap(_ progress: Progress) throws {
+        let peers = CTCRecognitionCache.Peers()
+        let ready = DispatchSemaphore(value: 0)
+        let finish = DispatchSemaphore(value: 0)
+        let exited = DispatchGroup()
+        let start = DispatchTime.now()
+        let images = (0..<240).map { crop(UInt8($0)) }
+        let batches: [Batch] = images.indices.map { (96, [$0][...]) }
+        exited.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { exited.leave() }
+            let owner = CTCRecognitionCache(byteLimit: 32_768, peers: peers) {
+                start + .milliseconds(progress == .stalled ? 2000 : 3800)
+            }
+            do {
+                let limit = progress == .belowHalf ? 119 : 120
+                _ = try owner.resolve(batches[...], crops: images, groupLimit: limit, accelerated: true) { work in
+                    if work.first?.indices.first == limit {
+                        ready.signal()
+                        try #require(finish.wait(timeout: .now() + 5) == .success)
+                        if progress == .ownerCancelled { throw CancellationError() }
+                    }
+                    return work.map { _ in [("owner", 1)] }
+                }
+            } catch is CancellationError {
+                #expect(progress == .ownerCancelled && owner.payloadBytes == 0)
+            } catch { Issue.record(error) }
+        }
+        defer {
+            finish.signal()
+            #expect(exited.wait(timeout: .now() + 5) == .success)
+        }
+        try #require(ready.wait(timeout: .now() + 5) == .success)
+        // Jump past the normal deadline. Only a renewed wait gets a second
+        // poll, at which point the owner can finish and publish its results.
+        let reads = Mutex(0)
+        let waiter = CTCRecognitionCache(byteLimit: 32_768, peers: peers) {
+            switch reads.withLock({
+                $0 += 1; return $0
+            }) {
+            case 1: return start
+            case 2: return start + .milliseconds(4100)
+            case 3:
+                if progress == .waiterCancelled {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return start + .milliseconds(4200)
+                }
+                finish.signal()
+                #expect(exited.wait(timeout: .now() + 5) == .success)
+                return start + .milliseconds(4200)
+            default: return start + .seconds(9)
+            }
+        }
+        do {
+            let output = try waiter.resolve(batches[...], crops: images, accelerated: true) { work in
+                work.map { _ in [("retry", 1)] }
+            }
+            #expect(progress != .waiterCancelled)
+            #expect(output.count == images.count)
+            #expect(output.allSatisfy { $0.first?.text == (progress == .fresh ? "owner" : "retry") })
+            #expect(waiter.inferredBatches == (progress == .fresh ? 0 : images.count))
+        } catch is CancellationError {
+            #expect(progress == .waiterCancelled && waiter.inferredBatches == 0)
+        }
+        let extended = progress != .stalled && progress != .belowHalf
+        #expect(reads.withLock { $0 >= 3 } == extended)
     }
 
     @Test(arguments: [false, true], [1, 512])
