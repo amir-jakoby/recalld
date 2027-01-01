@@ -2,6 +2,7 @@ import CoreGraphics
 import CoreVideo
 import Foundation
 import RecalldCore
+import RecalldMedia
 import Synchronization
 
 public struct CapturedFrame: Sendable {
@@ -11,6 +12,8 @@ public struct CapturedFrame: Sendable {
     public let pixels: CVReadOnlyPixelBuffer
     public let dirtyRects: [CGRect]
     public let hebrewKeyboard: Bool
+    /// Only the filtered display stream supplies an identity. Never persisted.
+    var visionStream: UUID?
 
     public init(
         frame: Frame, displayID: CGDirectDisplayID = 0, pid: pid_t = 0,
@@ -32,6 +35,7 @@ public final class LiveFrameRing: Sendable {
     public struct Snapshot: Sendable {
         public let id: Int64
         public let captured: CapturedFrame
+        let vision = LiveVisionSlot()
         public var pixels: CVReadOnlyPixelBuffer { captured.pixels }
         public var frame: Frame { captured.frame }
     }
@@ -64,6 +68,7 @@ public final class LiveFrameRing: Sendable {
 
     func insert(_ captured: CapturedFrame, id: Int64) {
         state.withLock {
+            $0.slots[$0.next]?.vision.retire()
             $0.slots[$0.next] = Snapshot(id: id, captured: captured)
             $0.next = ($0.next + 1) % capacity
         }
@@ -71,20 +76,31 @@ public final class LiveFrameRing: Sendable {
 
     func discard(in range: Range<Int64>) {
         state.withLock { state in
+            // A deletion must also cut the chain between surviving neighbours.
+            for item in state.slots { item?.vision.retire() }
             let kept = (1...capacity).reversed().compactMap {
                 state.slots[(state.next + capacity - $0) % capacity]
             }.filter { !range.contains($0.frame.timeMS) }
             var next = State(slots: Array(repeating: nil, count: capacity))
             for item in kept {
-                next.slots[next.next] = item
+                next.slots[next.next] = Snapshot(id: item.id, captured: item.captured)
                 next.next = (next.next + 1) % capacity
             }
             state = next
         }
     }
 
+    func retireVision() {
+        state.withLock { state in
+            for item in state.slots { item?.vision.retire() }
+        }
+    }
+
     func clear() {
-        state.withLock { $0 = State(slots: Array(repeating: nil, count: capacity)) }
+        state.withLock {
+            for item in $0.slots { item?.vision.retire() }
+            $0 = State(slots: Array(repeating: nil, count: capacity))
+        }
     }
 }
 

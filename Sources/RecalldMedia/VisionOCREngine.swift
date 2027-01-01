@@ -132,15 +132,24 @@ public struct VisionOCREngine: Sendable {
         return .lines(words, source: .visionOCR)
     }
 
-    func recognizeWithCoverage(_ image: CGImage, maxWidth: Int = defaultMaxWidth) async throws -> (
-        observation: Observation, latinRegions: [CGRect], latinWords: [CGRect], strictASCII: [CGRect]
-    ) {
+    func recognizeWithCoverage(
+        _ image: CGImage, maxWidth: Int = defaultMaxWidth, reuse: LiveVisionReuse? = nil
+    ) async throws -> VisionCoverage {
         let input: CGImage =
             if image.width > maxWidth {
                 (try? StillStore.resized(image, width: maxWidth, interpolation: .medium)) ?? image
             } else {
                 image
             }
+        let size = CGSize(width: input.width, height: input.height)
+        let previous = reuse?.previous(size: size, maxWidth: maxWidth)
+        if let previous, reuse?.changedRows.isEmpty == true {
+            try Task.checkCancellation()
+            EnergyCounters.shared.increment(\.liveVisionExact)
+            return previous
+        }
+        // A crop can change line grouping even far from an edit. Every changed
+        // frame still receives a full, accurate pass, including all new text.
         var request = RecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = [Locale.Language(identifier: "en-US")]
@@ -150,7 +159,9 @@ public struct VisionOCREngine: Sendable {
         var regions: [CGRect] = []
         var words: [CGRect] = []
         var strictASCII: [CGRect] = []
-        let size = CGSize(width: input.width, height: input.height)
+        let recordsRows = reuse?.recordsRows == true
+        var rows: [CGRect: VisionCoverage.Row] = [:]
+        var reused = 0
         for item in items {
             guard let line = item.topCandidates(1).first else { continue }
             lines.append((line.string, item.boundingBox))
@@ -158,6 +169,23 @@ public struct VisionOCREngine: Sendable {
                 let rect = item.boundingBox.toImageCoordinates(size, origin: .upperLeft)
                 regions.append(rect)
                 if line.confidence >= 0.80 { strictASCII.append(rect) }
+                let start = words.count
+                defer {
+                    if recordsRows && words.count > start {
+                        rows[rect] = VisionCoverage.Row(candidate: line, words: start..<words.count)
+                    }
+                }
+                // Matching strings, confidence and outer bounds can still have
+                // different word placements. Require the Vision value itself too.
+                if let previous, let row = previous.rows[rect],
+                    reuse?.unchanged(rect, height: size.height) == true,
+                    row.candidate.confidence == line.confidence,
+                    row.candidate.string.utf8.elementsEqual(line.string.utf8), row.candidate == line
+                {
+                    words.append(contentsOf: previous.latinWords[row.words])
+                    reused += 1
+                    continue
+                }
                 // On mixed screens leave short ambiguous fragments to the second recognizer,
                 // while marking confident ASCII words/identifiers (upper/lower/digits/code) as covered.
                 let string = line.string
@@ -173,7 +201,10 @@ public struct VisionOCREngine: Sendable {
                 }
             }
         }
-        return (Self.observation(lines), regions, words, strictASCII)
+        if reused > 0 { EnergyCounters.shared.increment(\.liveVisionRows, by: Int64(reused)) }
+        return VisionCoverage(
+            observation: Self.observation(lines), latinRegions: regions, latinWords: words, strictASCII: strictASCII,
+            size: size, maxWidth: maxWidth, rows: rows)
     }
 
     static func isConfidentLatin(_ text: String, confidence: Float) -> Bool {

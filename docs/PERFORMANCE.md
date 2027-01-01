@@ -84,6 +84,12 @@ Release builds contain no Rivok weights. For a local comparison, `RECALLD_LIVE_C
 
 With the same scratch models and environment, run `liveCTCPairedScreens` in Release. It compares two simultaneous frames against independent stock reads with no cache. The fixture checks text, confidence bits and position data. Compare the `PAIRED` lines for two disjoint 160-word frames, two with 144 common words and two 600-word frames with 580 common words. Scheduling can affect inference counts. Use repeated runs on the same hardware and compare both CPU time and wall time.
 
+### Reusing live Vision results
+
+After duplicate detection, the live reader can consult the two preceding capture slots for up to eight seconds. A match requires the same filtered stream, window, display, segment, movie chunk and language settings. Both NV12 planes and their attachments must match for a full return. A changed image always gets a new full-page read. The reader can reuse word boxes outside changed rows only when the surrounding pixels, line bounds, UTF-8 bytes, confidence and Vision candidate all agree. Hebrew recognition still runs when requested.
+
+The ring keeps results in memory and releases them on eviction, pause, screen deletion or suspension of screen indexing. Video indexing, manual screenshot selection and export use their existing paths. Set `RECALLD_ENERGY_LIVE_VISION=0` in a scratch process to disable reuse. Compare the `live_vision_exact` and `live_vision_rows` counters separately for returns to an earlier screen, small edits and scrolling. Run `swift test --filter liveVision` in an isolated test home for the pixel, lifecycle and geometry checks.
+
 ## Idle indexing
 
 The exact Bekko encoder scales and gates four FP32 values at a time directly from the projected row. Each lane retains the scalar error function and the same multiply order used for existing search vectors. Only the approximate model allocates the temporary activation buffer. Run `swift test --filter RecalldEmbedTests` with a temporary `RECALLD_HOME` to check scalar equivalence, odd row widths, both activation modes and maximum-length inputs.

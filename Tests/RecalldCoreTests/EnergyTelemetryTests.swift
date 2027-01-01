@@ -9,6 +9,7 @@ struct EnergyTelemetryTests {
         #expect(defaults.processLookupCache)
         #expect(defaults.closedMenuOptimization)
         #expect(defaults.warmHebrewWorker)
+        #expect(defaults.liveVisionReuse)
         #expect(defaults.blankWindowCache)
         #expect(!defaults.blankWindowShadow)
         #expect(defaults.selectiveNV12Locality)
@@ -18,6 +19,7 @@ struct EnergyTelemetryTests {
             "RECALLD_ENERGY_I2": "0",
             "RECALLD_ENERGY_I3": "false",
             "RECALLD_ENERGY_I4": "off",
+            "RECALLD_ENERGY_LIVE_VISION": "off",
             "RECALLD_ENERGY_G1": "no",
             "RECALLD_ENERGY_G1_SHADOW": "1",
             "RECALLD_ENERGY_G2": "0",
@@ -26,6 +28,7 @@ struct EnergyTelemetryTests {
         #expect(!custom.processLookupCache)
         #expect(!custom.closedMenuOptimization)
         #expect(!custom.warmHebrewWorker)
+        #expect(!custom.liveVisionReuse)
         #expect(!custom.blankWindowCache)
         #expect(custom.blankWindowShadow)
         #expect(!custom.selectiveNV12Locality)

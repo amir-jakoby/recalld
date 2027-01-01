@@ -303,6 +303,7 @@ public final class VisualCaptureAdapter: VisualCapturing {
     private var watchdog = StreamRestartWatchdog()
     private var shareableContentQueries = 0
     private var generation: UInt64 = 0
+    private var visionStream = UUID()
 
     public nonisolated init(framesPerSecond: Double = 0.5) {
         self.fps = Self.effectiveRate(framesPerSecond)
@@ -386,6 +387,7 @@ public final class VisualCaptureAdapter: VisualCapturing {
         let localMask = VisualFilterPlanner.mask(
             runningApps: bundles, windows: localWindows, selfPID: selfPID,
             exclusions: exclusions, privateWindowBounds: privateBounds)
+        if localMask != previousLocalMask || pendingWindows != localMask.excludedWindows { visionStream = UUID() }
         pendingWindows = localMask.excludedWindows
         if current != nil, !unresolvedOwner,
             !localMask.needsRefresh(
@@ -424,6 +426,7 @@ public final class VisualCaptureAdapter: VisualCapturing {
         let blocked = scMask.blockedPIDs.compactMap { apps[$0] }
         let nativeBlockedPIDs = Set(blocked.map(\.processID))
         let requiredIDs = scMask.excludedWindows.union(localMask.excludedWindows)
+        if pendingWindows != requiredIDs || unresolvedOwner { visionStream = UUID() }
         pendingWindows = requiredIDs
         var exceptions: [SCWindow] = []
         unresolvedOwner = false
@@ -531,14 +534,16 @@ public final class VisualCaptureAdapter: VisualCapturing {
                 uuid: uuid, width: sample.pixels.size.width,
                 height: sample.pixels.size.height, scale: selection.scale),
             bundle: bundle, app: app.localizedName ?? bundle, title: title, window: windowID)
-        sink?.yield(
-            CapturedFrame(
-                frame: frame, displayID: id, pid: pid, pixels: sample.pixels,
-                dirtyRects: sample.dirtyRects, hebrewKeyboard: OCRHints.currentKeyboardIsHebrew()))
+        var captured = CapturedFrame(
+            frame: frame, displayID: id, pid: pid, pixels: sample.pixels,
+            dirtyRects: sample.dirtyRects, hebrewKeyboard: OCRHints.currentKeyboardIsHebrew())
+        captured.visionStream = visionStream
+        sink?.yield(captured)
     }
 
     private func disconnect() async {
         generation &+= 1
+        visionStream = UUID()
         pump?.cancel()
         pump = nil
         selected = nil
