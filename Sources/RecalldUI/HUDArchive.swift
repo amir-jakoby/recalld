@@ -820,18 +820,8 @@ public struct HUDArchive: HUDDataSource {
                     id: $0["id"], startMS: $0["started_at_ms"], endMS: $0["ended_at_ms"], bundleID: $0["bundle_id"],
                     appName: $0["name"])
             }
-            let gaps = try Row.fetchAll(
-                db,
-                sql: """
-                    SELECT started_at_ms,ended_at_ms,pipeline,reason FROM capture_gaps
-                    WHERE pipeline IN ('all','visual') AND started_at_ms<=?
-                      AND (ended_at_ms IS NULL OR ended_at_ms>=?)
-                    ORDER BY started_at_ms LIMIT 2000
-                    """, arguments: arguments
-            ).map {
-                TimelineGap(
-                    startMS: $0["started_at_ms"], endMS: $0["ended_at_ms"], pipeline: $0["pipeline"],
-                    reason: $0["reason"])
+            let gaps = try ArchiveGap.fetch(db, from: range.lowerBound, to: range.upperBound, for: .timeline).map {
+                TimelineGap(startMS: $0.startMS, endMS: $0.endMS, pipeline: $0.pipeline, reason: $0.reason)
             }
             let meetings = try Row.fetchAll(
                 db,

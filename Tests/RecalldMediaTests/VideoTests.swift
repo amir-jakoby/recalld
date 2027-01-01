@@ -150,6 +150,25 @@ struct VideoTests {
         }
     }
 
+    @Test func recoveryStopsAtTheNextSavedDisplayAfterTheUnsealedChunk() async throws {
+        let writer = HEVCChunkWriter(store: store) { _, _ in throw VideoError.status(-12908) }
+        let pixels = try syntheticPixels(width: 128, height: 96)
+        for index in 0...1 {
+            _ = try await writer.append(frame: frame(index), pixels: pixels)
+        }
+        try await store.pool.write { db in
+            try db.execute(sql: "UPDATE media_chunks SET status='open' WHERE started_at_ms=1000")
+        }
+        #expect(try await ChunkReconciler(store: store).reconcile(nowMS: 50_000) == 1)
+        try await store.pool.read { db in
+            let gap = try #require(
+                try Row.fetchOne(db, sql: "SELECT * FROM capture_gaps WHERE reason='crash_recovered'"))
+            #expect(gap["started_at_ms"] as Int64 == 1000)
+            #expect(gap["ended_at_ms"] as Int64 == 3000)
+            #expect(try Int.fetchOne(db, sql: "SELECT count(*) FROM frames WHERE media_chunk_id IS NOT NULL") == 2)
+        }
+    }
+
     @Test func idleBreaksStillSegmentsEvenBetweenHeartbeats() async throws {
         let writer = HEVCChunkWriter(store: store) { _, _ in throw VideoError.status(-12908) }
         let pixels = try syntheticPixels(width: 128, height: 96)
