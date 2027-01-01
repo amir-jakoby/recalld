@@ -143,8 +143,17 @@ struct OCRTests {
             #expect((target.available(for: key) == true) == (live && !bilingual))
             if live && !bilingual {
                 let next = LiveVisionSlot()
-                hints.liveVision = LiveVisionReuse(
+                let ticket = LiveVisionReuse(
                     key: key, target: next, sourceHeight: image.height, source: target, changedRows: 0..<0)
+                hints.liveVision = ticket
+                let saved = try #require(
+                    ticket.previous(size: CGSize(width: image.width, height: image.height), maxWidth: 1920))
+                #expect(saved.latinRegions.isEmpty && saved.latinWords.isEmpty)
+                #expect(saved.strictASCII.isEmpty && saved.rows.isEmpty)
+                let stock = try await VisionOCREngine().recognizeWithCoverage(image, maxWidth: 1920)
+                #expect(!stock.latinRegions.isEmpty && !stock.latinWords.isEmpty)
+                #expect(stock.observation.lines == saved.observation.lines)
+                #expect(stock.observation.text.utf8.elementsEqual(saved.observation.text.utf8))
                 let repeated = await pipeline.recognize(image, hints: hints)
                 #expect(!repeated.failed)
                 #expect(repeated.observations.first?.lines == first.observations.first?.lines)
@@ -153,6 +162,75 @@ struct OCRTests {
             }
         }
         await pipeline.releaseMemory()
+    }
+
+    @Test func bilingualReturnRequiresExactLiveProofAndDiesWithTheSlot() throws {
+        var hints = OCRHints(hebrewKeyboard: true)
+        hints.source = .liveRing
+        let size = CGSize(width: 480, height: 320)
+        let key = LiveVisionReuse.Key(segmentID: 3, chunkID: 7, hints: hints)
+        let primary = VisionCoverage(
+            observation: Observation(.visionOCR, "Local"), latinRegions: [], latinWords: [], strictASCII: [],
+            size: size, maxWidth: 2048, rows: [:])
+        let second = try #require(
+            LiveVisionReuse.Hebrew(observation: Observation(.paddleOCRHe, "בדיקה"), worker: 0, generation: UUID()))
+        let oversized = Observation(.paddleOCRHe, String(repeating: "א", count: 32_769))
+        #expect(LiveVisionReuse.Hebrew(observation: oversized, worker: 0, generation: UUID()) == nil)
+        let slot = LiveVisionSlot()
+        let first = LiveVisionReuse(key: key, target: slot, sourceHeight: 320)
+        first.save(primary, hebrew: second)
+        func probe(_ rows: Range<Int>) -> LiveVisionReuse {
+            LiveVisionReuse(
+                key: key, target: LiveVisionSlot(), sourceHeight: 320, source: slot, changedRows: rows)
+        }
+        let exact = probe(0..<0)
+        #expect(exact.matches(hints))
+        #expect(exact.exact(size: size, maxWidth: 2048)?.hebrew === second)
+        #expect(exact.exact(size: size, maxWidth: 1920) == nil)
+        #expect(exact.exact(size: .zero, maxWidth: 2048) == nil)
+        #expect(probe(0..<1).exact(size: size, maxWidth: 2048) == nil)
+        hints.hebrewScript = true
+        #expect(!exact.matches(hints))
+        hints.hebrewScript = false
+        hints.source = .archive
+        #expect(!exact.matches(hints))
+        slot.retire()
+        first.save(primary, hebrew: second)
+        #expect(exact.exact(size: size, maxWidth: 2048) == nil)
+    }
+
+    @Test func linearResizeMatchesDirectBilinearWeights() {
+        // Evaluate all four source samples directly. Include single pixels, edges,
+        // repeatedly reused rows, skipped rows and both odd and even dimensions.
+        func factors(_ i: Int, _ from: Int, _ to: Int) -> [(Int, Int)] {
+            let position = (Double(i) + 0.5) / (Double(to) / Double(from)) - 0.5
+            let left = Int(floor(position))
+            let far = Int(((position - Double(left)) * 256).rounded(.toNearestOrEven))
+            return [(max(0, left), 256 - far), (min(from - 1, left + 1), far)]
+        }
+        for (sw, sh) in [(1, 1), (1, 17), (8, 1), (13, 9), (56, 63), (113, 8)] {
+            let bytes = (0..<(sw * sh * 3)).map { UInt8(truncatingIfNeeded: $0 * 37 + $0 / 3) }
+            let source = BGRImage(width: sw, height: sh, data: bytes)
+            for (w, h) in [(sw, sh), (1, 1), (31, 37), (7, 3), (48, 16), (64, 48)] {
+                let result = resizeLinear(source, width: w, height: h)
+                var expected: [UInt8] = []
+                for y in 0..<h {
+                    for x in 0..<w {
+                        for c in 0..<3 {
+                            var value = 0
+                            for (sy, wy) in factors(y, sh, h) {
+                                for (sx, wx) in factors(x, sw, w) {
+                                    value += Int(bytes[(sy * sw + sx) * 3 + c]) * wx * wy
+                                }
+                            }
+                            expected.append(UInt8((value + 32768) >> 16))
+                        }
+                    }
+                }
+                #expect(result.width == w && result.height == h)
+                #expect(result.data.elementsEqual(expected))
+            }
+        }
     }
 
     @Test(.enabled(if: Self.supportsVisionCompiler, "Vision E5RT compiler unavailable on this host"))

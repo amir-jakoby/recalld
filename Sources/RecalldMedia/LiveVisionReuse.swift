@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 import RecalldCore
 import Synchronization
 import Vision
@@ -9,7 +10,7 @@ package final class LiveVisionSlot: Sendable {
     private struct State {
         var retired = false
         var key: LiveVisionReuse.Key?
-        var value: VisionCoverage?
+        var value: LiveVisionReuse.Result?
     }
     private let state = Mutex(State())
 
@@ -37,22 +38,42 @@ package final class LiveVisionSlot: Sendable {
         state.withLock { $0.key == key ? $0.value != nil : nil }
     }
 
-    fileprivate func read(_ key: LiveVisionReuse.Key) -> VisionCoverage? {
+    fileprivate func read(_ key: LiveVisionReuse.Key) -> LiveVisionReuse.Result? {
         state.withLock { $0.key == key ? $0.value : nil }
     }
 
-    fileprivate func save(_ value: VisionCoverage, key: LiveVisionReuse.Key) {
+    fileprivate func save(_ value: VisionCoverage, hebrew: LiveVisionReuse.Hebrew?, key: LiveVisionReuse.Key) {
         guard value.observation.text.utf8.count <= 65_536, value.observation.lines.count <= 512,
             value.latinWords.count <= 4096
         else { return }
         state.withLock {
             guard !$0.retired, $0.key == nil || $0.key == key else { return }
-            $0 = State(key: key, value: value)
+            $0 = State(key: key, value: .init(primary: value, hebrew: hebrew))
         }
     }
 }
 
 package struct LiveVisionReuse: Sendable {
+    /// Holds only the completed observation and the identity of its model load.
+    /// Never retain a worker, a detection bitmap or a model through a ring slot.
+    final class Hebrew: Sendable {
+        let observation: Observation
+        let worker: Int
+        let generation: UUID
+
+        init?(observation: Observation, worker: Int, generation: UUID) {
+            guard observation.text.utf8.count <= 65_536, observation.lines.count <= 512 else { return nil }
+            self.observation = observation
+            self.worker = worker
+            self.generation = generation
+        }
+    }
+
+    struct Result: Sendable {
+        let primary: VisionCoverage
+        let hebrew: Hebrew?
+    }
+
     package struct Key: Sendable, Equatable {
         let segmentID, chunkID: Int64
         let keyboard, app, script, bilingual: Bool
@@ -74,6 +95,10 @@ package struct LiveVisionReuse: Sendable {
     let changedRows: Range<Int>
     var recordsRows: Bool { changedRows.count <= sourceHeight / 2 }
 
+    func matches(_ hints: OCRHints) -> Bool {
+        hints.source == .liveRing && key == Key(segmentID: key.segmentID, chunkID: key.chunkID, hints: hints)
+    }
+
     package init(key: Key, target: LiveVisionSlot, sourceHeight: Int) {
         self.init(key: key, target: target, sourceHeight: sourceHeight, source: nil, changedRows: 0..<0)
     }
@@ -88,12 +113,23 @@ package struct LiveVisionReuse: Sendable {
     }
 
     func previous(size: CGSize, maxWidth: Int) -> VisionCoverage? {
-        guard let value = source?.read(key), value.size == size, value.maxWidth == maxWidth else { return nil }
+        match(size: size, maxWidth: maxWidth)?.primary
+    }
+
+    func exact(size: CGSize, maxWidth: Int) -> Result? {
+        guard changedRows.isEmpty else { return nil }
+        return match(size: size, maxWidth: maxWidth)
+    }
+
+    private func match(size: CGSize, maxWidth: Int) -> Result? {
+        guard let value = source?.read(key), value.primary.size == size, value.primary.maxWidth == maxWidth else {
+            return nil
+        }
         return value
     }
 
-    func save(_ result: VisionCoverage) {
-        target.save(result, key: key)
+    func save(_ result: VisionCoverage, hebrew: Hebrew? = nil) {
+        target.save(result, hebrew: hebrew, key: key)
     }
 
     /// Pixel proof is in full-resolution, top-left NV12 coordinates. Require an
