@@ -80,11 +80,13 @@ RECALLD_PERF_BENCH=1 swift test --no-parallel --filter 'liveCTC|LiveCTCReader|re
 
 Release builds contain no Rivok weights. For a local comparison, `RECALLD_LIVE_CTC_MODEL` also lets `scripts/bundle.sh` include the verified reference graph. To confirm routing, compare `live_ctc_loads`, `live_ctc_batches`, `live_ctc_fallbacks` and `stock_ctc_batches` in the in-process energy counters. Keep the first frame, steady use, overlapping frames and video controls separate.
 
-### Overlapping live frames
+### Overlapping live frames and video indexing
 
-With the same scratch models and environment, run `liveCTCPairedScreens` in Release. It compares two simultaneous frames against independent stock reads with no cache. The fixture checks text, confidence bits and position data. Compare the `PAIRED` lines for two disjoint 160-word frames, two with 144 common words and two 600-word frames with 580 common words. Scheduling can affect inference counts. Use repeated runs on the same hardware and compare both CPU time and wall time.
+With the same scratch models and environment, run `liveCTCPairedScreens` and `archiveCTCPairedScreens` in Release. Each compares two simultaneous frames against independent stock reads with no cache. The fixtures check text, confidence bits and position data. The archive test also verifies that the accelerated reader stays unused. Compare the `PAIRED` lines for two disjoint 160-word frames, two with 144 common words and two 600-word frames with 580 common words. Scheduling can affect inference counts. Use repeated runs on the same hardware and compare both CPU time and wall time.
 
-A second worker waits up to 20 ms per shared batch, normally capped at four seconds. With more than 200 batches shared with a single live worker, it can wait longer if that worker is at least halfway through its own batches and has finished a group within the last second. The total wait never exceeds eight seconds, with cancellation checks every 20 ms. A stalled or failed worker triggers local retries. This can delay a retry when a worker slows late in a pass. Workers share only fully validated results and a progress timestamp. The image cache size is unchanged.
+Workers on the same model revision and alphabet can share a pass only if the reader, tensor width, crop dimensions, ordered pixels and batch boundaries match. Video workers use the stock model even when catching up after a call. Live and stock predictions stay separate.
+
+A second worker waits up to 20 ms per shared batch, normally capped at four seconds. With more than 200 batches shared with a single worker, it can wait longer if that worker is at least halfway through its own batches and has finished a group within the last second. The total wait never exceeds eight seconds, with cancellation checks every 20 ms. A stalled or failed worker triggers local retries. This can delay a retry when a worker slows late in a pass. Workers share only fully validated results and a progress timestamp. The image cache size is unchanged.
 
 ### Reusing live Vision results
 

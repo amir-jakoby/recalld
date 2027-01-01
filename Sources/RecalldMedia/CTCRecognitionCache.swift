@@ -51,7 +51,7 @@ final class CTCRecognitionCache {
         var used: UInt64
     }
 
-    /// One group per pipeline and live CTC model revision. Each worker publishes
+    /// One group per pipeline and CTC model revision. Each worker publishes
     /// its own completed table by value. No inference or tensor work holds this lock.
     final class Peers: Sendable {
         fileprivate struct State: Sendable {
@@ -234,7 +234,9 @@ final class CTCRecognitionCache {
         }
         // An overlapping frame can arrive before the first worker publishes its results.
         // Do independent work first. Never wait under a lock or share a partial/failed pass.
-        let pass = accelerated && !positions.isEmpty && peers != nil ? Pass() : nil
+        // Video catch-up can also run several workers on overlapping frames.
+        // The reader flag is part of Key, so stock and live never join each other.
+        let pass = !positions.isEmpty && peers != nil ? Pass() : nil
         var waiting: [Waiter] = []
         if let peers, !positions.isEmpty {
             waiting = reserve(&positions, batches: &missing, resolved: &resolved, pass: pass, peers: peers)

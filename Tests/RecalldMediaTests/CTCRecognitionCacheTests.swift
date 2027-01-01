@@ -33,14 +33,15 @@ struct CTCRecognitionCacheTests {
         case fresh, stalled, belowHalf, ownerCancelled, waiterCancelled
     }
 
-    @Test(arguments: Progress.allCases)
-    func denseOverlapWaitsForTheWholePassOnlyWhileProgressIsFresh(_ progress: Progress) async throws {
+    @Test(arguments: Progress.allCases, [false, true])
+    func denseOverlapWaitsForTheWholePassOnlyWhileProgressIsFresh(_ progress: Progress, accelerated: Bool) async throws
+    {
         // Keep self-cancellation inside a separate task. The owner runs on
         // a dispatch queue, independently of the synchronous cache client.
-        try await Task { try exerciseDenseOverlap(progress) }.value
+        try await Task { try exerciseDenseOverlap(progress, accelerated: accelerated) }.value
     }
 
-    private func exerciseDenseOverlap(_ progress: Progress) throws {
+    private func exerciseDenseOverlap(_ progress: Progress, accelerated: Bool) throws {
         let peers = CTCRecognitionCache.Peers()
         let ready = DispatchSemaphore(value: 0)
         let finish = DispatchSemaphore(value: 0)
@@ -56,7 +57,8 @@ struct CTCRecognitionCacheTests {
             }
             do {
                 let limit = progress == .belowHalf ? 119 : 120
-                _ = try owner.resolve(batches[...], crops: images, groupLimit: limit, accelerated: true) { work in
+                _ = try owner.resolve(batches[...], crops: images, groupLimit: limit, accelerated: accelerated) {
+                    work in
                     if work.first?.indices.first == limit {
                         ready.signal()
                         try #require(finish.wait(timeout: .now() + 5) == .success)
@@ -94,7 +96,7 @@ struct CTCRecognitionCacheTests {
             }
         }
         do {
-            let output = try waiter.resolve(batches[...], crops: images, accelerated: true) { work in
+            let output = try waiter.resolve(batches[...], crops: images, accelerated: accelerated) { work in
                 work.map { _ in [("retry", 1)] }
             }
             #expect(progress != .waiterCancelled)
@@ -109,7 +111,13 @@ struct CTCRecognitionCacheTests {
     }
 
     @Test(arguments: [false, true], [1, 512])
-    func overlappingLivePassReusesOnlyFullyValidatedOutputs(failFirstPass: Bool, entryLimit: Int) throws {
+    func overlappingPassReusesOnlyFullyValidatedOutputs(failFirstPass: Bool, entryLimit: Int) throws {
+        for accelerated in [false, true] {
+            try exerciseOverlap(failFirstPass: failFirstPass, entryLimit: entryLimit, accelerated: accelerated)
+        }
+    }
+
+    private func exerciseOverlap(failFirstPass: Bool, entryLimit: Int, accelerated: Bool) throws {
         let peers = CTCRecognitionCache.Peers()
         let ready = DispatchSemaphore(value: 0)
         let permitFirst = DispatchSemaphore(value: 0)
@@ -123,7 +131,7 @@ struct CTCRecognitionCacheTests {
             defer { exited.signal() }
             do {
                 let batches: [Batch] = [(96, [0][...]), (96, [1][...])]
-                _ = try first.resolve(batches[...], crops: images, groupLimit: 1, accelerated: true) { work in
+                _ = try first.resolve(batches[...], crops: images, groupLimit: 1, accelerated: accelerated) { work in
                     if work[0].indices.first == 0 {
                         ready.signal()
                         try #require(permitFirst.wait(timeout: .now() + 5) == .success)
@@ -146,9 +154,19 @@ struct CTCRecognitionCacheTests {
             #expect(exited.wait(timeout: .now() + 5) == .success)
         }
         try #require(ready.wait(timeout: .now() + 5) == .success)
+        // A matching crop from the other engine must not join the blocked pass.
+        let independent = CTCRecognitionCache(byteLimit: 4096, peers: peers) {
+            Issue.record("A reader waited for the other engine")
+            return .now()
+        }
+        let sameCrop: [Batch] = [(96, [1][...])]
+        let own = try independent.resolve(sameCrop[...], crops: images, accelerated: !accelerated) { _ in
+            [[("independent", 1)]]
+        }
+        #expect(own.first?.first?.text == "independent")
         let second = CTCRecognitionCache(byteLimit: 4096, peers: peers)
         let mixed: [Batch] = [(96, [1][...]), (96, [2][...]), (96, [0][...]), (96, [1][...])]
-        let result = try second.resolve(mixed[...], crops: images, accelerated: true) { work in
+        let result = try second.resolve(mixed[...], crops: images, accelerated: accelerated) { work in
             permitFirst.signal()
             return work.map { [("second-\($0.indices.first!)", 1)] }
         }
