@@ -9,6 +9,7 @@ public struct OCRHints: Sendable {
     public enum Source: Sendable { case archive, liveRing }
     /// Only an actual capture ring hit opts in. Disk, catch-up and on-demand OCR default to stock.
     public var source: Source = .archive
+    package var liveVision: LiveVisionReuse?
     public var hebrewKeyboard: Bool
     public var hebrewApp: Bool
     public var hebrewScript: Bool
@@ -174,6 +175,18 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
         if Task.isCancelled { return OCRExtraction([]) }
         let forceFull = hints.hebrewApp || hints.hebrewKeyboard || hints.hebrewScript
         let maxWidth = forceFull ? 2048 : 1920
+        let reuse = hints.source == .liveRing ? hints.liveVision : nil
+        // English-only exact returns don't need a second engine or a resized bitmap.
+        if !hints.needsHebrew, let reuse, reuse.changedRows.isEmpty {
+            let width = min(image.width, maxWidth)
+            let size = CGSize(width: width, height: max(1, width * image.height / image.width))
+            if let previous = reuse.previous(size: size, maxWidth: maxWidth) {
+                if Task.isCancelled { return OCRExtraction([]) }
+                EnergyCounters.shared.increment(\.liveVisionExact)
+                reuse.save(previous)
+                return OCRExtraction([previous.observation])
+            }
+        }
         // Resize oversized Retina screenshots once so Vision and Rivok do not each pay for a
         // separate CoreGraphics resample pass or hold duplicate full-resolution buffers.
         let prepared: CGImage =
@@ -184,7 +197,7 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
             }
         // Overlap single-threaded CPU FP32 detection with Vision ANE (~190ms hidden inside Vision).
         // Either tier can still succeed alone. Only lease a Hebrew worker when Hebrew OCR is needed.
-        async let visionResult = try? vision.recognizeWithCoverage(prepared, maxWidth: maxWidth)
+        async let visionResult = try? vision.recognizeWithCoverage(prepared, maxWidth: maxWidth, reuse: reuse)
         let leasedIndex: Int? =
             hints.needsHebrew
             ? workerPool.acquire(preferWarm: EnergySwitches.current.warmHebrewWorker)
@@ -215,9 +228,9 @@ public struct BilingualOCRPipeline: DecoupledScreenTextExtracting {
             mixed = nil
         }
         if Task.isCancelled { return OCRExtraction([], failed: false) }
-        return OCRExtraction(
-            [primary?.observation, mixed].compactMap { $0 },
-            failed: primary == nil || (hints.needsHebrew && mixed == nil))
+        let failed = primary == nil || (hints.needsHebrew && mixed == nil)
+        if let primary, !failed { reuse?.save(primary) }
+        return OCRExtraction([primary?.observation, mixed].compactMap { $0 }, failed: failed)
     }
 
     final class HebrewWorkerLeasePool: Sendable {

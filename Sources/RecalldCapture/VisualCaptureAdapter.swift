@@ -7,6 +7,7 @@ import Foundation
 import RecalldCore
 import RecalldMedia
 import ScreenCaptureKit
+import Synchronization
 
 public struct VisualCaptureTelemetry: Sendable, Equatable {
     public let streamRestartsLastMinute: Int
@@ -96,11 +97,32 @@ public enum VisualFilterPlanner: Sendable {
         return blocked
     }
 
-    private static func matchesFrame(_ a: CGRect, _ b: CGRect) -> Bool {
+    static func matchesFrame(_ a: CGRect, _ b: CGRect) -> Bool {
         guard a.width > 0, a.height > 0, b.width > 0, b.height > 0 else { return false }
         let tol: CGFloat = 6
         return abs(a.minX - b.minX) <= tol && abs(a.minY - b.minY) <= tol
             && abs(a.width - b.width) <= tol && abs(a.height - b.height) <= tol
+    }
+
+    /// An AX timeout is not evidence that an excluded browser window became
+    /// public. Carry forward only a confirmed match with the same owner and ID.
+    static func browserMatches(
+        windows: [VisualWindowDescriptor], scan: AXLiteAdapter.BrowserWindowScan,
+        prior: [CGWindowID: pid_t]
+    ) -> (matches: [CGWindowID: pid_t], retained: Bool) {
+        var matches: [CGWindowID: pid_t] = [:]
+        var retained = false
+        guard !scan.bounds.isEmpty || !prior.isEmpty else { return (matches, false) }
+        for window in windows {
+            let pid = window.ownerPID
+            if scan.bounds[pid]?.contains(where: { matchesFrame(window.bounds, $0) }) == true {
+                matches[window.windowID] = pid
+            } else if scan.incomplete.contains(pid) && prior[window.windowID] == pid {
+                retained = true
+                matches[window.windowID] = pid
+            }
+        }
+        return (matches, retained)
     }
 
     public static func excludedWindowIDs(
@@ -160,15 +182,19 @@ public enum VisualFilterPlanner: Sendable {
 
     static func mask(
         runningApps: [pid_t: String], windows: [VisualWindowDescriptor], selfPID: pid_t,
-        exclusions: CaptureExclusions, privateWindowBounds: [pid_t: [CGRect]]
+        exclusions: CaptureExclusions, privateWindowBounds: [pid_t: [CGRect]],
+        browserMatches: [CGWindowID: pid_t] = [:]
     ) -> Mask {
         var blocked = blockedPIDs(runningApps: runningApps, selfPID: selfPID, exclusions: exclusions)
         for w in windows where w.ownerPID > 0 && exclusions.bundles.contains(w.bundleID) {
             blocked.insert(w.ownerPID)
         }
-        let excluded = excludedWindowIDs(
+        var excluded = excludedWindowIDs(
             windows: windows.filter { !blocked.contains($0.ownerPID) },
             exclusions: exclusions, privateWindowBounds: privateWindowBounds)
+        if exclusions.excludePrivateBrowsing {
+            for (id, pid) in browserMatches where !blocked.contains(pid) { excluded.insert(id) }
+        }
         return Mask(blockedPIDs: blocked, excludedWindows: excluded)
     }
 
@@ -295,14 +321,18 @@ public final class VisualCaptureAdapter: VisualCapturing {
     private var pump: Task<Void, Never>?
     private var sink: AsyncStream<CapturedFrame>.Continuation?
     private var exclusions = CaptureExclusions()
-    private var selected: VisualFilterSelection?
+    private var filterState = VisualStreamFilter()
+    private var browserMatches: [CGWindowID: pid_t] = [:]
     private var bundleByPID: [pid_t: String] = [:]
     private var pendingWindows: Set<CGWindowID> = []
     private var previousLocalMask: VisualFilterPlanner.Mask?
     private var unresolvedOwner = false
     private var watchdog = StreamRestartWatchdog()
+    private var refreshGate = VisualRefreshGate()
+    private var counts = VisualFilterCounts()
     private var shareableContentQueries = 0
     private var generation: UInt64 = 0
+    private var visionStream = UUID()
 
     public nonisolated init(framesPerSecond: Double = 0.5) {
         self.fps = Self.effectiveRate(framesPerSecond)
@@ -326,8 +356,9 @@ public final class VisualCaptureAdapter: VisualCapturing {
         let pair = AsyncStream<CapturedFrame>.makeStream(bufferingPolicy: .bufferingNewest(1))
         sink = pair.continuation
         self.exclusions = exclusions
+        let session = refreshGate
         do { try await refresh() } catch {
-            await stop()
+            if refreshGate === session { await stop() }
             throw error
         }
         return pair.stream
@@ -343,15 +374,19 @@ public final class VisualCaptureAdapter: VisualCapturing {
         return map
     }
 
-    private func localWindowDescriptors(from bundlesByPID: [pid_t: String]) -> [VisualWindowDescriptor] {
-        let windows =
-            CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-            as? [[String: Any]] ?? []
+    nonisolated static func localWindowDescriptors(
+        from bundlesByPID: [pid_t: String], owner: pid_t? = nil
+    ) -> [VisualWindowDescriptor]? {
+        guard
+            let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]]
+        else { return nil }
         return windows.compactMap { window in
             guard let id = window[kCGWindowNumber as String] as? Int else { return nil }
+            let ownerPID = window[kCGWindowOwnerPID as String] as? pid_t ?? 0
+            if let owner, ownerPID != owner { return nil }
             let name = (window[kCGWindowName as String] as? String) ?? ""
             let layer = window[kCGWindowLayer as String] as? Int ?? 0
-            let ownerPID = window[kCGWindowOwnerPID as String] as? pid_t ?? 0
             var rect = CGRect.zero
             if let dict = window[kCGWindowBounds as String] as? NSDictionary {
                 _ = CGRectMakeWithDictionaryRepresentation(dict as CFDictionary, &rect)
@@ -364,12 +399,26 @@ public final class VisualCaptureAdapter: VisualCapturing {
 
     /// Called on activation, display changes and changes to window exclusions.
     public func refresh() async throws {
-        guard sink != nil else { return }
+        let session = refreshGate
+        try await session.run {
+            guard self.refreshGate === session, self.sink != nil else { return }
+            try await self.refreshOnce()
+        }
+    }
+
+    private func refreshOnce() async throws {
+        let refreshGeneration = generation
+        defer { counts.tick() }
         let active = NSScreen.main?.cgDirectDisplayID ?? CGMainDisplayID()
         let bundles = runningBundleMap()
         bundleByPID = bundles
         let selfPID = getpid()
-        let localWindows = localWindowDescriptors(from: bundles)
+        guard let localWindows = Self.localWindowDescriptors(from: bundles) else {
+            // A failed snapshot must not silently clear every window exemption.
+            unresolvedOwner = true
+            if current == nil { throw VisualCaptureError.unavailable }
+            return
+        }
         let visibleBrowserPIDs: [pid_t: String] =
             if exclusions.excludePrivateBrowsing {
                 Dictionary(
@@ -382,14 +431,21 @@ public final class VisualCaptureAdapter: VisualCapturing {
             } else {
                 [:]
             }
-        let privateBounds = AXLiteAdapter.privateBrowserWindowBounds(forPIDs: visibleBrowserPIDs)
+        let scan = AXLiteAdapter.browserWindowScan(forPIDs: visibleBrowserPIDs)
+        let (matched, retained) = VisualFilterPlanner.browserMatches(
+            windows: localWindows, scan: scan, prior: browserMatches)
+        if !scan.incomplete.isEmpty { counts.incomplete += 1 }
+        if retained { counts.retained += 1 }
+        if matched != browserMatches { counts.boundsChanges += 1 }
+        browserMatches = matched
         let localMask = VisualFilterPlanner.mask(
             runningApps: bundles, windows: localWindows, selfPID: selfPID,
-            exclusions: exclusions, privateWindowBounds: privateBounds)
+            exclusions: exclusions, privateWindowBounds: [:], browserMatches: matched)
+        if localMask != previousLocalMask || pendingWindows != localMask.excludedWindows { visionStream = UUID() }
         pendingWindows = localMask.excludedWindows
-        if current != nil, !unresolvedOwner,
+        if current != nil, !unresolvedOwner, !filterState.needsReplacement,
             !localMask.needsRefresh(
-                previous: previousLocalMask, applied: selected, display: active, windows: localWindows)
+                previous: previousLocalMask, applied: filterState.selection, display: active, windows: localWindows)
         {
             return
         }
@@ -399,6 +455,7 @@ public final class VisualCaptureAdapter: VisualCapturing {
         }
         shareableContentQueries += 1
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard sink != nil, generation == refreshGeneration else { return }
         guard let display = content.displays.first(where: { $0.displayID == active }) ?? content.displays.first
         else { throw VisualCaptureError.noDisplay }
         // Some window owners are absent from the application list during launch.
@@ -420,10 +477,11 @@ public final class VisualCaptureAdapter: VisualCapturing {
         }
         let scMask = VisualFilterPlanner.mask(
             runningApps: appMap, windows: scWindows, selfPID: selfPID, exclusions: exclusions,
-            privateWindowBounds: privateBounds)
+            privateWindowBounds: scan.bounds)
         let blocked = scMask.blockedPIDs.compactMap { apps[$0] }
         let nativeBlockedPIDs = Set(blocked.map(\.processID))
         let requiredIDs = scMask.excludedWindows.union(localMask.excludedWindows)
+        if pendingWindows != requiredIDs || unresolvedOwner { visionStream = UUID() }
         pendingWindows = requiredIDs
         var exceptions: [SCWindow] = []
         unresolvedOwner = false
@@ -444,15 +502,43 @@ public final class VisualCaptureAdapter: VisualCapturing {
             width: (filter.contentRect.width * scale).rounded(),
             height: (filter.contentRect.height * scale).rounded())
         let next = mask.selection(display: display.displayID, pixels: size, scale: scale)
-        guard selected != next else {
+        let action = filterState.action(for: next)
+        guard action != .keep else {
             previousLocalMask = localMask
             return
+        }
+        if let selected = filterState.selection {
+            if selected.blockedPIDs != next.blockedPIDs { counts.ownerChanges += 1 }
+            if selected.excludedWindows != next.excludedWindows { counts.windowChanges += 1 }
+        }
+        if action == .update, let stream = current {
+            guard filterState.beginUpdate(nowNS: Int64(DispatchTime.now().uptimeNanoseconds)) else { return }
+            visionStream = UUID()
+            do {
+                try await stream.updateContentFilter(filter)
+                guard current === stream, generation == refreshGeneration, sink != nil else { return }
+                // SCStreamFrameInfo.displayTime is raw mach absolute time. Ignore
+                // every frame displayed before the new filter was acknowledged.
+                let boundary = mach_absolute_time()
+                filterState.commit(next, after: boundary)
+                output?.filterBoundary.store(boundary, ordering: .releasing)
+                previousLocalMask = localMask
+                counts.updates += 1
+                return
+            } catch {
+                guard current === stream, generation == refreshGeneration, sink != nil else { return }
+                filterState.failUpdate()
+                counts.failures += 1
+                // The native selection is unknown. Never resume on the old mask.
+                // Fall through to the watchdog-protected clean start.
+            }
         }
         if current != nil, !watchdog.recordRestart(nowNS: Int64(DispatchTime.now().uptimeNanoseconds)) {
             return
         }
+        if current != nil { counts.replacements += 1 }
         await disconnect()
-        guard sink != nil else { return }
+        guard sink != nil, generation == refreshGeneration &+ 1 else { return }
         let configuration = SCStreamConfiguration()
         configuration.width = Int(size.width)
         configuration.height = Int(size.height)
@@ -469,21 +555,27 @@ public final class VisualCaptureAdapter: VisualCapturing {
         try stream.addStreamOutput(delegate, type: .screen, sampleHandlerQueue: queue)
         current = stream
         output = delegate
-        try await stream.startCapture()
-        selected = next
-        previousLocalMask = localMask
         let token = generation
+        try await stream.startCapture()
+        guard current === stream, generation == token, sink != nil else { return }
+        filterState.start(next)
+        previousLocalMask = localMask
         pump = Task { [weak self] in
             for await sample in frames.stream {
                 guard let self, self.generation == token, !Task.isCancelled else { return }
-                self.publish(sample, selection: next)
+                self.publish(sample)
             }
             guard let self, self.generation == token else { return }
             self.sink?.finish()
         }
     }
 
-    private func publish(_ sample: ScreenSample, selection: VisualFilterSelection) {
+    private func publish(_ sample: ScreenSample) {
+        guard !refreshGate.running, let selection = filterState.selectionForSample(displayTime: sample.displayTime)
+        else {
+            counts.late += 1
+            return
+        }
         let selfPID = getpid()
         guard !unresolvedOwner, let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != selfPID
         else { return }
@@ -531,31 +623,39 @@ public final class VisualCaptureAdapter: VisualCapturing {
                 uuid: uuid, width: sample.pixels.size.width,
                 height: sample.pixels.size.height, scale: selection.scale),
             bundle: bundle, app: app.localizedName ?? bundle, title: title, window: windowID)
-        sink?.yield(
-            CapturedFrame(
-                frame: frame, displayID: id, pid: pid, pixels: sample.pixels,
-                dirtyRects: sample.dirtyRects, hebrewKeyboard: OCRHints.currentKeyboardIsHebrew()))
+        var captured = CapturedFrame(
+            frame: frame, displayID: id, pid: pid, pixels: sample.pixels,
+            dirtyRects: sample.dirtyRects, hebrewKeyboard: OCRHints.currentKeyboardIsHebrew())
+        captured.visionStream = visionStream
+        sink?.yield(captured)
+        counts.published += 1
     }
 
     private func disconnect() async {
         generation &+= 1
+        visionStream = UUID()
         pump?.cancel()
         pump = nil
-        selected = nil
+        filterState.start(nil)
         previousLocalMask = nil
-        if let current {
-            try? await current.stopCapture()
-            if let output { try? current.removeStreamOutput(output, type: .screen) }
-        }
-        output?.sink.finish()
+        let stream = current
+        let delegate = output
         output = nil
         current = nil
+        if let stream {
+            try? await stream.stopCapture()
+            if let delegate { try? stream.removeStreamOutput(delegate, type: .screen) }
+        }
+        delegate?.sink.finish()
     }
 
     public func stop() async {
         sink?.finish()
         sink = nil
         watchdog.reset()
+        refreshGate = VisualRefreshGate()
+        browserMatches.removeAll()
+        filterState = VisualStreamFilter()
         pendingWindows.removeAll()
         unresolvedOwner = false
         await disconnect()
@@ -566,10 +666,22 @@ private struct ScreenSample: Sendable {
     let pixels: CVReadOnlyPixelBuffer
     let timeMS: Int64
     let monotonicNS: Int64
+    let displayTime: UInt64
     let dirtyRects: [CGRect]
 }
 
 enum ScreenBuffer {
+    // A new native mask can reveal a static area without dirty rectangles.
+    // Discard stale frames before copying. The main actor checks the time
+    // again, since a filter change can race with copying or queuing.
+    static func shouldCopy(
+        status: SCFrameStatus, dirty: [CGRect]?, displayTime: UInt64,
+        boundary: UInt64, lastCopiedBoundary: UInt64?
+    ) -> Bool {
+        guard displayTime == 0 || displayTime > boundary else { return false }
+        return changed(status: status, dirty: dirty, first: lastCopiedBoundary != boundary)
+    }
+
     static func changed(status: SCFrameStatus, dirty: [CGRect]?, first: Bool) -> Bool {
         guard status == .complete || status == .started else { return false }
         return first || dirty == nil || dirty?.contains(where: { !$0.isEmpty }) == true
@@ -595,7 +707,8 @@ enum ScreenBuffer {
 
 private final class ScreenOutput: NSObject, SCStreamOutput, SCStreamDelegate {
     let sink: AsyncStream<ScreenSample>.Continuation
-    private var first = true  // Only read/written on the serial screen queue.
+    let filterBoundary = Atomic<UInt64>(0)
+    private var lastCopiedBoundary: UInt64?  // Only touched on the serial screen queue.
 
     init(sink: AsyncStream<ScreenSample>.Continuation) { self.sink = sink }
 
@@ -606,19 +719,24 @@ private final class ScreenOutput: NSObject, SCStreamOutput, SCStreamDelegate {
             let raw = info[.status] as? Int, let status = SCFrameStatus(rawValue: raw)
         else { return }
         let dirty = ScreenBuffer.rects(info[.dirtyRects])
-        guard ScreenBuffer.changed(status: status, dirty: dirty, first: first),
+        let boundary = filterBoundary.load(ordering: .acquiring)
+        let host = info[.displayTime] as? UInt64 ?? 0
+        guard
+            ScreenBuffer.shouldCopy(
+                status: status, dirty: dirty, displayTime: host, boundary: boundary,
+                lastCopiedBoundary: lastCopiedBoundary),
             let ready = ScreenBuffer.adopt(sampleBuffer)
         else { return }
         let now = Int64(DispatchTime.now().uptimeNanoseconds)
-        let host = info[.displayTime] as? UInt64 ?? 0
         let ns = host == 0 ? now : Int64((AVAudioTime.seconds(forHostTime: host) * 1e9).rounded())
         let utc = Timestamp.now - (now - ns) / 1_000_000
         guard let pixels = try? ready.content.ownedCopy() else {
             sink.finish()
             return
         }
-        first = false
-        sink.yield(ScreenSample(pixels: pixels, timeMS: utc, monotonicNS: ns, dirtyRects: dirty ?? []))
+        lastCopiedBoundary = boundary
+        sink.yield(
+            ScreenSample(pixels: pixels, timeMS: utc, monotonicNS: ns, displayTime: host, dirtyRects: dirty ?? []))
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) { sink.finish() }

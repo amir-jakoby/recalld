@@ -211,6 +211,20 @@ struct RecalldEmbedTests {
         try data.write(to: url)
     }
 
+    @Test func bothActivationModesHandleOddWidthsAtMaximumScratchCapacity() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Self.makeSyntheticWeightsFile(at: url, ffn: 129)
+        for exact in [false, true] {
+            let encoder = try BekkoEncoder(url: url, maxSequenceLength: 128, exactGELU: exact)
+            let ids = (0..<128).map { Int64($0 % 64) }
+            let first = try encoder.embed(ids)
+            #expect(QuantizedVectorCodec.encode(first) != nil)
+            _ = try encoder.embed([1, 2, 3])
+            #expect(try encoder.embed(ids) == first)
+        }
+    }
+
     @Test func encoderHandles128TokensLocalMaskBoundaryAndConcurrentTSanCalls() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("recalld-enc-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

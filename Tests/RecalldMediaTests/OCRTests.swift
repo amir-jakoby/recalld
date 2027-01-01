@@ -76,6 +76,85 @@ struct OCRTests {
         try verify(await VisionOCREngine().recognize(image))
     }
 
+    @Test func liveVisionBandExpandsInPreparedCoordinates() {
+        let ticket = LiveVisionReuse(
+            key: .init(segmentID: 1, chunkID: 1, hints: OCRHints()), target: LiveVisionSlot(),
+            sourceHeight: 840, source: LiveVisionSlot(), changedRows: 400..<420)
+        func allowed(_ y: CGFloat) -> Bool {
+            ticket.unchanged(CGRect(x: 5, y: y, width: 100, height: 12), height: 420)
+        }
+        #expect(allowed(156))
+        #expect(!allowed(157))
+        #expect(!allowed(209))
+        #expect(!allowed(241))
+        #expect(allowed(242))
+        #expect(!allowed(-1))
+        #expect(!allowed(409))
+    }
+
+    @Test(.enabled(if: Self.supportsVisionCompiler, "Vision E5RT compiler unavailable on this host"))
+    func liveVisionMatchesAllCoverageAfterEditsAndExactReturns() async throws {
+        let (image, _) = try render()
+        let size = CGSize(width: image.width, height: image.height)
+        let engine = VisionOCREngine()
+        let slot = LiveVisionSlot()
+        let key = LiveVisionReuse.Key(segmentID: 1, chunkID: 1, hints: OCRHints())
+        let first = LiveVisionReuse(key: key, target: slot, sourceHeight: 420)
+        let value = try await engine.recognizeWithCoverage(image, reuse: first)
+        #expect(!value.rows.isEmpty)
+        first.save(value)
+        func compare(_ a: VisionCoverage, _ b: VisionCoverage) {
+            #expect(a.observation.text.utf8.elementsEqual(b.observation.text.utf8))
+            #expect(a.observation.lines == b.observation.lines)
+            #expect(a.latinRegions == b.latinRegions)
+            #expect(a.latinWords == b.latinWords)
+            #expect(a.strictASCII == b.strictASCII)
+        }
+        let exact = LiveVisionReuse(
+            key: key, target: LiveVisionSlot(), sourceHeight: 420, source: slot, changedRows: 0..<0)
+        compare(try await engine.recognizeWithCoverage(image, reuse: exact), value)
+        let context = try StillStore.canvas(width: 1000, height: 420)
+        context.draw(image, in: CGRect(origin: .zero, size: size))
+        context.setFillColor(gray: 0.3, alpha: 1)
+        context.fill(CGRect(x: 5, y: 5, width: 50, height: 10))
+        let changed = try #require(context.makeImage())
+        let patch = LiveVisionReuse(
+            key: key, target: LiveVisionSlot(), sourceHeight: 420, source: slot, changedRows: 405..<415)
+        let stock = try await engine.recognizeWithCoverage(changed)
+        compare(try await engine.recognizeWithCoverage(changed, reuse: patch), stock)
+        slot.retire()
+        #expect(exact.previous(size: size, maxWidth: 2048) == nil)
+    }
+
+    @Test(.enabled(if: Self.supportsVisionCompiler, "Vision E5RT compiler unavailable on this host"))
+    func liveVisionPublishesOnlyCompletedLiveResults() async throws {
+        let (image, _) = try render()
+        let empty = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let pipeline = BilingualOCRPipeline(models: LocalModels(root: empty))
+        for (live, bilingual) in [(true, false), (true, true), (false, false)] {
+            var hints = OCRHints(alwaysBilingual: bilingual)
+            hints.source = live ? .liveRing : .archive
+            let key = LiveVisionReuse.Key(segmentID: 1, chunkID: 2, hints: hints)
+            let target = LiveVisionSlot()
+            hints.liveVision = LiveVisionReuse(key: key, target: target, sourceHeight: image.height)
+            let first = await pipeline.recognize(image, hints: hints)
+            #expect(first.failed == bilingual)
+            #expect(first.observations.map(\.source) == [.visionOCR])
+            #expect((target.available(for: key) == true) == (live && !bilingual))
+            if live && !bilingual {
+                let next = LiveVisionSlot()
+                hints.liveVision = LiveVisionReuse(
+                    key: key, target: next, sourceHeight: image.height, source: target, changedRows: 0..<0)
+                let repeated = await pipeline.recognize(image, hints: hints)
+                #expect(!repeated.failed)
+                #expect(repeated.observations.first?.lines == first.observations.first?.lines)
+                try verify(#require(repeated.observations.first))
+                #expect(next.available(for: key) == true)
+            }
+        }
+        await pipeline.releaseMemory()
+    }
+
     @Test(.enabled(if: Self.supportsVisionCompiler, "Vision E5RT compiler unavailable on this host"))
     func missingHebrewModelKeepsVisionOutput() async throws {
         let (image, _) = try render()

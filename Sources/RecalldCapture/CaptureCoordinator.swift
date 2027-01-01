@@ -4,6 +4,48 @@ import RecalldCore
 import RecalldEmbed
 import RecalldMedia
 import Synchronization
+import os
+
+/// Cumulative diagnostics for the existing five-second heartbeat. Never
+/// identify a window, a site, the kind of exclusion, or an individual event.
+struct FrameAdmissionCounts: Sendable {
+    private static let log = Logger(subsystem: "com.amirjakoby.recalld", category: "FrameAdmission")
+    private var ticks = 0
+    var received = 0
+    var saved = 0
+    var withheld = 0
+    var unverified = 0
+    var focusFailures = 0
+    var chromeFailures = 0
+    var windowFailures = 0
+    var omittedPage = 0
+    var failed = 0
+
+    mutating func reject(_ context: AXSnapshot?) {
+        unverified += 1
+        switch context?.verificationFailure {
+        case .focus: focusFailures += 1
+        case .chrome: chromeFailures += 1
+        case .window: windowFailures += 1
+        case nil: break
+        }
+    }
+
+    mutating func tick() {
+        ticks += 1
+        if ticks.isMultiple(of: 12) { report() }
+    }
+
+    private func report() {
+        Self.log.debug(
+            """
+            received=\(received, privacy: .public) saved=\(saved, privacy: .public) withheld=\(withheld, privacy: .public) \
+            unverified=\(unverified, privacy: .public) omitted=\(omittedPage, privacy: .public) failed=\(failed, privacy: .public) \
+            focus=\(focusFailures, privacy: .public) chrome=\(chromeFailures, privacy: .public) window=\(windowFailures, privacy: .public)
+            """
+        )
+    }
+}
 
 private final class NeuralAllowBox: Sendable {
     let state = Mutex<(locked: Bool, displayAsleep: Bool)>((false, false))
@@ -71,6 +113,7 @@ public actor CaptureCoordinator {
     }
     private var excludePrivateBrowsing = true
     private var privateWindows: Set<PrivateWindowKey> = []
+    private(set) var admission = FrameAdmissionCounts()
     private var indexingActive = false
     private var lastFreeBytes: Int64?
     private var lastFreeBytesNS: Int64?
@@ -372,6 +415,7 @@ public actor CaptureCoordinator {
         await gate.enter()
         defer { gate.leave() }
         guard token == session && runtime != nil else { return }
+        if active { admission.tick() }
         do { try await evaluate() } catch { lastError = "heartbeat_failed" }
     }
 
@@ -819,24 +863,33 @@ public actor CaptureCoordinator {
         defer { gate.leave() }
         guard generation == token && active && !Task.isCancelled else { return }
         var input = captured
-        guard !exclusions.excludes(bundle: input.frame.bundle, title: input.frame.title) else { return }
+        admission.received += 1
+        guard !exclusions.excludes(bundle: input.frame.bundle, title: input.frame.title) else {
+            admission.withheld += 1
+            return
+        }
         let isKnownBrowser = PrivateBrowsingDetector.isKnownBrowser(bundleID: input.frame.bundle)
         let windowKey = input.frame.window > 0 ? PrivateWindowKey(pid: input.pid, windowID: input.frame.window) : nil
-        let context = await ax.read(pid: input.pid)
+        let requireProof = exclusions.excludePrivateBrowsing && isKnownBrowser && ax.isTrusted
+        let context = await ax.read(pid: input.pid, frame: input.frame)
         if let title = context?.title { input.frame.title = title }
         if let url = context?.url { input.frame.url = url }
         if exclusions.excludePrivateBrowsing {
             if context?.isPrivateWindow == true {
+                admission.withheld += 1
                 if let windowKey { privateWindows.insert(windowKey) }
                 return
             }
             if isKnownBrowser {
                 if let windowKey, privateWindows.contains(windowKey), context?.privateCheckComplete != true {
+                    admission.reject(context)
                     return
                 }
                 // Fail closed when Accessibility is trusted but a known browser's AX check timed out
                 // or could not inspect the window (e.g. page-load stall or new Incognito tab transition).
-                if ax.isTrusted, context == nil || context?.privateCheckComplete == false {
+                let trusted = ax.isTrusted
+                if requireProof || trusted, !trusted || context?.privateCheckComplete != true {
+                    admission.reject(context)
                     return
                 }
                 if let windowKey, context?.privateCheckComplete == true {
@@ -844,7 +897,10 @@ public actor CaptureCoordinator {
                 }
             }
         }
-        guard !exclusions.excludes(bundle: input.frame.bundle, title: input.frame.title) else { return }
+        guard !exclusions.excludes(bundle: input.frame.bundle, title: input.frame.title) else {
+            admission.withheld += 1
+            return
+        }
         let hints = OCRHints(
             title: input.frame.title, axText: context?.text ?? "",
             hebrewKeyboard: input.hebrewKeyboard, hebrewApp: hebrewApps.contains(input.frame.bundle),
@@ -854,6 +910,8 @@ public actor CaptureCoordinator {
                 frame: input.frame, pixels: input.pixels,
                 displayID: input.displayID, hebrewHint: hints.needsHebrew)
             liveFrames.insert(input, id: written.id)
+            admission.saved += 1
+            if context?.omittedPage == true { admission.omittedPage += 1 }
             if lastError == "frame_write_failed" || lastError == "thumbnail_failed" { lastError = nil }
             if written.thumbnailFailed { lastError = "thumbnail_failed" }
             try? gaps.end("visual", "frame_write_failed", at: input.frame.timeMS)
@@ -867,7 +925,9 @@ public actor CaptureCoordinator {
             await indexer.schedulePictures()
         } catch ArchiveError.denied {
             // A newly enabled exclusion can arrive before the next stream refresh.
+            admission.withheld += 1
         } catch {
+            admission.failed += 1
             lastError = "frame_write_failed"
             try? gaps.start("visual", "frame_write_failed", at: input.frame.timeMS)
         }

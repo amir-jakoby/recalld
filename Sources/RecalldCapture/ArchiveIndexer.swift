@@ -128,6 +128,7 @@ actor ArchiveIndexer {
             schedulePictures()
         } else if wasPictures && !forceDrainPictures {
             self.pictures?.cancel()
+            frames.retireVision()
             fuzzyAnchor = nil
             appLumaLRU.removeAll()
             windowHebrewState.removeAll()
@@ -160,6 +161,7 @@ actor ArchiveIndexer {
     func suspendScreenIndexing() async {
         editingScreens = true
         pictures?.cancel()
+        frames.retireVision()
         await pictures?.value
         decoder = HEVCDecoder()
         segmentVisuals.removeAll()
@@ -480,7 +482,13 @@ actor ArchiveIndexer {
                     // The same batch can mix ring hits and disk decodes. Remember this
                     // snapshot even if the ring advances while we await a different frame.
                     if live != nil && !forceDrainPictures { job.hints.source = .liveRing }
+                    let allowReuse =
+                        job.hints.source == .liveRing && !Self.videoCallBundles.contains(job.bundleID)
+                        && EnergySwitches.current.liveVisionReuse
                     if let live {
+                        if allowReuse {
+                            live.vision.prepare(.init(segmentID: job.segmentID, chunkID: job.chunkID, hints: job.hints))
+                        }
                         EnergyCounters.shared.increment(\.nv12TicksTotal)
                         if deduplicatePictures, let previous = segmentVisuals[job.segmentID],
                             previous.hebrew == job.hints.needsHebrew, previous.frameID != job.id,
@@ -559,6 +567,10 @@ actor ArchiveIndexer {
                     if isDuplicateFrame(job, image: image, live: live) {
                         skipped.append((job.id, job.hints.needsHebrew))
                         continue
+                    }
+                    if let live, allowReuse {
+                        job.hints.liveVision = frames.visionReuse(
+                            for: live, segmentID: job.segmentID, chunkID: job.chunkID, hints: job.hints)
                     }
                     readyForOCR.append((job, image))
                     if readyForOCR.count >= maxConcurrentOCR { break }

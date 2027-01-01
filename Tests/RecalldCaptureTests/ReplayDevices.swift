@@ -54,6 +54,9 @@ final class ReplayClock: CaptureEnvironment {
 
 final class ReplayAX: AXInspecting {
     let reads = Mutex(0)
+    let trusted = Mutex(true)
+    let trustOnRead = Mutex<Bool?>(nil)
+    var isTrusted: Bool { trusted.withLock { $0 } }
     // A frame can remain queued after send returns. Consume one scripted
     // snapshot per inspection, even if the producer has already moved on.
     let snapshots = Mutex<[AXSnapshot]>([])
@@ -61,6 +64,7 @@ final class ReplayAX: AXInspecting {
     let scriptedReplies = Mutex<[AXSnapshot?]>([])
     func read(pid: pid_t) async -> AXSnapshot? {
         reads.withLock { $0 += 1 }
+        if let next = trustOnRead.withLock({ $0 }) { trusted.withLock { $0 = next } }
         if let reply = scriptedReplies.withLock({ $0.isEmpty ? nil : Optional($0.removeFirst()) }) {
             return reply
         }

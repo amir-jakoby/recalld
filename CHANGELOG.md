@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.16] - 2027-01-01
+
+### Fixed
+
+- Fixed a cause of gaps in browser history when the Mac is idle. Recalld checks the foreground browser window directly. If page text or a URL is slow to load, a verified frame can still be saved and searched with OCR. Recalld continues to skip private windows and frames it cannot verify while Accessibility is enabled.
+- Changing which windows are excluded no longer requires restarting screen capture on an unchanged display. Recalld discards frames that precede confirmation of the new filter.
+
+### Changed
+
+- Live OCR can reuse verified results from recent frames. Video indexing keeps its existing reader.
+- Search indexing uses less temporary memory and does less work per embedding while preserving the existing search vectors.
+
 ## [0.1.15] - 2026-12-31
 
 ### Fixed
@@ -172,7 +184,8 @@ Initial public release of `recalld` — a local-first macOS visual and audio mem
 - **13-tool read-only stdio MCP server & CLI:** `recalld` helper binary with `--since`/`--apps` scoping and separate `audit.db`.
 - **Verification & licensing:** Deterministic replay harness, ASan/TSan CI, TLA+ formal models, SLSA release attestations, Apple Developer ID signing/notarization, and Apache-2.0 license.
 
-[Unreleased]: https://github.com/amir-jakoby/recalld/compare/v0.1.15...HEAD
+[Unreleased]: https://github.com/amir-jakoby/recalld/compare/v0.1.16...HEAD
+[0.1.16]: https://github.com/amir-jakoby/recalld/compare/v0.1.15...v0.1.16
 [0.1.15]: https://github.com/amir-jakoby/recalld/compare/v0.1.14...v0.1.15
 [0.1.14]: https://github.com/amir-jakoby/recalld/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/amir-jakoby/recalld/compare/v0.1.12...v0.1.13

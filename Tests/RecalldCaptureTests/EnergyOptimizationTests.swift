@@ -306,6 +306,186 @@ struct EnergyOptimizationTests {
         #expect(inv.bundles.isEmpty && inv.pidMap.isEmpty)
     }
 
+    @Test func liveVisionComparesAllRowsIncludingChromaAndAttachments() throws {
+        let a = try make420vBuffer(width: 128, height: 96)
+        let b = try make420vBuffer(width: 128, height: 96)
+        let y = try make420vBuffer(width: 128, height: 96) { bytes, stride in
+            bytes[stride * 31 + 127] &+= 1
+        }
+        let uv = try make420vBuffer(
+            width: 128, height: 96, mutateUV: { bytes, stride in bytes[stride * 41 + 127] &+= 1 })
+        let both = try make420vBuffer(
+            width: 128, height: 96, mutateY: { bytes, _ in bytes[0] &+= 1 },
+            mutateUV: { bytes, stride in bytes[stride * 47] &+= 1 })
+        let matrix = try make420vBuffer(width: 128, height: 96, matrix: kCVImageBufferYCbCrMatrix_ITU_R_601_4)
+        #expect(a.visionChangedRows(from: b)?.isEmpty == true)
+        #expect(a.visionChangedRows(from: y) == 31..<32)
+        #expect(a.visionChangedRows(from: uv) == 82..<84)
+        #expect(a.visionChangedRows(from: both) == 0..<96)
+        #expect(a.visionChangedRows(from: matrix) == nil)
+        #expect(a.visionChangedRows(from: try make420vBuffer(width: 64, height: 96)) == nil)
+    }
+
+    @Test func liveVisionScopeAndRingLifetime() throws {
+        let pixels = try make420vBuffer(width: 128, height: 96)
+        let alternate = try make420vBuffer(width: 128, height: 96, yFill: 90)
+        let stream = UUID()
+        let ring = LiveFrameRing()
+        let size = CGSize(width: 128, height: 96)
+        var live = OCRHints()
+        live.source = .liveRing
+        var otherLanguage = live
+        otherLanguage.hebrewScript = true
+        func sample(_ id: Int64, pixels: CVReadOnlyPixelBuffer) -> CapturedFrame {
+            let frame = Frame(
+                timeMS: 2000 * id, monotonicNS: 2_000_000_000 * id,
+                display: Display(uuid: "unit", width: 128, height: 96, scale: 2),
+                bundle: "app.example", app: "Sample", title: "Café", window: 17)
+            var f = CapturedFrame(frame: frame, displayID: 5, pid: 8, pixels: pixels)
+            f.visionStream = stream
+            return f
+        }
+        let payload = VisionCoverage(
+            observation: Observation(.visionOCR, "Local only"), latinRegions: [], latinWords: [], strictASCII: [],
+            size: size, maxWidth: 1920, rows: [:])
+        func ticket(_ id: Int64, _ hints: OCRHints, segment: Int64 = 1, chunk: Int64 = 1) throws -> LiveVisionReuse? {
+            let snap = try #require(ring.snapshot(id: id))
+            return ring.visionReuse(for: snap, segmentID: segment, chunkID: chunk, hints: hints)
+        }
+        ring.insert(sample(1, pixels: pixels), id: 1)
+        #expect(try ticket(1, OCRHints()) == nil)
+        let first = try #require(try ticket(1, live))
+        first.save(payload)
+        ring.insert(sample(2, pixels: alternate), id: 2)
+        let second = try #require(try ticket(2, live))
+        #expect(second.previous(size: size, maxWidth: 1920) == nil)
+        #expect(!second.recordsRows)
+        second.save(payload)
+        ring.insert(sample(3, pixels: pixels), id: 3)
+        let third = try #require(try ticket(3, live))
+        #expect(third.changedRows.isEmpty)
+        #expect(third.recordsRows)
+        #expect(third.previous(size: size, maxWidth: 1920)?.observation.text == "Local only")
+        #expect(third.previous(size: size, maxWidth: 2048) == nil)
+        #expect(third.previous(size: .zero, maxWidth: 1920) == nil)
+        #expect(try ticket(3, otherLanguage)?.previous(size: size, maxWidth: 1920) == nil)
+        #expect(try ticket(3, live, segment: 2)?.previous(size: size, maxWidth: 1920) == nil)
+        #expect(try ticket(3, live, chunk: 2)?.previous(size: size, maxWidth: 1920) == nil)
+        ring.discard(in: 4000..<4001)
+        first.save(payload)
+        #expect(third.previous(size: size, maxWidth: 1920) == nil)
+        #expect(try ticket(3, live)?.previous(size: size, maxWidth: 1920) == nil)
+        let mutations: [(inout CapturedFrame) -> Void] = [
+            { $0.visionStream = nil }, { $0.visionStream = UUID() }, { $0.frame.window += 1 },
+            { $0.frame.display.scale = 1 }, { $0.frame.title = "Cafe\u{301}" }, { $0.frame.url = "example.test" },
+            { $0.frame.bundle = "app.other" }, { $0.frame.monotonicNS = 12_000_000_000 },
+            { $0.frame.monotonicNS = 1 },
+        ]
+        for change in mutations {
+            ring.clear()
+            ring.insert(sample(1, pixels: pixels), id: 1)
+            try #require(try ticket(1, live)).save(payload)
+            var next = sample(2, pixels: pixels)
+            change(&next)
+            ring.insert(next, id: 2)
+            #expect(try ticket(2, live)?.previous(size: size, maxWidth: 1920) == nil)
+        }
+        ring.clear()
+        ring.insert(sample(1, pixels: pixels), id: 1)
+        let pending = try #require(try ticket(1, live))
+        pending.save(payload)
+        ring.insert(sample(2, pixels: pixels), id: 2)
+        let identical = try #require(try ticket(2, live))
+        #expect(identical.previous(size: size, maxWidth: 1920) != nil)
+        for id in 3...4 { ring.insert(sample(Int64(id), pixels: pixels), id: Int64(id)) }
+        pending.save(payload)
+        #expect(identical.previous(size: size, maxWidth: 1920) == nil)
+        ring.clear()
+        #expect(ring.latest == nil)
+        // A skipped duplicate or an unfinished sibling can be crossed only
+        // after it was admitted to this exact context. Never infer a match.
+        ring.insert(sample(1, pixels: pixels), id: 1)
+        try #require(try ticket(1, live)).save(payload)
+        ring.insert(sample(2, pixels: alternate), id: 2)
+        let middle = try #require(ring.latest)
+        ring.insert(sample(3, pixels: pixels), id: 3)
+        #expect(try ticket(3, live)?.previous(size: size, maxWidth: 1920) == nil)
+        middle.vision.prepare(.init(segmentID: 1, chunkID: 1, hints: live))
+        let acrossGap = try #require(try ticket(3, live))
+        #expect(acrossGap.previous(size: size, maxWidth: 1920) != nil)
+        middle.vision.prepare(.init(segmentID: 1, chunkID: 2, hints: live))
+        #expect(try ticket(3, live)?.previous(size: size, maxWidth: 1920) == nil)
+        ring.retireVision()
+        #expect(acrossGap.previous(size: size, maxWidth: 1920) == nil)
+        #expect(ring.latest?.id == 3)
+    }
+
+    @Test(arguments: [false, true])
+    func liveVisionIndexerAdmitsReturnAndCrossesOnlyVerifiedSkippedFrames(forceStills: Bool) async throws {
+        actor Probe: ScreenTextExtracting {
+            var outcomes: [String] = []
+            func warmUp() async {}
+            func recognize(_ image: CGImage, hints: OCRHints) async -> OCRExtraction {
+                let size = CGSize(width: image.width, height: image.height)
+                let result = Observation(.visionOCR, "Synthetic text")
+                guard let ticket = hints.liveVision else {
+                    outcomes.append("off")
+                    return OCRExtraction([result])
+                }
+                if ticket.previous(size: size, maxWidth: 1920) != nil {
+                    outcomes.append(ticket.changedRows.isEmpty ? "exact" : "band")
+                } else {
+                    outcomes.append("new")
+                }
+                ticket.save(
+                    VisionCoverage(
+                        observation: result, latinRegions: [], latinWords: [], strictASCII: [], size: size,
+                        maxWidth: 1920, rows: [:]))
+                return OCRExtraction([result])
+            }
+        }
+        let store = try captureStore()
+        let frames = LiveFrameRing()
+        let probe = Probe()
+        let indexer = ArchiveIndexer(
+            store: store, frames: frames, ocr: probe, speech: ReplaySpeech(), deduplicatePictures: true)
+        let writer =
+            forceStills
+            ? HEVCChunkWriter(store: store) { _, _ in throw VideoError.status(-12908) }
+            : HEVCChunkWriter(store: store)
+        var chunks: [Int64] = []
+        let a = try make420vBuffer(width: 640, height: 360, yFill: 80)
+        let b = try make420vBuffer(width: 640, height: 360, yFill: 180)
+        let c = try make420vBuffer(width: 640, height: 360, yFill: 80) { bytes, stride in
+            for i in (140 * stride)..<(220 * stride) { bytes[i] = 200 }
+        }
+        let stream = UUID()
+        for (index, pixels) in [a, b, a, a, c, b].enumerated() {
+            var input = captureFrame(Int64(index), pixels: pixels, bundle: index == 5 ? "us.zoom.xos" : "app.test")
+            input.visionStream = stream
+            let written = try await writer.append(frame: input.frame, pixels: pixels, hebrewHint: false)
+            chunks.append(written.chunkID)
+            frames.insert(input, id: written.id)
+            // Enabling starts the initial scan. Publish the first ring entry
+            // before that scan can race ahead and read the finalized still from disk.
+            if index == 0 {
+                await indexer.setEnabled(true)
+            } else {
+                await indexer.schedulePictures()
+            }
+            await indexer.waitUntilIdle()
+        }
+        await indexer.setEnabled(false)
+        try await writer.seal()
+        var expected = ["new", "new", "exact", "band", "off"]
+        if forceStills { #expect(Set(chunks).count == 6) }
+        if chunks[0] != chunks[2] { expected[2] = "new" }
+        if chunks[2] != chunks[4] { expected[3] = "new" }
+        if !EnergySwitches.current.liveVisionReuse { expected = Array(repeating: "off", count: 5) }
+        let actual = await probe.outcomes
+        #expect(actual == expected)
+    }
+
     private func make420vBuffer(
         width: Int = 1920, height: Int = 1200, yFill: UInt8 = 128, cbFill: UInt8 = 128, crFill: UInt8 = 128,
         matrix: CFString? = kCVImageBufferYCbCrMatrix_ITU_R_709_2,

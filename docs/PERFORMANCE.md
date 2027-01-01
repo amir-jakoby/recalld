@@ -84,7 +84,15 @@ Release builds contain no Rivok weights. For a local comparison, `RECALLD_LIVE_C
 
 With the same scratch models and environment, run `liveCTCPairedScreens` in Release. It compares two simultaneous frames against independent stock reads with no cache. The fixture checks text, confidence bits and position data. Compare the `PAIRED` lines for two disjoint 160-word frames, two with 144 common words and two 600-word frames with 580 common words. Scheduling can affect inference counts. Use repeated runs on the same hardware and compare both CPU time and wall time.
 
+### Reusing live Vision results
+
+After duplicate detection, the live reader can consult the two preceding capture slots for up to eight seconds. A match requires the same filtered stream, window, display, segment, movie chunk and language settings. Both NV12 planes and their attachments must match for a full return. A changed image always gets a new full-page read. The reader can reuse word boxes outside changed rows only when the surrounding pixels, line bounds, UTF-8 bytes, confidence and Vision candidate all agree. Hebrew recognition still runs when requested.
+
+The ring keeps results in memory and releases them on eviction, pause, screen deletion or suspension of screen indexing. Video indexing, manual screenshot selection and export use their existing paths. Set `RECALLD_ENERGY_LIVE_VISION=0` in a scratch process to disable reuse. Compare the `live_vision_exact` and `live_vision_rows` counters separately for returns to an earlier screen, small edits and scrolling. Run `swift test --filter liveVision` in an isolated test home for the pixel, lifecycle and geometry checks.
+
 ## Idle indexing
+
+The exact Bekko encoder scales and gates four FP32 values at a time directly from the projected row. Each lane retains the scalar error function and the same multiply order used for existing search vectors. Only the approximate model allocates the temporary activation buffer. Run `swift test --filter RecalldEmbedTests` with a temporary `RECALLD_HOME` to check scalar equivalence, odd row widths, both activation modes and maximum-length inputs.
 
 On AC power the capture coordinator waits for user inactivity or display sleep. The production worker pauses 40 ms between embedding windows and checks eligibility before each encode and after pacing. Catch-up can take longer. This delay does not change capture frequency, the live OCR reader, speech recognition or the number of windows per item.
 
@@ -99,6 +107,18 @@ RECALLD_HOME="$(mktemp -d)" swift test -c release --no-parallel --filter measure
 ```
 
 ## Measuring display filtering
+
+Recalld updates exclusions on the running ScreenCaptureKit stream when the display, pixel dimensions and scale are unchanged. During an update it withholds frames, rotates the live OCR cache identity and discards samples whose original display time is at or before filter confirmation. A missing display clock or an update error requires a clean stream for filter changes. Geometry changes still recreate the stream. Separate rate limits bound native updates and restarts.
+
+The first complete frame after filter confirmation is eligible even when the screen has no dirty rectangles. An incomplete Accessibility scan preserves a previously matched browser window while its window ID and owner remain visible. A complete scan can clear it. The native filter still excludes blocked owners and applies window exceptions only to other owners. The `VisualFilter` debug category reports cumulative counts every twelve refreshes, without window names, process identifiers or screen content.
+
+Run `RECALLD_HOME="$(mktemp -d)" swift test --filter VisualStreamFilterTests` to exercise the filter lifecycle and delayed sample checks without starting capture.
+
+### Distinguishing capture from storage
+
+`VisualFilter.published` counts samples offered to the coordinator. The separate `FrameAdmission` debug category reports cumulative counts every twelve active heartbeats. Compare changes over the same interval. `received` counts samples that reached the coordinator, `saved` counts successful writes, `withheld` combines exclusions, `unverified` counts inconclusive privacy checks and `failed` counts write errors. Within `unverified`, `focus` counts missing foreground evidence, `chrome` counts incomplete native control scans and `window` counts unstable or ambiguous window matches. The remainder includes timeouts and cancellations. `omitted` is the subset of saved frames that skipped optional page metadata. Neither log includes titles, URLs, text, or window identities. A static screen may produce no changed frames at all.
+
+Run `RECALLD_HOME="$(mktemp -d)" swift test --filter 'BrowserInspectionTests|CaptureCoordinatorTests.*[bB]rowser'` to replay the checks without inspecting a real browser.
 
 Measure Recalld and the same system `replayd` process separately. Match power source, display configuration, time since last input and capture health, and exclude builds or benchmark runs. Compare periods with and without a synthetic excluded window. Record process lookup counts and stream starts without saving raw window metadata. A temporary drop after reinitializing a stream is insufficient evidence. Continue through subsequent filter changes. Other capture clients may also use the daemon.
 
