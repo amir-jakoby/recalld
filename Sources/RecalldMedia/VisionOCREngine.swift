@@ -133,7 +133,8 @@ public struct VisionOCREngine: Sendable {
     }
 
     func recognizeWithCoverage(
-        _ image: CGImage, maxWidth: Int = defaultMaxWidth, reuse: LiveVisionReuse? = nil
+        _ image: CGImage, maxWidth: Int = defaultMaxWidth, reuse: LiveVisionReuse? = nil,
+        includeLatinCoverage: Bool = true
     ) async throws -> VisionCoverage {
         let input: CGImage =
             if image.width > maxWidth {
@@ -165,7 +166,9 @@ public struct VisionOCREngine: Sendable {
         for item in items {
             guard let line = item.topCandidates(1).first else { continue }
             lines.append((line.string, item.boundingBox))
-            if Self.isConfidentLatin(line.string, confidence: line.confidence) {
+            // The searchable text and selectable line boxes are complete above. Only
+            // the bilingual pass needs the extra per-word rectangles for suppression.
+            if includeLatinCoverage && Self.isConfidentLatin(line.string, confidence: line.confidence) {
                 let rect = item.boundingBox.toImageCoordinates(size, origin: .upperLeft)
                 regions.append(rect)
                 if line.confidence >= 0.80 { strictASCII.append(rect) }

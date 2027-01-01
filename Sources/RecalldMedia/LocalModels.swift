@@ -43,13 +43,17 @@ public struct LocalModels: Sendable {
         }
     }
 
-    public var rivokReady: Bool {
-        present(
-            rivok,
-            [
-                "charset_v2f.txt", "word-det/det.onnx", "server-svtrv2/ctc.int8.onnx",
-                "server-svtrv2/nrtr-encoder.onnx", "server-svtrv2/nrtr-decstep.onnx",
-            ])
+    private static let rivokFiles = [
+        "charset_v2f.txt", "word-det/det.onnx", "server-svtrv2/ctc.int8.onnx",
+        "server-svtrv2/nrtr-encoder.onnx", "server-svtrv2/nrtr-decstep.onnx",
+    ]
+
+    public var rivokReady: Bool { present(rivok, Self.rivokFiles) }
+
+    /// Used only at model load and on a proven exact return to a live bilingual frame.
+    var rivokRevisions: [LiveCTCModels.Revision]? {
+        let revisions = Self.rivokFiles.compactMap { LiveCTCModels.Revision(path: rivok.appending(path: $0).path) }
+        return revisions.count == Self.rivokFiles.count ? revisions : nil
     }
 
     private func weights(_ directory: URL) -> Bool {

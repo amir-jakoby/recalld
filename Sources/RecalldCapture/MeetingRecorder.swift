@@ -32,6 +32,9 @@ actor MeetingRecorder {
     private var exclusions = CaptureExclusions()
     private var listeners: [AudioChannel: Task<Void, Never>] = [:]
     private var started: Set<AudioChannel> = []
+    private var recording: Set<AudioChannel> = []
+    private var meetingEpoch: UInt64 = 0
+    private var indicator: AsyncStream<Bool>.Continuation?
     private var generation: [AudioChannel: UInt64] = [:]
     private var retryAfter: [AudioChannel: Int64] = [:]
     private(set) var health = AudioHealth()
@@ -70,6 +73,22 @@ actor MeetingRecorder {
         self.reopenWindow = reopenWindow
         self.pollInterval = pollInterval
         self.gaps = CaptureGaps(store: store)
+    }
+
+    /// One menu bar observer. A new subscriber immediately sees the current state.
+    /// No meeting identity, audio levels or content leave the recorder.
+    func recordingUpdates() -> AsyncStream<Bool> {
+        indicator?.finish()
+        let (stream, sink) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        indicator = sink
+        sink.yield(!recording.isEmpty)
+        return stream
+    }
+
+    private func endRecording(_ channel: AudioChannel? = nil) {
+        guard !recording.isEmpty else { return }
+        if let channel { recording.remove(channel) } else { recording.removeAll() }
+        if recording.isEmpty { indicator?.yield(false) }
     }
 
     func start(exclusions: CaptureExclusions) async throws {
@@ -203,6 +222,7 @@ actor MeetingRecorder {
                     try MeetingEvents.recordStarted(db, paths: paths, meetingID: newID, atMS: now)
                     return (newID, now, nil, nil)
                 }
+            meetingEpoch &+= 1
             health.meetingID = opened.id
             await (system as? any MeetingAwareAudio)?.setMeetingActive(true)
             health.meetingBundle = source
@@ -366,6 +386,8 @@ actor MeetingRecorder {
         guard let id = health.meetingID else { return }
         await finish(.mic)
         health.meetingID = nil
+        meetingEpoch &+= 1
+        endRecording()
         await (system as? any MeetingAwareAudio)?.setMeetingActive(false)
         health.meetingBundle = nil
         health.meetingTitle = nil
@@ -429,6 +451,7 @@ actor MeetingRecorder {
 
     private func consume(_ event: AudioCaptureEvent, from channel: AudioChannel, token: UInt64) async {
         guard generation[channel] == token else { return }
+        let epoch = meetingEpoch
         do {
             switch event {
             case .samples(let block):
@@ -456,24 +479,38 @@ actor MeetingRecorder {
                         ambientQuietSeconds = 0
                     }
                 }
-                if try await writer.append(block, meetingID: health.meetingID) { await indexer.scheduleAudio() }
+                // A successful append means audio was accepted. Its Bool only
+                // says whether a full segment is ready for transcription.
+                let meeting = health.meetingID
+                let sealed = try await writer.append(block, meetingID: meeting)
+                if meeting != nil, active, epoch == meetingEpoch, generation[channel] == token,
+                    started.contains(channel), !recording.contains(channel)
+                {
+                    recording.insert(channel)
+                    if recording.count == 1 { indicator?.yield(true) }
+                }
+                if sealed { await indexer.scheduleAudio() }
                 if health.error == "audio_write_failed" {
                     try gaps.end("audio", "audio_write_failed", at: clock.nowMS)
                     health.error = nil
                 }
             case .systemIdle:
                 guard channel == .system else { return }
+                endRecording(channel)
                 if idleSinceNS == nil { idleSinceNS = clock.monotonicNS }
                 if health.meetingID == nil { await seal(.system) }
             case .silent(let silent):
                 if channel == .system { health.silent = silent }
             case .routeChanged:
+                endRecording(channel)
                 await seal(channel)
                 try gaps.mark("audio", "device_changed", at: clock.nowMS)
             case .unavailable:
+                endRecording(channel)
                 health.error = "audio_route_unavailable"
             }
         } catch {
+            if epoch == meetingEpoch && generation[channel] == token { endRecording(channel) }
             health.error = "audio_write_failed"
             try? gaps.start("audio", "audio_write_failed", at: clock.nowMS)
         }
@@ -483,6 +520,7 @@ actor MeetingRecorder {
         guard generation[channel] == token && listeners[channel] != nil else { return }
         listeners[channel] = nil
         started.remove(channel)
+        endRecording(channel)
         let state = denied ? "denied" : "not_configured"
         if channel == .mic {
             health.mic = state
@@ -508,6 +546,7 @@ actor MeetingRecorder {
 
     private func finish(_ channel: AudioChannel) async {
         let listener = listeners.removeValue(forKey: channel)
+        endRecording(channel)
         if started.remove(channel) != nil {
             // Finish the stream, then drain every already delivered packet.
             if channel == .mic { await microphone.stop() } else { await system.stop() }
@@ -542,6 +581,7 @@ actor MeetingRecorder {
 
     func stop(interrupted: Bool = false) async throws {
         active = false
+        endRecording()
         signal = .idle
         await finish(.system)
         idleSinceNS = nil

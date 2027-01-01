@@ -200,28 +200,44 @@ private let liveGraph = ProcessInfo.processInfo.environment["RECALLD_LIVE_CTC_MO
 
 private actor PairedReader {
     let engine: RivokOCR
+    let source: OCRHints.Source
 
-    init(group: LiveCTCModels) throws {
-        engine = try recognizer(bytes: 8 << 20, recognitionModels: group, firstSource: .liveRing)
+    init(group: LiveCTCModels, source: OCRHints.Source) throws {
+        self.source = source
+        engine = try recognizer(bytes: 8 << 20, recognitionModels: group, firstSource: source)
     }
 
     func run(_ detection: RivokOCR.Detection) throws -> (Output, Int) {
         let count = engine.recognitionCache.inferredBatches
-        let value = try engine.read(detection, latinRegions: [], source: .liveRing)
+        let value = try engine.read(detection, latinRegions: [], source: source)
         return (try Output(value, image: detection.image), engine.recognitionCache.inferredBatches - count)
     }
 }
 
 extension PerformanceTests {
-    // Two simultaneous live frames with known word overlap. Keep layout, confidence bits and
-    // decoded strings identical to independent stock recognition, including after text changes.
     @Test(.enabled(if: models.rivokReady && liveGraph != nil))
     func liveCTCPairedScreens() async throws {
+        try await pairedScreens(source: .liveRing)
+    }
+
+    @Test(.enabled(if: models.rivokReady))
+    func archiveCTCPairedScreens() async throws {
+        let before = EnergyCounters.shared.snapshot()
+        try await pairedScreens(source: .archive)
+        let after = EnergyCounters.shared.snapshot()
+        #expect(after.liveCTCLoads == before.liveCTCLoads)
+        #expect(after.liveCTCBatches == before.liveCTCBatches)
+        #expect(after.stockCTCBatches > before.stockCTCBatches)
+    }
+
+    // Simultaneous frames must keep the layout, confidence bits and decoded strings
+    // of independent uncached stock reads, including after text changes.
+    private func pairedScreens(source: OCRHints.Source) async throws {
         let screen = try SyntheticScreen()
         let direct = try recognizer(bytes: 0)
         let group = LiveCTCModels(liveResource: liveGraph)
-        let a = try PairedReader(group: group)
-        let b = try PairedReader(group: group)
+        let a = try PairedReader(group: group, source: source)
+        let b = try PairedReader(group: group, source: source)
         let warm = screen.detection(reused: 0, round: 200, count: 6)
         _ = try await a.run(warm)
         _ = try await b.run(warm)

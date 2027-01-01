@@ -264,17 +264,40 @@ public struct StatusItemFace: Equatable, Sendable {
     public static let identifier = "recalld.status-item"
     public let symbol, label, title: String
     private let badge: RecalldBrandMark.BadgeKind
+    private let recordingCallAudio: Bool
 
-    public init(health: MenuHealth, fixture: String?, production: Bool) {
+    public init(health: MenuHealth, fixture: String?, production: Bool, recordingCallAudio: Bool = false) {
+        self.recordingCallAudio = recordingCallAudio
         symbol = fixture == nil ? health.state.symbol : "theatermasks"
-        label = "Recalld, \(fixture == nil ? health.state.title : "Demo Archive")"
-        title = production ? "" : "Dev"
+        let status = fixture == nil ? health.state.title : "Demo Archive"
+        if recordingCallAudio {
+            title = production ? "● REC" : "● REC Dev"
+            label =
+                "Recalld, Recording call audio" + (fixture == nil && health.state == .recording ? "" : ", " + status)
+        } else {
+            label = "Recalld, " + status
+            title = production ? "" : "Dev"
+        }
         badge = RecalldBrandMark.badge(for: fixture == nil ? health.state : nil, demo: fixture != nil)
     }
 
     @MainActor public func apply(to button: NSButton) {
         button.image = RecalldBrandMark.menuBarImage(for: badge)
-        button.title = title
+        if recordingCallAudio {
+            // A steady red record dot and a short text cue keep the template
+            // health badge legible in either appearance and without color.
+            let caption = NSMutableAttributedString(
+                string: title,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                    .foregroundColor: NSColor.labelColor,
+                ])
+            caption.addAttribute(.foregroundColor, value: NSColor.systemRed, range: NSRange(location: 0, length: 1))
+            button.attributedTitle = caption
+        } else {
+            button.title = title
+        }
+        button.toolTip = label
         button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
         button.setAccessibilityLabel(label)
         button.setAccessibilityIdentifier(Self.identifier)

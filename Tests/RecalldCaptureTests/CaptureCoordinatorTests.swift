@@ -467,6 +467,18 @@ struct CaptureCoordinatorTests {
         #expect(MacMeetingContextObserver.parseActiveSpeaker(from: "Mute") == nil)
     }
 
+    @Test func onlyPositiveZoomSpeakerStatusesCountAsEvidence() {
+        for token in [
+            "inactive speaker", "not an active speaker", "not currently speaking", "show active speaker",
+            "active speaker view", "switch to active speaker", "not talking",
+        ] {
+            #expect(MacMeetingContextObserver.parseActiveSpeaker(from: "Lee Avery, \(token), video on") == nil)
+        }
+        for token in ["talking", "speaking", "active speaker", "currently speaking", "is the active speaker"] {
+            #expect(MacMeetingContextObserver.parseActiveSpeaker(from: "Lee Avery, \(token), video on") == "Lee Avery")
+        }
+    }
+
     @Test func callAppDetectionCoversZoomTeamsSlackAndGoogleMeet() {
         // Canonical helper-to-main bundle resolution
         #expect(

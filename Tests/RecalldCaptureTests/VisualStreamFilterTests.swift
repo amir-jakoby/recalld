@@ -16,6 +16,48 @@ struct VisualStreamFilterTests {
             blockedPIDs: blocked, excludedWindows: windows)
     }
 
+    @Test func displayLayoutInvalidatesTheFastPathEvenWhenTheIDAndMaskStayTheSame() {
+        typealias Layout = VisualFilterPlanner.DisplayLayout
+        let screen = Layout(id: 1, points: CGSize(width: 400, height: 300), scale: 2)
+        let wider = Layout(id: 1, points: CGSize(width: 500, height: 300), scale: 2)
+        let scaled = Layout(id: 1, points: screen.points, scale: 1)
+        var cache = VisualFilterPlanner.DisplayCache()
+        #expect(!cache.canReuse(screen))
+        cache.record(screen, applied: selection())
+        #expect(cache.canReuse(screen))
+        #expect(!cache.canReuse(wider))
+        #expect(!cache.canReuse(scaled))
+        #expect(!cache.canReuse(Layout(id: 2, points: screen.points, scale: 2)))
+
+        // A native snapshot can lag the screen notification. Recheck that layout once,
+        // then accept stable differences in how a virtual display reports its size.
+        cache.record(wider, applied: selection())
+        #expect(!cache.canReuse(wider))
+        cache.record(wider, applied: selection())
+        #expect(cache.canReuse(wider))
+        cache.record(screen, applied: selection())
+        #expect(cache.canReuse(screen))
+    }
+
+    @Test func missingActiveDisplayNeverSelectsAnotherMonitor() throws {
+        let target = VisualFilterPlanner.DisplayLayout(id: 2, points: .zero, scale: 1)
+        let ids: [CGDirectDisplayID] = [4, 2, 3]
+        #expect(try target.target(in: ids, idOf: { $0 }) == 2)
+        #expect(throws: VisualCaptureError.self) {
+            try target.target(in: [4, 3], idOf: { $0 })
+        }
+    }
+
+    @Test func pendingDisplayChangeWithholdsFramesFromTheOldStream() {
+        var state = VisualStreamFilter()
+        state.start(selection())
+        state.requestedDisplay = 2
+        #expect(state.selectionForSample(displayTime: 50) == nil)
+        let next = selection(display: 2)
+        state.start(next)
+        #expect(state.selectionForSample(displayTime: 60) == next)
+    }
+
     @Test func geometryRequiresNewStreamButMasksDoNot() {
         var state = VisualStreamFilter()
         #expect(state.action(for: selection()) == .replace)

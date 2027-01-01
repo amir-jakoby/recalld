@@ -204,11 +204,12 @@ public struct ChunkReconciler: Sendable {
                     bytes == 0 ? nowMS : nil, chunk.id,
                 ])
             guard db.changesCount == 1 else { throw ArchiveError.damaged }
+            let gapEnd = try ArchiveGap.recoveryEnd(db, after: gap, until: max(gap, nowMS))
             try db.execute(
                 sql: """
                     INSERT INTO capture_gaps(started_at_ms,ended_at_ms,pipeline,reason)
                     VALUES(?,?,'visual','crash_recovered')
-                    """, arguments: [gap, max(gap, nowMS)])
+                    """, arguments: [gap, gapEnd])
         }
     }
 }

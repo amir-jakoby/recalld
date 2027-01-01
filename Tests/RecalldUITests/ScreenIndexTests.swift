@@ -3,6 +3,7 @@ import GRDB
 import RecalldCore
 import RecalldMedia
 import RecalldReplay
+import RecalldTestKit
 import Testing
 
 @testable import RecalldUI
@@ -20,6 +21,90 @@ struct ScreenIndexTests {
         FrameText(
             source: source, body: body,
             lines: [LineBox(start: 0, length: UInt32(body.utf8.count), minX: 0.12, minY: 0.24, maxX: 0.51, maxY: 0.28)])
+    }
+
+    @Test func historicVisualRecoveryCannotHideResumedDisplayFrames() async throws {
+        let store = try scratchStore()
+        guard case .frame(_, let heic?) = try Fixtures.load("terminal-compiler-error").first else {
+            throw TestError.unavailable
+        }
+        let events = (0...6).map { index -> CaptureEvent in
+            var sample = frame(Int64(index) * 1000)
+            sample.still = "display-\(index).heic"
+            return .frame(frame: sample, heic: heic)
+        }
+        try ReplayDriver(store: store).ingest(events)
+        try await store.pool.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO capture_gaps(started_at_ms,ended_at_ms,pipeline,reason)
+                    VALUES(?,?,'visual','crash_recovered');
+                    UPDATE frames SET capture_kind='call_window' WHERE id=2;
+                    UPDATE media_chunks SET status='open' WHERE id=3;
+                    UPDATE media_chunks SET status='pruned' WHERE id=4;
+                    UPDATE media_chunks SET frame_count=0 WHERE id=5;
+                    UPDATE frames SET media_chunk_id=NULL WHERE id=6;
+                    UPDATE media_chunks SET status='recovered' WHERE id=7;
+                    """, arguments: [now, now + 9000])
+        }
+        let db = try DatabaseStore(store.paths)
+        let hud = HUDArchive(store: db)
+        let checkpoint = now + 6000
+        let timeline = try await hud.timeline(now...(now + 9000))
+        #expect(timeline.gaps.count == 1)
+        #expect(timeline.gaps.first?.endMS == checkpoint)
+        #expect(try await hud.timeline((checkpoint + 1)...(now + 9000)).gaps.isEmpty)
+        let reader = SearchService(store: db)
+        func coverage(_ start: Int64) throws -> Object? {
+            try reader.call(
+                .meetings, ["start_iso": .string(Timestamp.iso(start)), "end_iso": .string(Timestamp.iso(now + 9000))]
+            )["coverage"]?.object
+        }
+        #expect(try coverage(now)?["gaps"]?.array?.first?.object?["ended_at_iso"] == .string(Timestamp.iso(checkpoint)))
+        #expect(try coverage(checkpoint)?["complete"] == .bool(true))
+        let storedEnd = try await db.pool.read { try Int64.fetchOne($0, sql: "SELECT ended_at_ms FROM capture_gaps") }
+        #expect(storedEnd == now + 9000)
+        let scoped = SearchService(store: db, scope: Scope(apps: ["us.zoom.xos"]))
+        let scopedResult = try scoped.call(
+            .meetings, ["start_iso": .string(Timestamp.iso(now)), "end_iso": .string(Timestamp.iso(now + 9000))])
+        #expect(
+            scopedResult["coverage"]?.object?["gaps"]?.array?.first?.object?["ended_at_iso"]
+                == .string(Timestamp.iso(now + 9000)))
+    }
+
+    @Test func staleRecoveriesNeverCrowdOutOtherGapsOrChangeOpenIntervals() async throws {
+        let store = try scratchStore()
+        try ReplayDriver(store: store).ingest(Fixtures.load("terminal-compiler-error"))
+        let start = try await store.pool.write { db -> Int64 in
+            let resumed = try #require(try Int64.fetchOne(db, sql: "SELECT min(captured_at_ms) FROM frames"))
+            try db.execute(
+                sql: """
+                    INSERT INTO capture_gaps(started_at_ms,ended_at_ms,pipeline,reason) VALUES
+                    (?,?,'audio','crash_recovered'),(?,?,'all','locked'),(?,?,'visual','screen_unavailable'),
+                    (?,NULL,'visual','crash_recovered')
+                    """,
+                arguments: [
+                    resumed - 100, resumed + 2000, resumed - 99, resumed + 2000, resumed - 98, resumed + 2000,
+                    resumed - 97,
+                ])
+            for i in 1...50 {
+                try db.execute(
+                    sql: """
+                        INSERT INTO capture_gaps(started_at_ms,ended_at_ms,pipeline,reason)
+                        VALUES(?,?,'visual','crash_recovered')
+                        """, arguments: [resumed - Int64(i), resumed + 2000])
+            }
+            return resumed + 1
+        }
+        let reader = try DatabaseStore(store.paths)
+        let hud = try await HUDArchive(store: reader).timeline(start...(start + 1000))
+        #expect(hud.gaps.map(\.reason) == ["locked", "screen_unavailable", "crash_recovered"])
+        #expect(hud.gaps.last?.endMS == nil)
+        let result = try SearchService(store: reader).call(
+            .meetings, ["start_iso": .string(Timestamp.iso(start)), "end_iso": .string(Timestamp.iso(start + 1000))])
+        let records = try #require(result["coverage"]?.object?["gaps"]?.array)
+        #expect(records.count == 4)
+        #expect(records.last?.object?["pipeline"] == .string("audio"))
     }
 
     @Test func aDetailedReadingSurvivesReopeningWithoutChangingSharedFramesOrRepeatingWrites() async throws {

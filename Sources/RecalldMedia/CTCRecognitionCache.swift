@@ -51,7 +51,7 @@ final class CTCRecognitionCache {
         var used: UInt64
     }
 
-    /// One group per pipeline and live CTC model revision. Each worker publishes
+    /// One group per pipeline and CTC model revision. Each worker publishes
     /// its own completed table by value. No inference or tensor work holds this lock.
     final class Peers: Sendable {
         fileprivate struct State: Sendable {
@@ -69,6 +69,7 @@ final class CTCRecognitionCache {
     fileprivate final class Pass: Sendable {
         let done = DispatchGroup()
         let completed = Mutex<[[Prediction]]?>(nil)
+        let lastProgress = Mutex<DispatchTime?>(nil)
         init() { done.enter() }
     }
 
@@ -111,18 +112,38 @@ final class CTCRecognitionCache {
         return waiting
     }
 
+    /// A dense pair can still be making steady progress at the old four-second
+    /// cutoff. Briefly extend only a large overlap with a moving owner. A timestamp
+    /// conveys no predictions, and never lets a failed pass publish partial output.
+    static func joinDeadline(start: DispatchTime, waiting: Int, overlap: Int, progress: DispatchTime?) -> DispatchTime {
+        let original = start + .milliseconds(min(waiting, 200) * 20)
+        guard overlap > 200, let progress else { return original }
+        // One group contains up to twelve wide crops. Allow up to one more
+        // second for that group, with an absolute eight-second limit.
+        let ceiling = start + .milliseconds(min(max(overlap, 250), 400) * 20)
+        return min(ceiling, max(original, progress + .seconds(1)))
+    }
+
     private func join(
         _ waiting: [Waiter], positions: inout [Position], resolved: inout [[Prediction]]
     ) throws -> [Batch] {
         // Bound the total synchronous wait by the amount of duplicate work at
         // stake. In particular a single shared crop cannot stall a small frame.
-        let budget = min(waiting.count, 200) * 20
-        let deadline = DispatchTime.now() + .milliseconds(budget)
+        let start = now()
         var retry: [Batch] = []
         for group in Dictionary(grouping: waiting, by: { ObjectIdentifier($0.claim.pass) }).values {
             guard let owner = group.first?.claim.pass else { continue }
-            while DispatchTime.now() < deadline {
+            var deadline = Self.joinDeadline(start: start, waiting: waiting.count, overlap: group.count, progress: nil)
+            while true {
                 try Task.checkCancellation()
+                let current = now()
+                if current >= deadline {
+                    guard group.count > 200 else { break }
+                    deadline = Self.joinDeadline(
+                        start: start, waiting: waiting.count, overlap: group.count,
+                        progress: owner.lastProgress.withLock { $0 })
+                    if current >= deadline { break }
+                }
                 if owner.done.wait(timeout: min(deadline, .now() + .milliseconds(20))) == .success { break }
             }
             try Task.checkCancellation()
@@ -142,6 +163,7 @@ final class CTCRecognitionCache {
     }
 
     private let peers: Peers?
+    private let now: @Sendable () -> DispatchTime
     private let byteLimit: Int
     private let entryLimit: Int
     private var entries: [Key: Entry] = [:]
@@ -149,8 +171,12 @@ final class CTCRecognitionCache {
     private(set) var payloadBytes = 0
     private(set) var inferredBatches = 0
 
-    init(byteLimit: Int, entryLimit: Int = 512, peers: Peers? = nil) {
+    init(
+        byteLimit: Int, entryLimit: Int = 512, peers: Peers? = nil,
+        now: @escaping @Sendable () -> DispatchTime = { .now() }
+    ) {
         self.peers = peers
+        self.now = now
         self.byteLimit = byteLimit
         self.entryLimit = entryLimit
     }
@@ -169,7 +195,7 @@ final class CTCRecognitionCache {
     ) throws -> [[Prediction]] {
         guard !batches.isEmpty else { return [] }
         let limit = min(batches.count, max(1, groupLimit))
-        func run(_ work: [Batch]) throws -> [[Prediction]] {
+        func run(_ work: [Batch], pass: Pass? = nil) throws -> [[Prediction]] {
             var values: [[Prediction]] = []
             values.reserveCapacity(work.count)
             for start in stride(from: 0, to: work.count, by: limit) {
@@ -177,6 +203,11 @@ final class CTCRecognitionCache {
                 let group = work[start..<min(start + limit, work.count)]
                 inferredBatches += group.count
                 values.append(contentsOf: try infer(Array(group)))
+                // Do not extend for a much larger owner still far from completion.
+                if work.count > 200, values.count >= work.count - values.count, let pass {
+                    let stamp = now()
+                    pass.lastProgress.withLock { $0 = stamp }
+                }
             }
             return values
         }
@@ -203,7 +234,9 @@ final class CTCRecognitionCache {
         }
         // An overlapping frame can arrive before the first worker publishes its results.
         // Do independent work first. Never wait under a lock or share a partial/failed pass.
-        let pass = accelerated && !positions.isEmpty && peers != nil ? Pass() : nil
+        // Video catch-up can also run several workers on overlapping frames.
+        // The reader flag is part of Key, so stock and live never join each other.
+        let pass = !positions.isEmpty && peers != nil ? Pass() : nil
         var waiting: [Waiter] = []
         if let peers, !positions.isEmpty {
             waiting = reserve(&positions, batches: &missing, resolved: &resolved, pass: pass, peers: peers)
@@ -218,7 +251,7 @@ final class CTCRecognitionCache {
             }
         }
 
-        var outputs = try run(missing)
+        var outputs = try run(missing, pass: pass)
         if !waiting.isEmpty {
             let retry = try join(waiting, positions: &positions, resolved: &resolved)
             outputs.append(contentsOf: try run(retry))

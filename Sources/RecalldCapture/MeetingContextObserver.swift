@@ -452,10 +452,15 @@ public final class MacMeetingContextObserver: MeetingContextObserving, Sendable 
         // Pattern 3: Zoom / Teams gallery tile AXDescription containing speaking status token
         let parts = text.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
         if parts.count >= 2 {
-            let tailTokens = parts.dropFirst().map { $0.lowercased() }
-            let isSpeaking = tailTokens.contains {
-                $0 == "talking" || $0 == "speaking" || $0.contains("active speaker")
-                    || $0.contains("currently speaking")
+            // Substrings also accept "inactive speaker", "not currently speaking"
+            // and menu actions such as "show active speaker".
+            let isSpeaking = parts.dropFirst().contains { token in
+                switch token.lowercased() {
+                case "talking", "speaking", "currently speaking", "is currently speaking", "active speaker",
+                    "is active speaker", "is the active speaker":
+                    true
+                default: false
+                }
             }
             if isSpeaking, let first = parts.first {
                 // Skip the local user's own tile when explicitly tagged "(Me)" or "(You)".

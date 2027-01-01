@@ -99,6 +99,7 @@ Media is persisted first; text extraction runs asynchronously so capture never s
 
 1. **Persistent `SCStream`:**
    - Captures the **active display at native pixel dimensions** (default `0.5 fps`, adaptive ceiling `1.0 fps`, explicit `queueDepth = 3`).
+   - The filter cache tracks display ID, dimensions in points and backing scale. If the active display disappears from a native snapshot, capture waits for that display or a new active one. A display change can recover an ended stream after the normal privacy and power checks. It never selects an arbitrary monitor from the list.
    - Uses `SCStreamFrameInfo.status` (`.complete` vs `.idle`) and `.dirtyRects` to skip static frames with zero custom Metal diff shader in Phase 1.
    - Use `SCContentFilter(display:excludingApplications:exceptingWindows:)` for the active display. Block Recalld and user-excluded apps by process. Pass matching private or title-filtered windows only when their owner is outside that set. [Apple's exception rules](https://developer.apple.com/documentation/screencapturekit/sccontentfilter/init%28display%3Aexcludingapplications%3Aexceptingwindows%3A%29) toggle membership, so passing a blocked app’s window could make it visible again. Withhold samples while a new rule lacks a native mask or an exception has an ambiguous owner. Changes to unrelated apps do not require rebuilding the list of allowed processes.
    - A checked sample adoption and plane copy release the capture pool promptly. The live ring defaults to three independent pixel buffers. The indexer remembers frame IDs so the comparison cache does not pin additional full-size surfaces.
@@ -110,8 +111,9 @@ Media is persisted first; text extraction runs asynchronously so capture never s
    - **Monotonic elapsed-time PTS** inside the stream, with UTC wall-clock capture timestamps stored separately in SQLite (immune to NTP/clock jumps).
 3. **Crash-Safe Fragmented Containers & macOS 27 AVFoundation APIs:**
    - Write fragmented `.mov` chunks (max 15 minutes) with **`movieFragmentInterval = 10 s`** using macOS 27's non-deprecated `AVAssetWriter.inputReceiver(for:)`, `SampleBufferReceiver.append`, and `start()`.
-   - **Seal on idle:** Seal the open chunk after **30 s** with no new frames, and immediately on system sleep or screen lock.
+   - **Seal on idle:** Seal the open chunk after **30 s** with no new frames, and immediately on system sleep or screen lock. A stream that ends during a display change must also finish its movie and database commit before handing off. Only an external stop or failed refresh cancels the consumer task.
    - **Startup reconciliation:** On launch, inspect any `media_chunks` row with `status = 'open'`, probe decodable samples (never trusting unfinalized container header frame counts), mark complete prefixes `recovered`, remove/quarantine invalid trailing frame references, and record a `capture_gaps` row for the crash interval.
+   - A visual recovery interval ends at the first later display frame backed by finalized or recovered media, or at startup if none exists. Background windows cannot end it. The HUD and unrestricted search readers apply the same bound to historical recovery markers without editing them. Other gap reasons and open intervals are unchanged.
 4. **Thumbnails & Scrubbing:**
    - The HEVC writer reuses a VideoToolbox transfer session to scale large NV12 frames before making the preview image. Odd output heights and memory-backed NV12 sources use a thumbnail-sized BGRA destination. For full-size stills, memory-backed NV12 is also converted to RGB before ImageIO encoding. An unsupported thumbnail transfer falls back to the original image resize.
    - Persist one **480-px JPEG thumbnail** (~25 KB, 0.8 ms decode) per sync frame inside `media/thumbs.db` (counted against the 40 GB media budget and evicted alongside its parent chunk).
@@ -214,6 +216,7 @@ Schema v11 stores a single maintenance record containing file names, frame IDs a
   - Free-space guards: **< 20 GiB** stop growing media (evict aggressively); **< 5 GiB** pause visual capture and record a `capture_gaps` entry.
 
 ### Adaptive Power & Thermal Policy
+- An open recording or an external call defers screen OCR and neural indexing. The external check reads a native `pid_t` for each active Core Audio client, ignores Recalld and known system listeners, and requires a supported call window for output-only clients. It also applies when recording is paused and background indexing is enabled. This check schedules work. Only a successful meeting audio write activates the recording indicator.
 - **Keep capturing on battery:** Encoding costs ~1–5 ms/frame while `.accurate` OCR costs ~225–250 ms/frame. Never leave holes in history on battery > 10% — **keep capturing HEVC frames and defer/throttle async OCR** on battery or `.serious` thermals.
 - Pause capture only at **battery ≤ 10%**, **thermal `.critical`**, or **free disk < 5 GiB** (always recording a `capture_gaps` row).
 

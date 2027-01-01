@@ -243,6 +243,11 @@ public actor CaptureCoordinator {
         try await audio.setMode(mode)
     }
 
+    /// The menu bar's single stream of confirmed meeting audio transitions.
+    public func meetingRecordingUpdates() async -> AsyncStream<Bool> {
+        await audio.recordingUpdates()
+    }
+
     public func setManualMicrophone(_ enabled: Bool) async throws {
         await gate.enter()
         defer { gate.leave() }
@@ -404,8 +409,13 @@ public actor CaptureCoordinator {
             return
         case .displayChanged:
             await callWindow.invalidateBlankWindowCache()
-            if active { await refreshVisual() }
-            return
+            guard active else { return }
+            if screens != nil {
+                await refreshVisual()
+                return
+            }
+        // A removed display may have ended its stream first. Recheck permissions,
+        // exclusions and pause conditions now instead of waiting for the next tick.
         case .powerChanged: break
         }
         do { try await evaluate() } catch { lastError = "lifecycle_failed" }
@@ -462,9 +472,8 @@ public actor CaptureCoordinator {
         }
         // Background indexing keeps draining queued OCR and audio while recording (or while
         // user-paused with indexWhilePaused), honoring sleep, lock, disk, thermal, and low-battery
-        // guards. During a live call, defer ALL heavy ML (both OCR and Whisper/diarization) and
-        // release model memory so video calls never compete for CPU, RAM, or ANE; indexing resumes
-        // automatically the moment the call ends.
+        // guards. During a live call, defer picture and neural indexing. Audio indexing
+        // follows the user's separate transcription preference.
         let onAC = conditions.batteryPercent == nil
         let meetingHealth = await audio.health
         if meetingHealth.meetingID == nil, callWindowPoller != nil {
@@ -662,11 +671,17 @@ public actor CaptureCoordinator {
 
     private func refreshVisual() async {
         guard screens != nil else { return }
-        do { try await visual.refresh() } catch { await failVisual() }
+        do {
+            try await visual.refresh()
+        } catch {
+            screens?.cancel()
+            await failVisual()
+        }
     }
 
     private func failVisual() async {
-        screens?.cancel()
+        // A natural stream end runs on the consumer itself. Cancelling it here
+        // aborts the async database commit that finalizes the outgoing movie.
         screens = nil
         visualFailed = true
         await visual.stop()

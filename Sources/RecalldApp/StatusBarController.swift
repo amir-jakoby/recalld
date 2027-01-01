@@ -34,9 +34,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         button.target = self
         button.action = #selector(toggle)
         let production = Bundle.main.bundleIdentifier == RecalldPaths.production
-        // Both publishers hand over the new value itself, so nothing is read too early.
-        face = menu.$health.combineLatest(hud.$fixture)
-            .map { StatusItemFace(health: $0, fixture: $1, production: production) }
+        // Use the writer event directly. A slow health refresh cannot overwrite it.
+        face = menu.$health.combineLatest(hud.$fixture, menu.$recordingCallAudio)
+            .map { StatusItemFace(health: $0, fixture: $1, production: production, recordingCallAudio: $2) }
             .removeDuplicates()
             .sink { [weak button] face in if let button { face.apply(to: button) } }
     }

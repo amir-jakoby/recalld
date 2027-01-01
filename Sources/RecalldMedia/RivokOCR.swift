@@ -67,9 +67,12 @@ func resizeLinear(_ src: BGRImage, width dw: Int, height dh: Int) -> BGRImage {
     let xs = table(dw, sw), ys = table(dh, sh)
 
     var out = [UInt8](repeating: 0, count: dw * dh * 3)
-    var rowCache: [Int: [Int32]] = [:]  // horizontally resampled source rows at 2^8 scale (two live at a time)
-    func horizontal(_ sy: Int) -> [Int32] {
-        var row = [Int32](repeating: 0, count: dw * 3)
+    // Source rows advance monotonically. Keep the two possible neighbors and
+    // reuse their storage across the whole image, including one-row crops.
+    var top = [Int32](repeating: 0, count: dw * 3)
+    var bottom = [Int32](repeating: 0, count: dw * 3)
+    var topY = -1, bottomY = -1
+    func horizontal(_ sy: Int, into row: inout [Int32]) {
         src.data.withUnsafeBufferPointer { s in
             let base = sy * sw * 3
             for dx in 0..<dw {
@@ -82,19 +85,29 @@ func resizeLinear(_ src: BGRImage, width dw: Int, height dh: Int) -> BGRImage {
                 row[dx * 3 + 2] = Int32(s[left + 2]) * a0 + Int32(s[right + 2]) * a1
             }
         }
-        return row
     }
 
     for dy in 0..<dh {
         let y0 = ys.offset[dy], y1 = min(y0 + 1, sh - 1)
         let beta0 = ys.near[dy], beta1 = ys.far[dy]
-        rowCache = rowCache.filter { $0.key == y0 || $0.key == y1 }
-        if rowCache[y0] == nil { rowCache[y0] = horizontal(y0) }
-        if rowCache[y1] == nil { rowCache[y1] = horizontal(y1) }
-        let r0 = rowCache[y0]!, r1 = rowCache[y1]!
+        if topY != y0 {
+            if bottomY == y0 {
+                swap(&top, &bottom)
+                bottomY = topY
+            } else {
+                horizontal(y0, into: &top)
+            }
+            topY = y0
+        }
+        if bottomY != y1 && y0 != y1 {
+            horizontal(y1, into: &bottom)
+            bottomY = y1
+        }
         let base = dy * dw * 3
+        // At the last row beta1 is zero. Both pairs of weights sum to 256,
+        // so the largest rounded sum is 255 * 65536 + 32768, within Int32.
         for i in 0..<(dw * 3) {
-            out[base + i] = UInt8(truncatingIfNeeded: (beta0 * r0[i] + beta1 * r1[i] + 32768) >> 16)
+            out[base + i] = UInt8(truncatingIfNeeded: (beta0 &* top[i] &+ beta1 &* bottom[i] &+ 32768) >> 16)
         }
     }
     return BGRImage(width: dw, height: dh, data: out)

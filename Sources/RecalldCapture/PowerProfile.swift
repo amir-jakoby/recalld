@@ -105,20 +105,28 @@ public struct MacCaptureEnvironment: CaptureEnvironment {
     /// FaceTime, etc.) is currently in a live call, even while Recalld capture is paused.
     private static func hasActiveExternalCall() -> Bool {
         guard let objects = try? HAL.processes() else { return false }
-        let ownPID = ProcessInfo.processInfo.processIdentifier
+        return hasActiveExternalCall(
+            objects, ownPID: ProcessInfo.processInfo.processIdentifier, hardware: HAL.self,
+            hasCallWindow: MacMeetingContextObserver.hasOpenCallWindow)
+    }
+
+    static func hasActiveExternalCall<Hardware: AudioProcessReading>(
+        _ objects: [AudioObjectID], ownPID: pid_t, hardware: Hardware.Type,
+        hasCallWindow: (pid_t, String) -> Bool
+    ) -> Bool {
         for id in objects {
-            if HAL.knownIdle(id) { continue }
-            guard let pid: pid_t = try? HAL.read(id, kAudioProcessPropertyPID, initial: 0),
+            if hardware.knownIdle(id) { continue }
+            guard let pid = try? hardware.processID(id),
                 pid > 0, pid != ownPID
             else { continue }
-            let bundle = (try? HAL.bundleID(id)) ?? ""
+            let bundle = (try? hardware.bundleID(id)) ?? ""
             if MeetingDetector.systemInputDaemons.contains(bundle) { continue }
-            let inputRunning = (try? HAL.read(id, kAudioProcessPropertyIsRunningInput, initial: UInt32(0))) ?? 0
+            let inputRunning = (try? hardware.read(id, kAudioProcessPropertyIsRunningInput, initial: UInt32(0))) ?? 0
             if inputRunning != 0 { return true }
             if MacMeetingContextObserver.isSupportedCallApp(bundle) {
                 let outputRunning =
-                    (try? HAL.read(id, kAudioProcessPropertyIsRunningOutput, initial: UInt32(0))) ?? 0
-                if outputRunning != 0 && MacMeetingContextObserver.hasOpenCallWindow(pid: pid, bundle: bundle) {
+                    (try? hardware.read(id, kAudioProcessPropertyIsRunningOutput, initial: UInt32(0))) ?? 0
+                if outputRunning != 0 && hasCallWindow(pid, bundle) {
                     return true
                 }
             }

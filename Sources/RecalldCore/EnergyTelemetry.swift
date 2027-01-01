@@ -108,6 +108,7 @@ public final class EnergyCounters: Sendable {
         public var liveCTCFallbacks: Int64 = 0
         public var stockCTCBatches: Int64 = 0
         public var liveVisionExact: Int64 = 0
+        public var liveBilingualExact: Int64 = 0
         public var liveVisionRows: Int64 = 0
 
         // G1 (A1): General background meeting discovery & dedicated in-call scans
@@ -159,6 +160,7 @@ public final class EnergyCounters: Sendable {
                 "live_ctc_fallbacks": liveCTCFallbacks,
                 "stock_ctc_batches": stockCTCBatches,
                 "live_vision_exact": liveVisionExact,
+                "live_bilingual_exact": liveBilingualExact,
                 "live_vision_rows": liveVisionRows,
                 "meeting_poll_total": meetingPollTotal,
                 "meeting_poll_skipped_no_apps": meetingPollSkippedNoApps,

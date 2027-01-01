@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.17] - 2027-01-01
+
+### Added
+
+- **● REC** appears in the menu bar once Recalld starts saving call audio. A warning lets you know if one audio source drops out.
+- Open a finished Zoom meeting to see who was in the call and where Zoom highlighted someone during the transcript. Select a numbered speaker to review a segment. Preview names stay local and leave the transcript and voice profiles unchanged.
+
+### Fixed
+
+- The meeting list and player count people seen in the call and include you once. Calendar invitations no longer inflate the count.
+- Recalld ignores inactive speaker labels and Zoom controls when looking for a speaker name. If one numbered label covers several people, you can review individual segments.
+- Call detection and screen recording recover more reliably when you switch displays or disconnect a dock. Recalld finishes saving the previous video and stops a screen recovery gap at the first usable display frame.
+
+### Changed
+
+- Live OCR reuses both English and Hebrew results when a verified frame returns unchanged. Workers reading overlapping frames can share identical word recognition work, including during video indexing. Changed screens still get a full read.
+
 ## [0.1.16] - 2027-01-01
 
 ### Fixed
@@ -184,7 +201,8 @@ Initial public release of `recalld` — a local-first macOS visual and audio mem
 - **13-tool read-only stdio MCP server & CLI:** `recalld` helper binary with `--since`/`--apps` scoping and separate `audit.db`.
 - **Verification & licensing:** Deterministic replay harness, ASan/TSan CI, TLA+ formal models, SLSA release attestations, Apple Developer ID signing/notarization, and Apache-2.0 license.
 
-[Unreleased]: https://github.com/amir-jakoby/recalld/compare/v0.1.16...HEAD
+[Unreleased]: https://github.com/amir-jakoby/recalld/compare/v0.1.17...HEAD
+[0.1.17]: https://github.com/amir-jakoby/recalld/compare/v0.1.16...v0.1.17
 [0.1.16]: https://github.com/amir-jakoby/recalld/compare/v0.1.15...v0.1.16
 [0.1.15]: https://github.com/amir-jakoby/recalld/compare/v0.1.14...v0.1.15
 [0.1.14]: https://github.com/amir-jakoby/recalld/compare/v0.1.13...v0.1.14

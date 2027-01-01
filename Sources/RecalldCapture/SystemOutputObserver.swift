@@ -36,7 +36,7 @@ final class HALOutputObserver: OutputObserving {
             // A disappearing client must not mask a known player for the silence warning.
             do {
                 let playing = try HAL.read(id, kAudioProcessPropertyIsRunningOutput, initial: UInt32(0))
-                if playing != 0, try HAL.read(id, kAudioProcessPropertyPID, initial: pid_t(0)) != getpid() {
+                if playing != 0, try HAL.processID(id) != getpid() {
                     active = true
                 }
             } catch {

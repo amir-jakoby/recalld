@@ -55,6 +55,8 @@ final class CaptureMenu: NSObject, ObservableObject {
         didSet { settings?.update { $0.meetingLanguage = mode } }
     }
     private(set) var capture: CaptureCoordinator?
+    @Published private(set) var recordingCallAudio = false
+    private var callIndicator: Task<Void, Never>?
     private(set) var settings: SettingsStore?
     private(set) var store: DatabaseStore?
     private(set) var permissions: (any PermissionInspecting)?
@@ -83,6 +85,12 @@ final class CaptureMenu: NSObject, ObservableObject {
         guard let capture, let settings else { return }
         let saved = settings.settings
         if !saved.onboardingDismissed { AppWindows.shared.showSetup() }
+        callIndicator = Task { [weak self] in
+            for await active in await capture.meetingRecordingUpdates() {
+                guard let self, !Task.isCancelled else { break }
+                self.recordingCallAudio = active
+            }
+        }
         update = Task { [weak self] in
             do {
                 // Saved choices are in place before the first frame or meeting can exist.
@@ -349,6 +357,7 @@ final class CaptureMenu: NSObject, ObservableObject {
         installer?.cancelAll()
         guard let capture else { return .terminateNow }
         update?.cancel()
+        callIndicator?.cancel()
         busy = true
         Task {
             try? await capture.stop()

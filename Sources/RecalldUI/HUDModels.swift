@@ -1105,11 +1105,12 @@ public struct MeetingDetail: Sendable, Equatable, Identifiable {
     public let visualMoments: [MeetingVisualMoment]
     public let callWindowMoments: [MeetingVisualMoment]
     public let brief: MeetingBriefRecord?
+    public let transcriptRevision: Int64
     public init(
         id: Int64, title: String, startMS: Int64, endMS: Int64, languageMode: MeetingLanguageMode = .auto,
         sourceBundleID: String = "", tracks: [AudioTrack] = [], chunks: [TranscriptChunk] = [],
         participants: [String] = [], visualMoments: [MeetingVisualMoment] = [],
-        callWindowMoments: [MeetingVisualMoment] = [], brief: MeetingBriefRecord? = nil
+        callWindowMoments: [MeetingVisualMoment] = [], brief: MeetingBriefRecord? = nil, transcriptRevision: Int64 = 0
     ) {
         self.id = id
         self.title = title
@@ -1123,6 +1124,7 @@ public struct MeetingDetail: Sendable, Equatable, Identifiable {
         self.visualMoments = visualMoments
         self.callWindowMoments = callWindowMoments
         self.brief = brief
+        self.transcriptRevision = transcriptRevision
     }
 
     /// Slide / screen-share transitions detected in the background call window stream.

@@ -241,19 +241,12 @@ public struct SearchService: Sendable {
             }
             let covStart = page.coverageRange?.start ?? request.start
             let covEnd = page.coverageRange?.end ?? request.end
-            let gaps = try Row.fetchAll(
-                db,
-                sql: """
-                    SELECT * FROM capture_gaps WHERE started_at_ms < ? AND (ended_at_ms IS NULL OR ended_at_ms > ?)
-                    ORDER BY started_at_ms DESC LIMIT 50
-                    """, arguments: [covEnd, covStart])
-            let records = gaps.map { row -> JSON in
-                let time: Int64 = row["started_at_ms"]
-                let end: Int64? = row["ended_at_ms"]
+            let gaps = try ArchiveGap.fetch(db, from: covStart, to: covEnd, for: .coverage(scope))
+            let records = gaps.map { gap -> JSON in
                 return .object([
-                    "started_at_iso": .string(Timestamp.iso(max(covStart, time))),
-                    "ended_at_iso": end.map { .string(Timestamp.iso(min(covEnd, $0))) } ?? .null,
-                    "pipeline": .string(row["pipeline"]), "reason": .string(row["reason"]),
+                    "started_at_iso": .string(Timestamp.iso(max(covStart, gap.startMS))),
+                    "ended_at_iso": gap.endMS.map { .string(Timestamp.iso(min(covEnd, $0))) } ?? .null,
+                    "pipeline": .string(gap.pipeline), "reason": .string(gap.reason),
                 ])
             }
             result["coverage"] = .object([

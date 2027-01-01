@@ -333,6 +333,59 @@ struct ZoomSpeakerCueTests {
         #expect(Array(full.prefix(5)) == [0, 47, 23, 11, 35])
     }
 
+    @Test func previewPrioritizesDistinctInteriorTurnsAndNeverCallsATruncatedSampleComplete() async throws {
+        let paths = RecalldPaths(home: RecalldPaths.testScratch())
+        let writer = try DatabaseStore(paths, readOnly: false)
+        try await writer.pool.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO meetings(id,started_at_ms,ended_at_ms,source_bundle_id,transcript_revision,transcript_state,end_reason)
+                    VALUES(1,1000,81000,'us.zoom.xos',3,'ready','closed');
+                    INSERT INTO meeting_participants(meeting_id,display_name,invited,in_call)
+                    VALUES(1,'Dana Quinn',0,1),(1,'Alex Rivera',0,1);
+                    """)
+            for i in 0..<8 {
+                let start = 1000 + i * 10000
+                try db.execute(
+                    sql: """
+                        INSERT INTO transcript_chunks(meeting_id,started_at_ms,ended_at_ms,published_seq,channel,speaker_label,language,engine,text)
+                        VALUES(1,?,?,?,'system',?,'en','whisperkit_en_turbo','A synthetic phrase.')
+                        """, arguments: [start, start + 10000, i + 1, i < 7 ? "Speaker 1" : "Already Named"])
+            }
+        }
+        let stills = HEVCChunkWriter(store: writer)
+        let gallery = try Self.gallery()
+        for i in 0..<8 {
+            for offset in [120, 2500, 5000, 9700] {
+                let time = Int64(1000 + i * 10000 + offset)
+                let frame = Frame(
+                    timeMS: time, monotonicNS: time * 1_000_000,
+                    display: Display(uuid: "call_window-88", width: 960, height: 600, scale: 2),
+                    bundle: "us.zoom.xos", app: "Fixture", window: 88)
+                let written = try await stills.appendBackgroundStill(frame: frame, image: gallery, kind: "call_window")
+                let name = i % 2 == 0 ? "Dana Quinn" : "Alex Rivera"
+                let o = Observation.lines(
+                    [(name, CGRect(x: 0.06, y: 0.61, width: 0.14, height: 0.04))], source: .visionOCR)
+                try ReplayDriver(store: writer).publish(frameID: written.id, o)
+            }
+        }
+        let clock = ContinuousClock.now
+        let scan = try await ZoomSpeakerCues.review(
+            store: DatabaseStore(paths), meetingID: 1, revision: 3, scope: Scope(), label: nil, near: nil,
+            budget: .seconds(2), now: { clock }, readCrop: { _, _ in .unavailable }, preview: true)
+        #expect(!scan.scanComplete)
+        #expect(scan.framesPlanned == 7)
+        #expect(scan.framesExamined == 7)
+        #expect(scan.hints.map(\.observedAtMS) == [6000, 16000, 26000, 36000, 46000, 56000, 66000])
+        #expect(Set(scan.hints.map(\.speakerName)) == ["Dana Quinn", "Alex Rivera"])
+        let linked = try await writer.pool.read { db -> ZoomSpeakerCues.SamplePlan in
+            let call = try #require(try ZoomSpeakerCues.meeting(db, id: 1, revision: 3, scope: Scope()))
+            return try ZoomSpeakerCues.samples(db, meeting: call, meetingID: 1, label: nil, near: 36_001, preview: true)
+        }
+        #expect(linked.frames.first?.time == 36000)
+        #expect(linked.omittedEvidence)
+    }
+
     @Test func partialScanCoversWholeCallInTimeOrderAndReportsAccurateCoverage() async throws {
         let paths = RecalldPaths(home: RecalldPaths.testScratch())
         let store = try DatabaseStore(paths, readOnly: false)

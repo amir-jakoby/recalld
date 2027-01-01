@@ -15,6 +15,21 @@ RECALLD_HOME="$model_home" ./scripts/fetch-models.sh --only rivok
 export RECALLD_PERF_MODELS="$model_home/models"
 ```
 
+## Measuring CPU during capture
+
+Use passive process counters for a running recorder. macOS `sample` briefly suspends every thread while collecting stacks (see `man sample`). That includes real-time audio callbacks. Even a short profile can cause skipped audio cycles and gaps. Keep stack profiling and debugger stops confined to isolated synthetic workloads. A call can start during a measurement.
+
+For an already running, verified process, set `pid` to its numeric process ID. The meter reads `proc_pid_rusage` once per second and writes only counters and process identity. Run it separately for Recalld and `replayd`.
+
+```sh
+meter_dir="$(mktemp -d)"
+xcrun clang -std=c17 -O2 -Wall -Wextra -Werror scripts/energy-meter.c -o "$meter_dir/meter"
+"$meter_dir/meter" "${pid:?Set pid to the verified process ID}" 60 1000 > "$meter_dir/counters.csv"
+python3 scripts/read-energy-meter.py "$meter_dir/counters.csv" 60 1000 --pid "$pid"
+```
+
+Report call state, power source, display setup and indexing activity for each window. Separate process energy from whole-device battery draw. Exclude any interval that overlaps a suspending profiler from normal-use comparisons. Check audio gap timestamps separately from the recording indicator, which can remain on while individual packets are missed.
+
 ## Larger sweeps
 
 Set `RECALLD_PERF_STRESS=1` alongside `RECALLD_PERF_BENCH=1` to add the archive-scale sweeps. Expect a longer run and several GiB of free memory. The same SwiftPM filter selects both sizes.
@@ -80,13 +95,21 @@ RECALLD_PERF_BENCH=1 swift test --no-parallel --filter 'liveCTC|LiveCTCReader|re
 
 Release builds contain no Rivok weights. For a local comparison, `RECALLD_LIVE_CTC_MODEL` also lets `scripts/bundle.sh` include the verified reference graph. To confirm routing, compare `live_ctc_loads`, `live_ctc_batches`, `live_ctc_fallbacks` and `stock_ctc_batches` in the in-process energy counters. Keep the first frame, steady use, overlapping frames and video controls separate.
 
-### Overlapping live frames
+### Overlapping live frames and video indexing
 
-With the same scratch models and environment, run `liveCTCPairedScreens` in Release. It compares two simultaneous frames against independent stock reads with no cache. The fixture checks text, confidence bits and position data. Compare the `PAIRED` lines for two disjoint 160-word frames, two with 144 common words and two 600-word frames with 580 common words. Scheduling can affect inference counts. Use repeated runs on the same hardware and compare both CPU time and wall time.
+With the same scratch models and environment, run `liveCTCPairedScreens` and `archiveCTCPairedScreens` in Release. Each compares two simultaneous frames against independent stock reads with no cache. The fixtures check text, confidence bits and position data. The archive test also verifies that the accelerated reader stays unused. Compare the `PAIRED` lines for two disjoint 160-word frames, two with 144 common words and two 600-word frames with 580 common words. Scheduling can affect inference counts. Use repeated runs on the same hardware and compare both CPU time and wall time.
+
+Workers on the same model revision and alphabet can share a pass only if the reader, tensor width, crop dimensions, ordered pixels and batch boundaries match. Video workers use the stock model even when catching up after a call. Live and stock predictions stay separate.
+
+A second worker waits up to 20 ms per shared batch, normally capped at four seconds. With more than 200 batches shared with a single worker, it can wait longer if that worker is at least halfway through its own batches and has finished a group within the last second. The total wait never exceeds eight seconds, with cancellation checks every 20 ms. A stalled or failed worker triggers local retries. This can delay a retry when a worker slows late in a pass. Workers share only fully validated results and a progress timestamp. The image cache size is unchanged.
 
 ### Reusing live Vision results
 
-After duplicate detection, the live reader can consult the two preceding capture slots for up to eight seconds. A match requires the same filtered stream, window, display, segment, movie chunk and language settings. Both NV12 planes and their attachments must match for a full return. A changed image always gets a new full-page read. The reader can reuse word boxes outside changed rows only when the surrounding pixels, line bounds, UTF-8 bytes, confidence and Vision candidate all agree. Hebrew recognition still runs when requested.
+After duplicate detection, the live reader can consult the two preceding capture slots for up to eight seconds. A match requires the same filtered stream, window, display, segment, movie chunk and language settings. Both NV12 planes and their attachments must match for a full return. A changed image always gets a new full-page read. English-only live reads keep the full text and line geometry and skip auxiliary Latin word rectangles used only by Hebrew recognition. Bilingual reads can reuse word boxes outside changed rows only when the surrounding pixels, line bounds, UTF-8 bytes, confidence and Vision candidate all agree.
+
+On an exact bilingual return, the same slot can supply the second observation if both reads succeeded, the same recognizer is still loaded and the installed model revisions match. A failed check runs Hebrew OCR. The slot holds at most 512 lines and 64 KiB of UTF-8 per engine. It retains no additional image, model or worker. The `live_bilingual_exact` counter counts these returns as a subset of `live_vision_exact`.
+
+With the scratch models and environment above, run `swift test -c release --no-parallel --filter liveScreenExtractionCost`. The fixture generates two synthetic 3456 × 2234 screens per language and alternates edits with exact returns. It checks output bytes and line boxes against independent archive reads, then checks model unloading. Compare `SCREEN` samples separately by language and exactness. `energy_nj` measures the test process only. Measure battery discharge separately on an unplugged Mac.
 
 The ring keeps results in memory and releases them on eviction, pause, screen deletion or suspension of screen indexing. Video indexing, manual screenshot selection and export use their existing paths. Set `RECALLD_ENERGY_LIVE_VISION=0` in a scratch process to disable reuse. Compare the `live_vision_exact` and `live_vision_rows` counters separately for returns to an earlier screen, small edits and scrolling. Run `swift test --filter liveVision` in an isolated test home for the pixel, lifecycle and geometry checks.
 
