@@ -459,8 +459,7 @@ public struct HUDArchive: HUDDataSource {
                         db,
                         sql: """
                             SELECT m.id,m.title,m.source_bundle_id,m.started_at_ms,m.ended_at_ms,
-                              (SELECT max(ended_at_ms) FROM audio_segments a WHERE a.meeting_id=m.id) AS audio_end_ms,
-                              (SELECT count(*) FROM meeting_participants p WHERE p.meeting_id=m.id) AS participants
+                              (SELECT max(ended_at_ms) FROM audio_segments a WHERE a.meeting_id=m.id) AS audio_end_ms
                             FROM meetings m
                             WHERE m.started_at_ms <= ?
                               AND COALESCE(m.ended_at_ms,
@@ -473,11 +472,11 @@ public struct HUDArchive: HUDDataSource {
                         db,
                         sql: """
                             SELECT m.id,m.title,m.source_bundle_id,m.started_at_ms,m.ended_at_ms,
-                              (SELECT max(ended_at_ms) FROM audio_segments a WHERE a.meeting_id=m.id) AS audio_end_ms,
-                              (SELECT count(*) FROM meeting_participants p WHERE p.meeting_id=m.id) AS participants
+                              (SELECT max(ended_at_ms) FROM audio_segments a WHERE a.meeting_id=m.id) AS audio_end_ms
                             FROM meetings m ORDER BY m.started_at_ms DESC,m.id DESC LIMIT ?
                             """, arguments: [limit])
                 }
+                let observed = try Self.observedParticipants(db, meetingIDs: rows.map { $0["id"] })
                 for row in rows {
                     let id: Int64 = row["id"]
                     let rawTitle: String = row["title"]
@@ -486,7 +485,7 @@ public struct HUDArchive: HUDDataSource {
                     let start: Int64 = row["started_at_ms"]
                     let end = max(start, (row["ended_at_ms"] as Int64?) ?? (row["audio_end_ms"] as Int64?) ?? start)
                     let duration = max(0, end - start)
-                    let participants: Int = row["participants"]
+                    let participants = observed[id]?.count ?? 0
                     let cleanTitle = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                     let displayTitle = cleanTitle.isEmpty ? "\(appLabel) Call" : cleanTitle
                     meetingResults.append(
@@ -888,12 +887,7 @@ public struct HUDArchive: HUDDataSource {
             let start: Int64 = row["started_at_ms"]
             let ends = [row["ended_at_ms"] as Int64?, tracks.map(\.endMS).max(), chunks.map(\.endMS).max()]
             let end = max(start, ends.compactMap { $0 }.max() ?? start)
-            let rawParticipants = try Self.fetchParticipants(db, meetingID: id)
-            let ownerName = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
-            let owners = ownerName.isEmpty ? [] : [ownerName]
-            let (canonicalParticipants, _) = SpeakerIdentitySanitizer.canonicalizeRoster(
-                rawParticipants, ownerNames: owners)
-            let participants = canonicalParticipants.map(\.displayName)
+            let participants = try Self.observedParticipants(db, meetingIDs: [id])[id] ?? []
             // Representative visual moments across the meeting: one frame per distinct segment /
             // window transition, plus evenly distributed checkpoints when a single window stayed up.
             let frameRows = try Row.fetchAll(
@@ -965,6 +959,31 @@ public struct HUDArchive: HUDDataSource {
                 sourceBundleID: row["source_bundle_id"] ?? "", tracks: tracks, chunks: chunks,
                 participants: participants, visualMoments: moments, callWindowMoments: callWindowMoments,
                 brief: brief)
+        }
+    }
+
+    /// Both HUD surfaces add the local user once. Invitations and inferred calendar
+    /// aliases belong in speaker review, never in the list of observed attendees.
+    private static func observedParticipants(_ db: Database, meetingIDs: [Int64]) throws -> [Int64: [String]] {
+        guard !meetingIDs.isEmpty, try db.tableExists("meeting_events") else { return [:] }
+        let owner = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+        let owners = owner.isEmpty ? [] : [owner]
+        var inputs: [Int64: [RosterParticipantInput]] = [:]
+        // Fetch the visible meetings together, including for a time-filtered list.
+        for offset in stride(from: 0, to: meetingIDs.count, by: 500) {
+            let ids = Array(meetingIDs.dropFirst(offset).prefix(500))
+            let request: SQLRequest<Row> = """
+                SELECT meeting_id, display_name, email FROM meeting_participants
+                WHERE meeting_id IN \(ids) AND in_call=1
+                """
+            let rows = try request.fetchCursor(db)
+            while let row = try rows.next() {
+                inputs[row["meeting_id"], default: []].append(
+                    RosterParticipantInput(displayName: row["display_name"], email: row["email"], inCall: true))
+            }
+        }
+        return inputs.mapValues {
+            SpeakerIdentitySanitizer.canonicalizeRoster($0, ownerNames: owners).participants.map(\.displayName)
         }
     }
 
