@@ -271,7 +271,10 @@ extension PerformanceTests {
         let warm = screen.detection(reused: 0, round: 200, count: 6)
         _ = try await a.run(warm)
         _ = try await b.run(warm)
-        for (round, count, common) in [(0, 160, 0), (2, 160, 144), (4, 160, 144), (6, 600, 580), (8, 600, 580)] {
+        // Run the dense stress case first, before an earlier pair can prime any of its crops.
+        var cases = [(0, 160, 0), (2, 160, 144), (4, 160, 144), (6, 600, 580), (8, 600, 580)]
+        if Bench.stress { cases.insert((10, 1200, 1180), at: 0) }
+        for (round, count, common) in cases {
             let left = screen.detection(reused: common, round: round, count: count)
             let right = screen.detection(reused: common, round: round + 1, count: count)
             let cpu = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)

@@ -103,9 +103,11 @@ Release builds contain no Rivok weights. For a local comparison, `RECALLD_LIVE_C
 
 With the same scratch models and environment, run `liveCTCPairedScreens` and `archiveCTCPairedScreens` in Release. Each compares two simultaneous frames against independent stock reads with no cache. The fixtures check text, confidence bits and position data. The archive test also verifies that the accelerated reader stays unused. Compare the `PAIRED` lines for two disjoint 160-word frames, two with 144 common words and two 600-word frames with 580 common words. Scheduling can affect inference counts. Use repeated runs on the same hardware and compare both CPU time and wall time.
 
+Set `RECALLD_PERF_STRESS=1` to start each test with two fresh 1,200-word frames that share 1,180 crops. One inference per unique batch requires 1,220 calls. The test compares both frames with independent stock reads, even when the work takes longer than eight seconds.
+
 Workers on the same model revision and alphabet can share a pass only if the reader, tensor width, crop dimensions, ordered pixels and batch boundaries match. Video workers use the stock model even when catching up after a call. Live and stock predictions stay separate.
 
-A second worker waits up to 20 ms per shared batch, normally capped at four seconds. With more than 200 batches shared with a single worker, it can wait longer if that worker is at least halfway through its own batches and has finished a group within the last second. The total wait never exceeds eight seconds, with cancellation checks every 20 ms. A stalled or failed worker triggers local retries. This can delay a retry when a worker slows late in a pass. Workers share only fully validated results and a progress timestamp. The image cache size is unchanged.
+A worker first finishes its independent batches. For each earlier pass it estimates remaining work by counting input columns across crops at the model’s fixed height. If the remaining work outside the overlap costs more than redoing the shared batches, the worker handles them locally. Otherwise it waits for the complete result. A failed or cancelled owner triggers a local retry. A stuck owner can delay a dependent worker until cancellation, checked every 20 ms. A slow but productive owner no longer triggers a second copy of the same work after eight seconds. No extra pixels are retained.
 
 ### Reusing live Vision results
 
