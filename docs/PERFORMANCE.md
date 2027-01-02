@@ -82,6 +82,27 @@ cp "$RECALLD_PERF_MODELS/$pack/server-svtrv2/ctc.int8.onnx" "$RECALLD_HOME/model
 
 A successful run reports 230,580 bit-identical scores across 15 widths, including warm-up. The two medians measure inference on one sweep of synthetic crops. They exclude session preparation, detection, screen capture and indexing. They do not measure whole-app CPU or battery use.
 
+### Optional Hebrew digit recovery
+
+Set `RECALLD_INCLUDE_LIVE_DIGITS=1` when running `scripts/bundle.sh` to include the experimental 18,128-byte `hebrew-digits.f16` resource. The default build omits it. The live OCR probe reports `digit_reader` when acceleration is enabled. This flag verifies model loading. The probe still measures raw word scores. Set `RECALLD_LIVE_DIGITS=0` at launch to disable recovery independently of CTC acceleration. Missing, damaged or unrecognized weights leave the existing prediction intact.
+
+The live reader keeps the word image whole. Splitting a Hebrew word from its number can duplicate a letter or lose an interior or repeated digit. A small network checks the visible glyphs after the accelerated reader finishes. It can insert missing ASCII digits in an attached numeric suffix only when every Hebrew letter agrees, every existing digit stays in order, and spacing and digit confidence pass. It leaves the raw CTC prediction in the shared cache. Video indexing, stock fallback, Vision, capture exclusions and stored history use their existing paths.
+
+If a detector box cuts through ink, a six can resemble a five. The reader follows connected strokes to a clear border on the same filtered frame before classifying. It skips the repair if it reaches an unclosed screen edge, finds a disconnected mark along the extension, changes the number of glyph runs, or would have to infer most of an outer glyph. It never changes the recorded word box or requests another frame.
+
+The network uses 96 grayscale samples and four shape features per glyph, a 64-unit ReLU hidden layer, and 40 output classes. Its 9,064 parameters are stored as little-endian binary16 and evaluated in Float with Accelerate. The app never trains on captured data. The optional offline trainer generates 24,000 words with Core Text and uses glyph positions for labels. It requires a developer environment with NumPy and MLX. Neither is needed to build or run the app.
+
+To reproduce the weights on the reference system (Apple Silicon, macOS 27.0, NumPy 2.6.0, MLX 0.33.0), run the following from the repository root. System fonts and rasterization affect the result. Review any changed digest before using new weights.
+
+```sh
+export RECALLD_HOME="$(mktemp -d)"
+python3 -B scripts/train-live-digits.py "$RECALLD_HOME/hebrew-digits.f16"
+cmp assets/hebrew-digits.f16 "$RECALLD_HOME/hebrew-digits.f16"
+RECALLD_HOME="$(mktemp -d)" swift test --filter LiveDigitReaderTests
+```
+
+Set `RECALLD_PERF_MODELS` to a test model directory to include the integration test for raw score preservation, peer reuse, live recovery, invalid graph fallback and archive isolation. Evaluate exact words, lost correct words, and search hits separately. Clipping, merged glyphs and detector misses can still prevent recovery. A gain on isolated generated words does not predict accuracy on a personal screen.
+
 ### Verify the graph independently
 
 For development, build a reference file from the vendored ORT and scratch models. The opt-in tests compare the Swift output with this file and exercise 592,920 scores, concurrent loads, cache repair, fallback and reloads.

@@ -404,9 +404,14 @@ struct CTCRunner: @unchecked Sendable {
 /// predictions from the same model generation and byte-exact decoder alphabet.
 final class LiveCTCModels: Sendable {
     let live: LiveCTCReader
+    let digits: LiveDigitReader?
 
-    init(liveResource: URL? = Bundle.main.url(forResource: "ctc.live", withExtension: "onnx"), cache: URL? = nil) {
+    init(
+        liveResource: URL? = Bundle.main.url(forResource: "ctc.live", withExtension: "onnx"),
+        cache: URL? = nil, digits: LiveDigitReader? = LiveDigitReader.bundled
+    ) {
         live = LiveCTCReader(resource: liveResource, cache: cache)
+        self.digits = digits
     }
 
     struct Revision: Equatable, Sendable {
@@ -458,7 +463,7 @@ final class RivokOCR {
     private let detector: OrtSession
     private let ctcPath: String
     private var ctc: OrtSession?
-    private var liveCTC: (reader: LiveCTCReader, source: LiveCTCGraph.Source)?
+    private var liveCTC: (reader: LiveCTCReader, source: LiveCTCGraph.Source, digits: LiveDigitReader?)?
     private(set) var recognitionCache: CTCRecognitionCache
     // NRTR models total ~95 MB on disk and are only needed when CTC falls back to NRTR.
     // Load them lazily so screens that CTC resolves directly never pay their RAM cost.
@@ -511,7 +516,10 @@ final class RivokOCR {
             throw OrtError(description: "Incompatible Rivok models")
         }
         if eligible, let recognitionModels, let before, before == after {
-            liveCTC = (recognitionModels.live, .init(path: modelPath, revision: before, alphabet: Data(text.utf8)))
+            liveCTC = (
+                recognitionModels.live, .init(path: modelPath, revision: before, alphabet: Data(text.utf8)),
+                recognitionModels.digits
+            )
         } else {
             liveCTC = nil
         }
@@ -755,7 +763,7 @@ final class RivokOCR {
     /// parity: PlanECascade.rec_crops(mode="cascade").
     func recognize(
         _ crops: [BGRImage], traces: inout [OCRCropTrace], timings: inout [String: Double],
-        source: OCRHints.Source = .archive
+        source: OCRHints.Source = .archive, frame: BGRImage? = nil
     ) throws -> Int {
         var widths = [Int?](repeating: nil, count: crops.count)
         var start = ContinuousClock.now
@@ -832,8 +840,9 @@ final class RivokOCR {
             }
         }
 
+        let accelerated = batches.isEmpty ? nil : try livePass()
         let decodedBatches =
-            batches.isEmpty ? [] : try livePass() ?? decode(CTCRunner(session: stockCTC()), accelerated: false)
+            batches.isEmpty ? [] : try accelerated ?? decode(CTCRunner(session: stockCTC()), accelerated: false)
         for (batch, predictions) in zip(batches, decodedBatches) {
             for (index, decoded) in zip(batch.indices, predictions) {
                 traces[index].ctcText = decoded.text
@@ -898,6 +907,13 @@ final class RivokOCR {
             traces[index].usedNRTR = true
         }
         timings["rec_nrtr_ms"] = elapsedMs(since: start)
+        // Preserve the raw prediction for shared cache hits, stock fallback and video.
+        // Resolve the final text only after the zero-NRTR live path has settled.
+        if accelerated != nil, let digits = liveCTC?.digits {
+            let began = ContinuousClock.now
+            try digits.recover(crops, traces: &traces, frame: frame)
+            timings["rec_digits_ms"] = elapsedMs(since: began)
+        }
         return selectedFallback.count
     }
 
@@ -1027,7 +1043,7 @@ final class RivokOCR {
                 result.crops.append(OCRCropTrace(box: box))
             }
             result.fallbackCount = try recognize(
-                probeCrops, traces: &result.crops, timings: &result.timings, source: source)
+                probeCrops, traces: &result.crops, timings: &result.timings, source: source, frame: image)
             if Self.probeDetectsHebrew(result.crops) {
                 var restCrops: [BGRImage] = []
                 var restTraces: [OCRCropTrace] = []
@@ -1039,7 +1055,7 @@ final class RivokOCR {
                 if !restCrops.isEmpty {
                     var restTimings: [String: Double] = [:]
                     result.fallbackCount += try recognize(
-                        restCrops, traces: &restTraces, timings: &restTimings, source: source)
+                        restCrops, traces: &restTraces, timings: &restTimings, source: source, frame: image)
                     result.crops.append(contentsOf: restTraces)
                     for (k, v) in restTimings { result.timings[k, default: 0] += v }
                 }
@@ -1054,7 +1070,8 @@ final class RivokOCR {
                 crops.append(crop)
                 result.crops.append(OCRCropTrace(box: box))
             }
-            result.fallbackCount = try recognize(crops, traces: &result.crops, timings: &result.timings, source: source)
+            result.fallbackCount = try recognize(
+                crops, traces: &result.crops, timings: &result.timings, source: source, frame: image)
         }
 
         let start = ContinuousClock.now

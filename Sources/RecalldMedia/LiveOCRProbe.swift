@@ -14,7 +14,8 @@ package enum LiveOCRProbe {
             path: path, revision: revision,
             alphabet: try Data(contentsOf: models.rivok.appending(path: "charset_v2f.txt")))
         let runtime = try OrtRuntime()
-        let reader = LiveCTCModels(cache: models.liveCTCCache).live
+        let group = LiveCTCModels(cache: models.liveCTCCache)
+        let reader = group.live
         guard let fast = try reader.runner(source: source, runtime: runtime) else {
             throw ModelError.inferenceFailed
         }
@@ -61,7 +62,8 @@ package enum LiveOCRProbe {
             return .int(Int64((sorted[2] + sorted[3]) / 2))
         }
         return [
-            "enabled": .bool(true), "widths": .int(Int64(widths.count)), "identical_scores": .int(Int64(scores)),
+            "enabled": .bool(true), "digit_reader": .bool(group.digits != nil),
+            "widths": .int(Int64(widths.count)), "identical_scores": .int(Int64(scores)),
             "live_p50_ns": median(liveTimes), "stock_p50_ns": median(stockTimes),
         ]
     }
