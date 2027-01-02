@@ -1,6 +1,5 @@
 import Foundation
 import RecalldCore
-import Synchronization
 import Testing
 
 @testable import RecalldMedia
@@ -13,61 +12,42 @@ struct CTCRecognitionCacheTests {
         BGRImage(width: 4, height: 2, data: Array(repeating: value, count: 24))
     }
 
-    @Test func denseJoinExtendsOnlyWhileOwnerAdvancesAndNeverBeyondBudget() {
-        let start = DispatchTime(uptimeNanoseconds: 10_000_000_000)
-        func deadline(_ overlap: Int, _ last: Int?, total: Int? = nil) -> DispatchTime {
-            CTCRecognitionCache.joinDeadline(
-                start: start, waiting: total ?? overlap, overlap: overlap,
-                progress: last.map { start + .milliseconds($0) })
-        }
-        #expect(deadline(1, 50) == start + .milliseconds(20))
-        #expect(deadline(5, 3990, total: 580) == start + .seconds(4))
-        #expect(deadline(580, nil) == start + .seconds(4))
-        #expect(deadline(580, 2950) == start + .seconds(4))
-        #expect(deadline(580, 3970) == start + .milliseconds(4970))
-        #expect(deadline(201, 3999) == start + .milliseconds(4999))
-        #expect(deadline(580, 7900) == start + .seconds(8))
+    enum Outcome: CaseIterable, Sendable {
+        case succeeds, ownerCancelled, waiterCancelled
     }
 
-    enum Progress: CaseIterable, Sendable {
-        case fresh, stalled, belowHalf, ownerCancelled, waiterCancelled
+    @Test(arguments: Outcome.allCases, [false, true])
+    func denseOverlapUsesTheEntirePassOrRetriesIntactBatches(_ outcome: Outcome, accelerated: Bool) async throws {
+        // Keep cancellation local to the task that is joining.
+        try await Task { try exerciseDenseOverlap(outcome, accelerated: accelerated) }.value
     }
 
-    @Test(arguments: Progress.allCases, [false, true])
-    func denseOverlapWaitsForTheWholePassOnlyWhileProgressIsFresh(_ progress: Progress, accelerated: Bool) async throws
-    {
-        // Keep self-cancellation inside a separate task. The owner runs on
-        // a dispatch queue, independently of the synchronous cache client.
-        try await Task { try exerciseDenseOverlap(progress, accelerated: accelerated) }.value
-    }
-
-    private func exerciseDenseOverlap(_ progress: Progress, accelerated: Bool) throws {
+    private func exerciseDenseOverlap(_ outcome: Outcome, accelerated: Bool) throws {
         let peers = CTCRecognitionCache.Peers()
         let ready = DispatchSemaphore(value: 0)
         let finish = DispatchSemaphore(value: 0)
         let exited = DispatchGroup()
-        let start = DispatchTime.now()
-        let images = (0..<240).map { crop(UInt8($0)) }
+        let images = (0...240).map { crop(UInt8($0)) }
         let batches: [Batch] = images.indices.map { (96, [$0][...]) }
         exited.enter()
         DispatchQueue.global(qos: .userInitiated).async {
             defer { exited.leave() }
-            let owner = CTCRecognitionCache(byteLimit: 32_768, peers: peers) {
-                start + .milliseconds(progress == .stalled ? 2000 : 3800)
-            }
+            let owner = CTCRecognitionCache(byteLimit: 4096, entryLimit: 1, peers: peers)
             do {
-                let limit = progress == .belowHalf ? 119 : 120
-                _ = try owner.resolve(batches[...], crops: images, groupLimit: limit, accelerated: accelerated) {
+                _ = try owner.resolve(batches[..<240], crops: images, groupLimit: 12, accelerated: accelerated) {
                     work in
-                    if work.first?.indices.first == limit {
+                    // The earlier pass has completed just one group. Its results
+                    // will also far exceed the number of retained entries.
+                    if work.first?.indices.first == 12 {
                         ready.signal()
                         try #require(finish.wait(timeout: .now() + 5) == .success)
-                        if progress == .ownerCancelled { throw CancellationError() }
                     }
-                    return work.map { _ in [("owner", 1)] }
+                    if outcome == .ownerCancelled && work.last?.indices.first == 239 { throw CancellationError() }
+                    return work.map { [("owner-\($0.indices.first!)", 1)] }
                 }
+                #expect(outcome != .ownerCancelled)
             } catch is CancellationError {
-                #expect(progress == .ownerCancelled && owner.payloadBytes == 0)
+                #expect(outcome == .ownerCancelled && owner.payloadBytes == 0)
             } catch { Issue.record(error) }
         }
         defer {
@@ -75,39 +55,135 @@ struct CTCRecognitionCacheTests {
             #expect(exited.wait(timeout: .now() + 5) == .success)
         }
         try #require(ready.wait(timeout: .now() + 5) == .success)
-        // Jump past the normal deadline. Only a renewed wait gets a second
-        // poll, at which point the owner can finish and publish its results.
-        let reads = Mutex(0)
-        let waiter = CTCRecognitionCache(byteLimit: 32_768, peers: peers) {
-            switch reads.withLock({
-                $0 += 1; return $0
-            }) {
-            case 1: return start
-            case 2: return start + .milliseconds(4100)
-            case 3:
-                if progress == .waiterCancelled {
-                    withUnsafeCurrentTask { $0?.cancel() }
-                    return start + .milliseconds(4200)
-                }
-                finish.signal()
-                #expect(exited.wait(timeout: .now() + 5) == .success)
-                return start + .milliseconds(4200)
-            default: return start + .seconds(9)
-            }
-        }
+        let waiter = CTCRecognitionCache(byteLimit: 4096, peers: peers)
         do {
             let output = try waiter.resolve(batches[...], crops: images, accelerated: accelerated) { work in
-                work.map { _ in [("retry", 1)] }
+                if work.first?.indices.first == 240 {
+                    #expect(work.count == 1)
+                    if outcome == .waiterCancelled {
+                        withUnsafeCurrentTask { $0?.cancel() }
+                    } else {
+                        finish.signal()
+                    }
+                }
+                return work.map { [("local-\($0.indices.first!)", 1)] }
             }
-            #expect(progress != .waiterCancelled)
-            #expect(output.count == images.count)
-            #expect(output.allSatisfy { $0.first?.text == (progress == .fresh ? "owner" : "retry") })
-            #expect(waiter.inferredBatches == (progress == .fresh ? 0 : images.count))
+            #expect(outcome != .waiterCancelled)
+            let prefix = outcome == .succeeds ? "owner" : "local"
+            #expect(output.map { $0[0].text } == (0..<240).map { "\(prefix)-\($0)" } + ["local-240"])
+            #expect(waiter.inferredBatches == (outcome == .succeeds ? 1 : 241))
         } catch is CancellationError {
-            #expect(progress == .waiterCancelled && waiter.inferredBatches == 0)
+            #expect(outcome == .waiterCancelled && waiter.inferredBatches == 1 && waiter.payloadBytes == 0)
         }
-        let extended = progress != .stalled && progress != .belowHalf
-        #expect(reads.withLock { $0 >= 3 } == extended)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func oneSharedBatchRespectsRemainingInput(accelerated: Bool, nearEnd: Bool) throws {
+        let peers = CTCRecognitionCache.Peers()
+        let images = (0..<5).map { crop(UInt8($0)) }
+        // Two batches, but far more model input in the first one.
+        let batches: [Batch] = [(256, [0, 1, 2][...]), (32, [3][...])]
+        let ready = DispatchSemaphore(value: 0)
+        let finish = DispatchSemaphore(value: 0)
+        let exited = DispatchGroup()
+        exited.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { exited.leave() }
+            let owner = CTCRecognitionCache(byteLimit: 4096, peers: peers)
+            do {
+                _ = try owner.resolve(batches[...], crops: images, groupLimit: 1, accelerated: accelerated) { work in
+                    if work[0].width == (nearEnd ? 32 : 256) {
+                        ready.signal()
+                        try #require(finish.wait(timeout: .now() + 5) == .success)
+                    }
+                    return [work[0].indices.map { _ in ("owner", 1) }]
+                }
+            } catch { Issue.record(error) }
+        }
+        defer {
+            finish.signal()
+            #expect(exited.wait(timeout: .now() + 5) == .success)
+        }
+        try #require(ready.wait(timeout: .now() + 5) == .success)
+        let reader = CTCRecognitionCache(byteLimit: 4096, peers: peers)
+        let short: [Batch] = [(32, [3][...]), (32, [4][...])]
+        let output = try reader.resolve(short[...], crops: images, accelerated: accelerated) { work in
+            if nearEnd { finish.signal() }
+            return work.map { _ in [("local", 1)] }
+        }
+        #expect(output.map { $0[0].text } == [nearEnd ? "owner" : "local", "local"])
+        #expect(reader.inferredBatches == (nearEnd ? 1 : 2))
+    }
+
+    @Test func cancellationInterruptsAnOngoingWait() async throws {
+        let done = DispatchGroup()
+        done.enter()
+        defer { done.leave() }
+        let blocked = DispatchSemaphore(value: 0)
+        let task = Task.detached {
+            do {
+                try CTCRecognitionCache.waitForOwner(done) {
+                    blocked.signal()
+                    try Task.checkCancellation()
+                }
+                Issue.record("Returned before the owner finished")
+            } catch is CancellationError {
+                return
+            } catch { Issue.record(error) }
+        }
+        // Only cancel after the first actual wait, with the owner still active.
+        let waiting = await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                continuation.resume(returning: blocked.wait(timeout: .now() + 5) == .success)
+            }
+        }
+        task.cancel()
+        try #require(waiting)
+        await task.value
+    }
+
+    @Test(arguments: [false, true])
+    func chainedOwnersNeverPublishPartialPredictions(fail: Bool) throws {
+        let peers = CTCRecognitionCache.Peers()
+        let images = (0...2).map { crop(UInt8($0)) }
+        let batches: [Batch] = images.indices.map { (96, [$0][...]) }
+        let ready = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let exited = DispatchGroup()
+        defer {
+            release.signal()
+            #expect(exited.wait(timeout: .now() + 5) == .success)
+        }
+        // A claims 0. B claims 1 and needs 0 from A. C claims 2 and needs
+        // 1 from B. If 0 fails twice C must never see B's intermediate 1.
+        for lane in 0...1 {
+            DispatchQueue.global(qos: .userInitiated).async(group: exited) {
+                let cache = CTCRecognitionCache(byteLimit: 4096, peers: peers)
+                do {
+                    let result = try cache.resolve(batches[0...lane], crops: images) { group in
+                        let index = try #require(group.first?.indices.first)
+                        #expect(group.count == 1)
+                        if index == lane { ready.signal() }
+                        if index == 0 {
+                            if lane == 0 { try #require(release.wait(timeout: .now() + 5) == .success) }
+                            if fail { throw CancellationError() }
+                        }
+                        return [[("owner-\(index)", 1)]]
+                    }
+                    #expect(!fail && result.count == lane + 1 && cache.inferredBatches == 1)
+                } catch is CancellationError {
+                    #expect(fail && cache.payloadBytes == 0 && cache.inferredBatches == lane + 1)
+                } catch { Issue.record(error) }
+            }
+            try #require(ready.wait(timeout: .now() + 5) == .success)
+        }
+        let reader = CTCRecognitionCache(byteLimit: 4096, peers: peers)
+        let result = try reader.resolve(batches[1...], crops: images) { work in
+            release.signal()
+            return work.map { _ in [("local", 1)] }
+        }
+        #expect(result.map { $0[0].text } == [fail ? "local" : "owner-1", "local"])
+        #expect(reader.inferredBatches == (fail ? 2 : 1))
     }
 
     @Test(arguments: [false, true], [1, 512])
@@ -155,10 +231,7 @@ struct CTCRecognitionCacheTests {
         }
         try #require(ready.wait(timeout: .now() + 5) == .success)
         // A matching crop from the other engine must not join the blocked pass.
-        let independent = CTCRecognitionCache(byteLimit: 4096, peers: peers) {
-            Issue.record("A reader waited for the other engine")
-            return .now()
-        }
+        let independent = CTCRecognitionCache(byteLimit: 4096, peers: peers)
         let sameCrop: [Batch] = [(96, [1][...])]
         let own = try independent.resolve(sameCrop[...], crops: images, accelerated: !accelerated) { _ in
             [[("independent", 1)]]

@@ -215,6 +215,36 @@ private actor PairedReader {
 }
 
 extension PerformanceTests {
+    // A live-reader speedup must survive a zero-byte recognition cache. Keep
+    // detection, reference inference and equality checks outside the timed read.
+    @Test(.enabled(if: models.rivokReady && liveGraph != nil))
+    func liveCTCUncachedWords() throws {
+        let screen = try SyntheticScreen()
+        let group = LiveCTCModels(liveResource: liveGraph)
+        let live = try recognizer(bytes: 0, recognitionModels: group, firstSource: .liveRing)
+        let stock = try recognizer(bytes: 0)
+        _ = try live.read(screen.detection(reused: 0, round: 99, count: 6), latinRegions: [], source: .liveRing)
+        for count in [24, 160, 480] {
+            let frame = screen.detection(reused: 0, round: 1, count: count)
+            let expected = try Output(stock.read(frame, latinRegions: []), image: frame.image)
+            try #require(expected.crops.count == count)
+            for round in 1...(Bench.stress ? 5 : 1) {
+                let before = EnergyCounters.shared.snapshot()
+                let start = Bench.Instant()
+                let result = try live.read(frame, latinRegions: [], source: .liveRing)
+                let cpu = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) - start.cpu
+                let wall = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start.wall
+                let after = EnergyCounters.shared.snapshot()
+                try #require(after.liveCTCBatches - before.liveCTCBatches == Int64(count))
+                try #require(after.liveCTCFallbacks == before.liveCTCFallbacks)
+                try #require(after.stockCTCBatches == before.stockCTCBatches)
+                let actual = try Output(result, image: frame.image)
+                try #require(actual == expected)
+                print("FRESH words=\(count) round=\(round) cpu_ns=\(cpu) wall_ns=\(wall)")
+            }
+        }
+    }
+
     @Test(.enabled(if: models.rivokReady && liveGraph != nil))
     func liveCTCPairedScreens() async throws {
         try await pairedScreens(source: .liveRing)
@@ -241,7 +271,10 @@ extension PerformanceTests {
         let warm = screen.detection(reused: 0, round: 200, count: 6)
         _ = try await a.run(warm)
         _ = try await b.run(warm)
-        for (round, count, common) in [(0, 160, 0), (2, 160, 144), (4, 160, 144), (6, 600, 580), (8, 600, 580)] {
+        // Run the dense stress case first, before an earlier pair can prime any of its crops.
+        var cases = [(0, 160, 0), (2, 160, 144), (4, 160, 144), (6, 600, 580), (8, 600, 580)]
+        if Bench.stress { cases.insert((10, 1200, 1180), at: 0) }
+        for (round, count, common) in cases {
             let left = screen.detection(reused: common, round: round, count: count)
             let right = screen.detection(reused: common, round: round + 1, count: count)
             let cpu = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)

@@ -62,6 +62,14 @@ final class CTCRecognitionCache {
         fileprivate let state = Mutex(State())
     }
 
+    /// The reader has a fixed input height, so columns count the model input
+    /// across all crops in an ordered batch. No image or partial prediction
+    /// passes through this state.
+    fileprivate struct Progress: Sendable {
+        var columns = 0
+        var finished = 0
+    }
+
     /// Reservations for a whole pass are atomic. Only an already running, earlier
     /// synchronous pass can be a dependency, never a task waiting to be scheduled.
     /// Overlapping callers keep just its validated predictions alive until they
@@ -69,9 +77,11 @@ final class CTCRecognitionCache {
     fileprivate final class Pass: Sendable {
         let done = DispatchGroup()
         let completed = Mutex<[[Prediction]]?>(nil)
-        let lastProgress = Mutex<DispatchTime?>(nil)
+        let progress = Mutex(Progress())
         init() { done.enter() }
     }
+
+    private static func columns(_ batch: Batch) -> Int { batch.width * batch.indices.count }
 
     fileprivate struct Claim: Sendable {
         let pass: Pass
@@ -83,11 +93,12 @@ final class CTCRecognitionCache {
 
     private func reserve(
         _ positions: inout [Position], batches: inout [Batch], resolved: inout [[Prediction]],
-        pass: Pass?, peers: Peers
+        pass: Pass, peers: Peers
     ) -> [Waiter] {
         let id = ObjectIdentifier(self)
         var waiting: [Waiter] = []
         var kept = 0
+        var columns = 0
         // One critical section for completed hits *and* live claims. A peer cannot
         // finish and remove its reservation between the two lookups.
         peers.state.withLock { state in
@@ -97,63 +108,67 @@ final class CTCRecognitionCache {
                     owner == id ? nil : table[position.key]?.values
                 }).first {
                     resolved[position.slot] = hit
-                } else if pass != nil, let owner = state.active[position.key] {
+                    continue
+                }
+                columns += Self.columns(batches[index])
+                if let owner = state.active[position.key] {
                     waiting.append((position, batches[index], owner))
                 } else {
-                    if let pass { state.active[position.key] = Claim(pass: pass, index: kept) }
+                    state.active[position.key] = Claim(pass: pass, index: kept)
                     positions[kept] = position
                     batches[kept] = batches[index]
                     kept += 1
                 }
             }
+            // Include earlier dependencies until they succeed or are retried.
+            pass.progress.withLock { $0.columns = columns }
         }
         positions.removeLast(positions.count - kept)
         batches.removeLast(batches.count - kept)
         return waiting
     }
 
-    /// A dense pair can still be making steady progress at the old four-second
-    /// cutoff. Briefly extend only a large overlap with a moving owner. A timestamp
-    /// conveys no predictions, and never lets a failed pass publish partial output.
-    static func joinDeadline(start: DispatchTime, waiting: Int, overlap: Int, progress: DispatchTime?) -> DispatchTime {
-        let original = start + .milliseconds(min(waiting, 200) * 20)
-        guard overlap > 200, let progress else { return original }
-        // One group contains up to twelve wide crops. Allow up to one more
-        // second for that group, with an absolute eight-second limit.
-        let ceiling = start + .milliseconds(min(max(overlap, 250), 400) * 20)
-        return min(ceiling, max(original, progress + .seconds(1)))
+    // This synchronous reader can only check task cancellation between
+    // waits. A wake-up never triggers duplicate inference.
+    static func waitForOwner(
+        _ done: DispatchGroup, checkCancellation: () throws -> Void = Task.checkCancellation
+    ) rethrows {
+        while done.wait(timeout: .now() + .milliseconds(20)) != .success {
+            try checkCancellation()
+        }
     }
 
     private func join(
-        _ waiting: [Waiter], positions: inout [Position], resolved: inout [[Prediction]]
+        _ waiting: [Waiter], pass: Pass, positions: inout [Position], resolved: inout [[Prediction]]
     ) throws -> [Batch] {
-        // Bound the total synchronous wait by the amount of duplicate work at
-        // stake. In particular a single shared crop cannot stall a small frame.
-        let start = now()
         var retry: [Batch] = []
         for group in Dictionary(grouping: waiting, by: { ObjectIdentifier($0.claim.pass) }).values {
             guard let owner = group.first?.claim.pass else { continue }
-            var deadline = Self.joinDeadline(start: start, waiting: waiting.count, overlap: group.count, progress: nil)
-            while true {
-                try Task.checkCancellation()
-                let current = now()
-                if current >= deadline {
-                    guard group.count > 200 else { break }
-                    deadline = Self.joinDeadline(
-                        start: start, waiting: waiting.count, overlap: group.count,
-                        progress: owner.lastProgress.withLock { $0 })
-                    if current >= deadline { break }
-                }
-                if owner.done.wait(timeout: min(deadline, .now() + .milliseconds(20))) == .success { break }
+            try Task.checkCancellation()
+            let progress = owner.progress.withLock { $0 }
+            var shared = 0
+            var unfinishedShared = 0
+            for waiter in group {
+                let columns = Self.columns(waiter.batch)
+                shared += columns
+                if waiter.claim.index >= progress.finished { unfinishedShared += columns }
+            }
+            // A tiny frame should not queue behind a large unrelated one.
+            // Join when the owner's remaining unrelated work costs no more
+            // than redoing our shared batches. Only earlier passes can own
+            // claims, so there is no cycle, even with several workers.
+            if progress.columns - unfinishedShared <= shared {
+                try Self.waitForOwner(owner.done)
             }
             try Task.checkCancellation()
             let completed = owner.completed.withLock { $0 }
+            if completed != nil { pass.progress.withLock { $0.columns -= shared } }
             for (position, batch, claim) in group {
                 if let completed, completed.indices.contains(claim.index) {
                     resolved[position.slot] = completed[claim.index]
                 } else {
-                    // Never consume a partial pass. On failure, cancellation or
-                    // timeout retry the intact ordered batch locally.
+                    // The owner failed, was cancelled or has too much other
+                    // work. Keep the original ordered batch intact.
                     positions.append(position)
                     retry.append(batch)
                 }
@@ -163,7 +178,6 @@ final class CTCRecognitionCache {
     }
 
     private let peers: Peers?
-    private let now: @Sendable () -> DispatchTime
     private let byteLimit: Int
     private let entryLimit: Int
     private var entries: [Key: Entry] = [:]
@@ -171,12 +185,8 @@ final class CTCRecognitionCache {
     private(set) var payloadBytes = 0
     private(set) var inferredBatches = 0
 
-    init(
-        byteLimit: Int, entryLimit: Int = 512, peers: Peers? = nil,
-        now: @escaping @Sendable () -> DispatchTime = { .now() }
-    ) {
+    init(byteLimit: Int, entryLimit: Int = 512, peers: Peers? = nil) {
         self.peers = peers
-        self.now = now
         self.byteLimit = byteLimit
         self.entryLimit = entryLimit
     }
@@ -203,10 +213,12 @@ final class CTCRecognitionCache {
                 let group = work[start..<min(start + limit, work.count)]
                 inferredBatches += group.count
                 values.append(contentsOf: try infer(Array(group)))
-                // Do not extend for a much larger owner still far from completion.
-                if work.count > 200, values.count >= work.count - values.count, let pass {
-                    let stamp = now()
-                    pass.lastProgress.withLock { $0 = stamp }
+                if let pass {
+                    let columns = group.reduce(0) { $0 + Self.columns($1) }
+                    pass.progress.withLock {
+                        $0.columns -= columns
+                        $0.finished += group.count
+                    }
                 }
             }
             return values
@@ -238,7 +250,7 @@ final class CTCRecognitionCache {
         // The reader flag is part of Key, so stock and live never join each other.
         let pass = !positions.isEmpty && peers != nil ? Pass() : nil
         var waiting: [Waiter] = []
-        if let peers, !positions.isEmpty {
+        if let peers, let pass {
             waiting = reserve(&positions, batches: &missing, resolved: &resolved, pass: pass, peers: peers)
         }
         let claimed = positions.count
@@ -252,9 +264,9 @@ final class CTCRecognitionCache {
         }
 
         var outputs = try run(missing, pass: pass)
-        if !waiting.isEmpty {
-            let retry = try join(waiting, positions: &positions, resolved: &resolved)
-            outputs.append(contentsOf: try run(retry))
+        if !waiting.isEmpty, let pass {
+            let retry = try join(waiting, pass: pass, positions: &positions, resolved: &resolved)
+            outputs.append(contentsOf: try run(retry, pass: pass))
         }
         try Task.checkCancellation()
         for ((offset, key), values) in zip(positions, outputs) {
