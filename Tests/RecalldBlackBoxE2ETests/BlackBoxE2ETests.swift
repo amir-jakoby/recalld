@@ -384,6 +384,26 @@ struct BlackBoxE2ETests {
             ])
     }
 
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["RECALLD_E2E_BUNDLE"]?.isEmpty == false))
+    func bundledDigitReaderWorksOfflineByDefaultAndHonorsOptOut() throws {
+        let home = RecalldPaths.testScratch()
+        func probe(_ flags: [String]) throws -> Object {
+            let result = try Self.runBinary(
+                URL(filePath: "/usr/bin/sandbox-exec"),
+                args: [
+                    "-p", "(version 1)(allow default)(deny network*)", "/usr/bin/env",
+                    "-u", "RECALLD_LIVE_DIGITS", "-u", "RECALLD_ENERGY_LIVE_CTC",
+                ] + flags + [Self.appBinary.path, "--bench", "live-digits"], home: home)
+            try #require(result.status == 0)
+            return try JSONDecoder().decode(Object.self, from: result.stdout)
+        }
+        let enabled = try probe([])
+        #expect(enabled == ["digit_reader": .bool(true), "recovered": .bool(true), "preserved": .bool(true)])
+        #expect(try probe(["RECALLD_LIVE_DIGITS=0"]) == ["digit_reader": .bool(false)])
+        #expect(try probe(["RECALLD_ENERGY_LIVE_CTC=0"]) == ["digit_reader": .bool(false)])
+        #expect(!FileManager.default.fileExists(atPath: RecalldPaths(home: home).database.path))
+    }
+
     @Test func liveOCRProbeHonorsDisableAndNeverOpensAnArchive() throws {
         let home = RecalldPaths.testScratch()
         func probe(_ flag: String) throws -> ChildResult {

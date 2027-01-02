@@ -309,7 +309,7 @@ Recalld runs immediately with Apple Vision English OCR and AX-lite. To enable lo
 
 *(Omit `--prod` — or set `RECALLD_HOME` explicitly — when targeting the development archive `recalld-dev.noindex`.)*
 
-If you already have the supported Rivok pack, faster live OCR turns on automatically. Recalld prepares about 20 MB of local data on first use. No second download is needed. Video indexing keeps using the original reader. [How it works](docs/PERFORMANCE.md#live-ocr)
+With the supported Rivok pack, faster live OCR turns on automatically. Recalld prepares about 20 MB of local data on first use. An included neural reader checks Hebrew words for missing digits, so a label like `עד22` is easier to find. It runs on your Mac using the same filtered frame. No additional download is needed. Video indexing keeps using the original reader. [How it works](docs/PERFORMANCE.md#live-ocr)
 
 <details>
 <summary><strong>Model packs &amp; full local verification commands</strong> (click to expand)</summary>

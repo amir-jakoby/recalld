@@ -23,6 +23,10 @@ runtime=libonnxruntime.1.dylib
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+digits="$app/Contents/Resources/hebrew-digits.f16"
+[[ -f $digits && ! -L $digits ]] || fail "Missing Hebrew digit model or unexpected symlink"
+cmp -s "$digits" "$(dirname "$0")/../assets/hebrew-digits.f16" || fail "Unexpected Hebrew digit model"
+
 for binary in "$app/Contents/MacOS/Recalld" "$helper" "$app/Contents/Frameworks/$runtime"; do
     [[ -f $binary ]] || fail "Missing $binary"
     otool -L "$binary" | tail -n +2 > "$work/loads"

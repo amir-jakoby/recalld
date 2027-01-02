@@ -65,6 +65,7 @@ if [[ -n "${RECALLD_LIVE_CTC_MODEL:-}" ]]; then
 else
     echo "Live OCR will prepare its accelerator on device when Rivok is installed" >&2
 fi
+install -m 644 assets/hebrew-digits.f16 "$contents/Resources/hebrew-digits.f16"
 companions="$contents/Resources/meeting-followup"
 mkdir -p "$companions"
 for file in recalld-followup.py recalld-recap.py recalld_speakers.py; do

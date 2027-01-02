@@ -4,6 +4,33 @@ import RecalldCore
 /// Exercise the shipped runtime and the same reader as the live pipeline
 /// without opening an archive, starting capture, or accepting user pixels.
 package enum LiveOCRProbe {
+    /// Test bundle lookup and a full prediction without requiring the optional Rivok pack.
+    package static func checkDigits() throws -> Object {
+        guard EnergySwitches.current.liveCTC, let reader = LiveCTCModels().digits else {
+            return ["digit_reader": .bool(false)]
+        }
+        // A fixed, synthetic עד22 crop in screen order, independent of the host's fonts.
+        let rows = [
+            "...........................",
+            "..####..###..#####..#..#...",
+            ".....#....##....#...#..#...",
+            "....##....#.....#...#..#...",
+            "...##....#......#...#..#...",
+            "..##....#.......#...###....",
+            "..####.#####....#..###.....",
+            "...........................",
+        ]
+        let pixels: [UInt8] = rows.joined().utf8.flatMap { Array(repeating: $0 == 35 ? UInt8(0) : 255, count: 3) }
+        let crop = BGRImage(width: rows[0].utf8.count, height: rows.count, data: pixels)
+        let box = (0, 0, crop.width, crop.height)
+        var traces = ["עד2", "עד3"].map { OCRCropTrace(box: box, ctcText: $0, prediction: $0) }
+        try reader.recover([crop, crop], traces: &traces)
+        return [
+            "digit_reader": .bool(true), "recovered": .bool(traces[0].prediction == "עד22"),
+            "preserved": .bool(traces[1].prediction == "עד3"),
+        ]
+    }
+
     package static func run(models: LocalModels) throws -> Object {
         guard EnergySwitches.current.liveCTC else { return ["enabled": .bool(false)] }
         let path = models.rivok.appending(path: "server-svtrv2/ctc.int8.onnx").path
@@ -14,7 +41,8 @@ package enum LiveOCRProbe {
             path: path, revision: revision,
             alphabet: try Data(contentsOf: models.rivok.appending(path: "charset_v2f.txt")))
         let runtime = try OrtRuntime()
-        let reader = LiveCTCModels(cache: models.liveCTCCache).live
+        let group = LiveCTCModels(cache: models.liveCTCCache)
+        let reader = group.live
         guard let fast = try reader.runner(source: source, runtime: runtime) else {
             throw ModelError.inferenceFailed
         }
@@ -61,7 +89,8 @@ package enum LiveOCRProbe {
             return .int(Int64((sorted[2] + sorted[3]) / 2))
         }
         return [
-            "enabled": .bool(true), "widths": .int(Int64(widths.count)), "identical_scores": .int(Int64(scores)),
+            "enabled": .bool(true), "digit_reader": .bool(group.digits != nil),
+            "widths": .int(Int64(widths.count)), "identical_scores": .int(Int64(scores)),
             "live_p50_ns": median(liveTimes), "stock_p50_ns": median(stockTimes),
         ]
     }

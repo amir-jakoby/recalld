@@ -82,6 +82,39 @@ cp "$RECALLD_PERF_MODELS/$pack/server-svtrv2/ctc.int8.onnx" "$RECALLD_HOME/model
 
 A successful run reports 230,580 bit-identical scores across 15 widths, including warm-up. The two medians measure inference on one sweep of synthetic crops. They exclude session preparation, detection, screen capture and indexing. They do not measure whole-app CPU or battery use.
 
+### Hebrew digit recovery
+
+Recalld includes `hebrew-digits.f16` in every app bundle. Digit recovery runs by default on eligible live frames with the supported Rivok pack. The `live-ocr` probe reports `digit_reader` when acceleration is enabled and still measures raw word scores. Set `RECALLD_LIVE_DIGITS=0` at launch to disable recovery independently of CTC acceleration. Missing, damaged or unrecognized weights leave the existing prediction intact.
+
+To exercise the bundled network without installing Rivok, run the following offline check. It uses a fixed synthetic crop and never opens the archive. A healthy bundle reports `digit_reader`, `recovered` and `preserved` as true. The test recovers a repeated digit and leaves a conflicting digit alone.
+
+```sh
+RECALLD_HOME="$(mktemp -d)" /Applications/Recalld.app/Contents/MacOS/Recalld --bench live-digits
+```
+
+The live reader keeps the word image whole. Splitting a Hebrew word from its number can duplicate a letter or lose an interior or repeated digit. A small network checks the visible glyphs after the accelerated reader finishes. It can insert missing ASCII digits in an attached numeric suffix only when every Hebrew letter agrees, every existing digit stays in order, and spacing and digit confidence pass. It leaves the raw CTC prediction in the shared cache. Video indexing, stock fallback, Vision, capture exclusions and stored history use their existing paths.
+
+If a detector box cuts through ink, a six can resemble a five. The reader follows connected strokes to a clear border on the same filtered frame before classifying. It skips the repair if it reaches an unclosed screen edge, finds a disconnected mark along the extension, changes the number of glyph runs, or would have to infer most of an outer glyph. If the box ends between digits, nearby ink within half a digit height of the first digit can veto the repair. It never changes the recorded word box or requests another frame.
+
+The reader checks for faint leading digits and punctuation, uneven digit heights and baselines, excessive spacing and joined shapes. It compares strokes along the same row so that slanted or narrow letters are less likely to hide a space. Inside a longer number, it can separate an unusually wide pair if no row connects the two shapes. A lone digit must beat its nearest alternative by at least 8 logit units. In a longer suffix the margin is 6 for 0, 1, 5 and 6, which resemble O, l, S and €, and 4 for other digits. These margins were calibrated on synthetic full and partial omissions. They apply even when the first pass found some of the digits. A failed check keeps the first prediction.
+
+OCR can still miss punctuation, merge adjacent text or misread a number. Check the original frame before relying on an amount, date or identifier.
+
+Each glyph contributes 96 grayscale samples, four shape features and four spacing features. The network takes 104 inputs, with a 128-unit ReLU hidden layer and 40 output classes. Its 18,600 parameters occupy 37,200 bytes in little-endian binary16. Inference uses Float and Accelerate.
+
+The app never trains on captured data. The optional offline trainer renders 192,000 synthetic words with Core Text and uses the glyph positions as labels. It includes resized images, similar-looking letters and punctuation, plus 4,096 synthetic cursor examples. The trainer needs NumPy and MLX. Neither is needed to build or run the app.
+
+To reproduce the weights on the reference system (Apple Silicon, macOS 27.0, NumPy 2.6.0, MLX 0.33.0), run the following from the repository root. System fonts and rasterization affect the result. Review any changed digest before using new weights.
+
+```sh
+export RECALLD_HOME="$(mktemp -d)"
+python3 -B scripts/train-live-digits.py "$RECALLD_HOME/hebrew-digits.f16"
+cmp assets/hebrew-digits.f16 "$RECALLD_HOME/hebrew-digits.f16"
+RECALLD_HOME="$(mktemp -d)" swift test --filter LiveDigitReaderTests
+```
+
+Set `RECALLD_PERF_MODELS` to a test model directory to include the integration test for raw score preservation, peer reuse, live recovery, invalid graph fallback and archive isolation. Evaluate exact words, lost correct words, and search hits separately. Clipping, merged glyphs and detector misses can still prevent recovery. A gain on isolated generated words does not predict accuracy on a personal screen.
+
 ### Verify the graph independently
 
 For development, build a reference file from the vendored ORT and scratch models. The opt-in tests compare the Swift output with this file and exercise 592,920 scores, concurrent loads, cache repair, fallback and reloads.

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.18] - 2027-01-02
+
+### Fixed
+
+- Live Hebrew OCR can now recover missing digits at the end of a word, including repeated digits. For example, searching for `עד22` can find a screen where the first pass read only `עד2`.
+- The new on-device neural reader runs automatically with the supported Rivok Hebrew pack. It uses the same privacy-filtered image. No additional download or capture permission is needed. Existing recordings and video indexing stay unchanged.
+
 ## [0.1.17] - 2027-01-01
 
 ### Added
@@ -201,7 +208,8 @@ Initial public release of `recalld` — a local-first macOS visual and audio mem
 - **13-tool read-only stdio MCP server & CLI:** `recalld` helper binary with `--since`/`--apps` scoping and separate `audit.db`.
 - **Verification & licensing:** Deterministic replay harness, ASan/TSan CI, TLA+ formal models, SLSA release attestations, Apple Developer ID signing/notarization, and Apache-2.0 license.
 
-[Unreleased]: https://github.com/amir-jakoby/recalld/compare/v0.1.17...HEAD
+[Unreleased]: https://github.com/amir-jakoby/recalld/compare/v0.1.18...HEAD
+[0.1.18]: https://github.com/amir-jakoby/recalld/compare/v0.1.17...v0.1.18
 [0.1.17]: https://github.com/amir-jakoby/recalld/compare/v0.1.16...v0.1.17
 [0.1.16]: https://github.com/amir-jakoby/recalld/compare/v0.1.15...v0.1.16
 [0.1.15]: https://github.com/amir-jakoby/recalld/compare/v0.1.14...v0.1.15
