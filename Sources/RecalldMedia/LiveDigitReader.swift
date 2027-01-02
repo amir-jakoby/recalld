@@ -5,8 +5,8 @@ import Foundation
 /// output are in logical order. Only the glyph features are in screen order.
 struct LiveDigitReader: Sendable {
     private let weights: [Float]
-    private static let digest = "1120939745dea3981566b37f491208d6603d259e724fc35ee79e18752140d561"
-    private static let inputs = 100, hidden = 64, classes = 40
+    private static let digest = "529f25c04b4b2c5a280ad5f41ef4e4d556849e5952ff1a0c747cc8cfca1a647f"
+    private static let inputs = 104, hidden = 128, classes = 40
 
     static let bundled: Self? = {
         guard ProcessInfo.processInfo.environment["RECALLD_LIVE_DIGITS"] != "0",
@@ -20,11 +20,14 @@ struct LiveDigitReader: Sendable {
         guard resource.isFileURL,
             let info = try? FileManager.default.attributesOfItem(atPath: resource.path),
             info[.type] as? FileAttributeType == .typeRegular, info[.size] as? Int == size,
-            let data = try? Data(contentsOf: resource), data.count == size, LiveCTCGraph.digest(data) == Self.digest
+            let data = try? Data(contentsOf: resource), data.count == size,
+            LiveCTCGraph.digest(data) == Self.digest
         else { return nil }
         // The pinned file is little-endian binary16. Inference accumulates in Float.
         weights = data.withUnsafeBytes { raw in
-            stride(from: 0, to: size, by: 2).map { Float(raw.loadUnaligned(fromByteOffset: $0, as: Float16.self)) }
+            stride(from: 0, to: size, by: 2).map {
+                Float(raw.loadUnaligned(fromByteOffset: $0, as: Float16.self))
+            }
         }
     }
 
@@ -82,7 +85,7 @@ struct LiveDigitReader: Sendable {
     }
 
     private static func repair(_ text: String, word: Word, scores: [Float]) -> String? {
-        // Class 0 is blank, 1...10 are digits, 11...37 Hebrew, 38/39 other/space.
+        // 1...10 identify digits and 11...37 Hebrew. All other classes abstain.
         func glyph(_ offset: Int, digit: Bool) -> Int? {
             let first = (word.start + offset) * classes
             var best = first
@@ -95,9 +98,17 @@ struct LiveDigitReader: Sendable {
                     second = max(second, scores[i])
                 }
             }
-            // Reject ambiguous digits, especially clipped first glyphs.
-            guard scores[best].isFinite, second.isFinite, !digit || scores[best] - second >= 3 else { return nil }
-            return best - first
+            guard scores[best].isFinite, second.isFinite else { return nil }
+            let label = best - first
+            if digit {
+                // Calibrated on synthetic full and partial omissions. A lone
+                // glyph can be punctuation. Even beside another digit, 0,
+                // 1, 5 and 6 need stronger evidence to rule out O, l, S and €.
+                let lookalike = label == 1 || label == 2 || label == 6 || label == 7
+                let margin: Float = word.digits == 1 ? 8 : (lookalike ? 6 : 4)
+                guard scores[best] - second >= margin else { return nil }
+            }
+            return label
         }
 
         var suffix = [UInt8]()
@@ -122,26 +133,36 @@ struct LiveDigitReader: Sendable {
 
     private typealias Box = (x1: Int, y1: Int, x2: Int, y2: Int)
 
-    // A clipped 6 can be indistinguishable from a 5. Follow only strokes
-    // already present at the detector boundary, using the same filtered
-    // frame. A new, disconnected stroke could belong to another word.
-    private static func closeStrokes(
-        _ frame: BGRImage, box: Box, width: Int, height: Int, first: Int, last: Int,
-        light: Bool, background: Int, threshold: Int
-    ) -> BGRImage? {
+    // Match BGRImage.crop's clamping before looking outside a detector box.
+    private static func bounds(_ box: Box, in frame: BGRImage, width: Int, height: Int) -> Box? {
         let (pixels, overflow) = frame.width.multipliedReportingOverflow(by: frame.height)
         guard frame.width > 0, frame.height > 0, !overflow, pixels <= Int.max / 3,
             frame.data.count == pixels * 3
         else { return nil }
-        let x = max(0, box.x1), y = max(0, box.y1)
-        let right = min(frame.width, box.x2), bottom = min(frame.height, box.y2)
+        let x = max(0, box.x1)
+        let y = max(0, box.y1)
+        let right = min(frame.width, box.x2)
+        let bottom = min(frame.height, box.y2)
         guard right > x, bottom > y, right - x == width, bottom - y == height else { return nil }
-        func ink(_ pixel: Int) -> Bool {
-            let i = 3 * pixel
-            let b = Int(frame.data[i]), g = Int(frame.data[i + 1]), r = Int(frame.data[i + 2])
-            let value = (b + g + g + r + 2) >> 2
-            return (light ? background - value : value - background) >= threshold
-        }
+        return (x, y, right, bottom)
+    }
+
+    private static func luminance(_ frame: BGRImage, _ pixel: Int) -> UInt8 {
+        let i = 3 * pixel
+        let b = Int(frame.data[i])
+        let g = Int(frame.data[i + 1])
+        let r = Int(frame.data[i + 2])
+        return UInt8((b + g + g + r + 2) >> 2)
+    }
+
+    // A clipped 6 can be indistinguishable from a 5. Follow only strokes
+    // already present at the detector boundary, using the same filtered
+    // frame. A new, disconnected stroke could belong to another word.
+    private static func closeStrokes(
+        _ frame: BGRImage, box: Box, first: Int, last: Int, ink: (Int) -> Bool
+    ) -> Box? {
+        let (x, y, right, bottom) = box
+        let height = bottom - y
         // Every contiguous new interval must touch the preceding row or
         // column. Include one empty line to prove that the stroke ended.
         func extent(
@@ -151,7 +172,9 @@ struct LiveDigitReader: Sendable {
             var edge = start
             var distance = 0
             while distance < visible, distance < room {
-                var anyInk = false, inRun = false, connected = false
+                var anyInk = false
+                var inRun = false
+                var connected = false
                 for i in 0..<length {
                     let pixel = edge + i * stride
                     if ink(pixel + outward) {
@@ -173,7 +196,10 @@ struct LiveDigitReader: Sendable {
         }
 
         let row = frame.width
-        var l = x, t = y, r = right, b = bottom
+        var l = x
+        var t = y
+        var r = right
+        var b = bottom
         // Require the detector to have seen at least half of each outer
         // run and of the word height. A line through the word must stop
         // recovery instead of extending the word into another cell.
@@ -197,7 +223,7 @@ struct LiveDigitReader: Sendable {
                     (b - 1) * row + l, stride: 1, length: r - l, outward: row,
                     visible: height, room: frame.height - b)
             else { return nil }
-            if top + down == 0 { return frame.crop((l, t, r, b)) }
+            if top + down == 0 { return (l, t, r, b) }
             t -= top
             b += down
         }
@@ -208,9 +234,12 @@ struct LiveDigitReader: Sendable {
         _ crop: BGRImage, box: Box, frame: BGRImage?, expectedRuns: Int? = nil,
         letters: Int, longerThan original: Int, to output: inout [Float]
     ) -> Int {
-        let w = crop.width, h = crop.height
+        let w = crop.width
+        let h = crop.height
         let (pixels, overflow) = w.multipliedReportingOverflow(by: h)
-        guard w > 0, h > 0, !overflow, pixels <= Int.max / 510, crop.data.count == pixels * 3 else { return 0 }
+        guard w > 0, h > 0, !overflow, pixels <= Int.max / 510, crop.data.count == pixels * 3 else {
+            return 0
+        }
 
         // The detector can cut through an outer stroke. Infer polarity from
         // the entire crop, so corners need not contain background.
@@ -222,7 +251,9 @@ struct LiveDigitReader: Sendable {
         var sum = 0
         for i in 0..<pixels {
             let k = 3 * i
-            let b = UInt16(crop.data[k]), g = UInt16(crop.data[k + 1]), r = UInt16(crop.data[k + 2])
+            let b = UInt16(crop.data[k])
+            let g = UInt16(crop.data[k + 1])
+            let r = UInt16(crop.data[k + 2])
             gray[i] = UInt8(truncatingIfNeeded: (b &+ g &+ g &+ r &+ 2) >> 2)
         }
         for i in 0..<pixels { sum &+= Int(gray[i]) }
@@ -233,7 +264,8 @@ struct LiveDigitReader: Sendable {
                 maxColumn[x] = max(maxColumn[x], value)
             }
         }
-        let lo = Int(minColumn.min()!), hi = Int(maxColumn.max()!)
+        let lo = Int(minColumn.min()!)
+        let hi = Int(maxColumn.max()!)
         let span = hi - lo
         guard span >= 32 else { return 0 }
         let light = sum * 2 > gray.count * (hi + lo)
@@ -242,9 +274,11 @@ struct LiveDigitReader: Sendable {
         let threshold = (54 * span + 99) / 100
         var runs = [Range<Int>]()
         var left = 0
+        func columnInk(_ x: Int) -> Int {
+            light ? hi - Int(minColumn[x]) : Int(maxColumn[x]) - lo
+        }
         for x in 0..<w {
-            let ink = light ? hi - Int(minColumn[x]) : Int(maxColumn[x]) - lo
-            if ink < threshold {
+            if columnInk(x) < threshold {
                 if left < x { runs.append(left..<x) }
                 left = x + 1
             }
@@ -254,22 +288,25 @@ struct LiveDigitReader: Sendable {
         func ink(_ value: UInt8) -> Bool {
             (light ? hi - Int(value) : Int(value) - lo) >= threshold
         }
+        let visible = frame.flatMap { bounds(box, in: $0, width: w, height: h) }
+        guard frame == nil || visible != nil else { return 0 }
         if runs[0].lowerBound == 0 || runs[runs.count - 1].upperBound == w
             || gray.prefix(w).contains(where: ink) || gray.suffix(w).contains(where: ink)
         {
-            guard let frame,
-                let whole = closeStrokes(
-                    frame, box: box, width: w, height: h, first: runs[0].count,
-                    last: runs[runs.count - 1].count, light: light, background: background, threshold: threshold)
+            guard expectedRuns == nil, let frame, let visible,
+                let extended = closeStrokes(
+                    frame, box: visible, first: runs[0].count, last: runs[runs.count - 1].count,
+                    ink: { ink(luminance(frame, $0)) }),
+                let whole = frame.crop(extended)
             else { return 0 }
-            // Recheck the complete silhouette once, before any classification.
-            // No frame is passed on, so an unclosed edge always abstains.
+            // Recheck once. A second request for extension always abstains.
             return appendFeatures(
-                whole, box: box, frame: nil, expectedRuns: runs.count,
+                whole, box: extended, frame: frame, expectedRuns: runs.count,
                 letters: letters, longerThan: original, to: &output)
         }
 
-        var top = h, bottom = 0
+        var top = h
+        var bottom = 0
         // A row spans exactly w bytes. The product and length were checked
         // before allocation. Subtraction is always from the brighter value.
         gray.withUnsafeMutableBufferPointer { gray in
@@ -289,48 +326,185 @@ struct LiveDigitReader: Sendable {
                 }
             }
         }
+        // Resizing can make adjacent digits touch only at a corner. Separate
+        // an over-wide pair only between two other digits and only where no
+        // row connects the two columns. At an outer edge a detached stroke
+        // could be currency or punctuation instead.
+        for i in stride(from: runs.count - letters - 2, through: 1, by: -1) {
+            let run = runs[i]
+            guard run.count > bottom - top else { continue }
+            for col in (run.lowerBound + 1)..<run.upperBound {
+                let connected = (top..<bottom).contains { y in
+                    let index = y * w + col
+                    return Int(gray[index - 1]) >= threshold && Int(gray[index]) >= threshold
+                }
+                if connected { continue }
+                runs[i] = run.lowerBound..<col
+                runs.insert(col..<run.upperBound, at: i + 1)
+                break
+            }
+        }
         let digits = runs.count - letters
         var vertical = [Range<Int>]()
-        var digitHeight = 0, widestGap = 0
+        var digitHeight = 0
+        var shortestDigit = h
+        var widestDigit = 0
+        var highestBaseline = bottom
+        var lowestBaseline = top
+        var widestGap = 0
         for (i, run) in runs.enumerated() {
             func blank(_ y: Int) -> Bool {
                 for x in run where Int(gray[y * w + x]) >= threshold { return false }
                 return true
             }
-            var first = top, end = bottom
+            var first = top
+            var end = bottom
             while first < end && blank(first) { first += 1 }
             while first < end && blank(end - 1) { end -= 1 }
             guard first < end else { return 0 }
             vertical.append(first..<end)
             if i < digits {
                 digitHeight = max(digitHeight, end - first)
+                shortestDigit = min(shortestDigit, end - first)
+                widestDigit = max(widestDigit, run.count)
+                highestBaseline = min(highestBaseline, end)
+                lowestBaseline = max(lowestBaseline, end)
                 widestGap = max(widestGap, runs[i + 1].lowerBound - run.upperBound)
             }
         }
+        // A touching comma can make a digit both wider and taller. Compare
+        // it against its peers. Also reject short operators such as '+'.
+        guard widestDigit <= shortestDigit, shortestDigit * 4 > digitHeight * 3,
+            (lowestBaseline - highestBaseline) * 6 <= shortestDigit
+        else { return 0 }
+
         // The detector can combine neighboring cells. A space can also go
         // missing in the original read. Require continuous digit spacing up
         // to and including the boundary with the first Hebrew glyph.
         guard widestGap * 3 <= digitHeight else { return 0 }
-        for (run, extent) in zip(runs, vertical) {
+
+        // A detector can cut between two digits without clipping any ink.
+        // Check half a digit height beyond the first visible glyph. Nearby
+        // ink can veto the repair, never contribute characters to it.
+        let faint = (threshold + 1) / 2
+        let start = runs[0].lowerBound
+        let extent = digitHeight / 2 + 1
+        let firstColumn = max(0, start - extent)
+        if let frame, let visible, extent > start {
+            let left = max(0, visible.x1 + start - extent)
+            for y in top..<bottom {
+                let row = (visible.y1 + y) * frame.width
+                for x in left..<visible.x1 {
+                    let value = Int(luminance(frame, row + x))
+                    if (light ? hi - value : value - lo) >= faint { return 0 }
+                }
+            }
+        }
+        // A faint leading digit can also be entirely inside the box. Skip
+        // antialiasing that reaches the first digit without a break.
+        if (firstColumn..<start).contains(where: { columnInk($0) >= faint }) {
+            for y in top..<bottom {
+                let row = y * w
+                var clear = false
+                for x in stride(from: start, through: firstColumn, by: -1) {
+                    if Int(gray[row + x]) < faint {
+                        clear = true
+                    } else if clear {
+                        return 0
+                    }
+                }
+            }
+        }
+
+        // A small separator can disappear from the column projection. Look
+        // for faint ink with clear space on both sides on the same row.
+        // A soft edge connected to either adjacent glyph is not a separator.
+        for i in 0..<digits {
+            let gap = runs[i].upperBound..<runs[i + 1].lowerBound
+            // The gap before a narrow letter such as yod can hide a space
+            // even at a quarter of the digit height. A single clear column
+            // between small characters is common after downscaling.
+            guard gap.contains(where: { columnInk($0) >= faint }) else {
+                if gap.count * 3 == digitHeight { return 0 }
+                if i + 1 == digits, gap.count > 1, gap.count * 4 >= digitHeight { return 0 }
+                continue
+            }
+            for y in 0..<h {
+                let base = y * w
+                var ink = Int(gray[base + gap.lowerBound - 1]) >= faint
+                var detached = false
+                for x in gap {
+                    let next = Int(gray[base + x]) >= faint
+                    if !ink && next { detached = true }
+                    if detached && !next { return 0 }
+                    ink = next
+                }
+                if detached && Int(gray[base + gap.upperBound]) < faint { return 0 }
+            }
+        }
+
+        // Twice the center distance between successive silhouettes. Narrow
+        // monospace O and proportional 0 overlap in isolation. Include the
+        // surrounding and word-wide spacing in each glyph's features.
+        func advance(_ i: Int) -> Int {
+            runs[i].lowerBound - runs[i - 1].lowerBound + (runs[i].upperBound - runs[i - 1].upperBound)
+        }
+        var loStep = Int.max
+        var hiStep = 0
+        for i in 1..<runs.count {
+            let step = advance(i)
+            loStep = min(loStep, step)
+            hiStep = max(hiStep, step)
+        }
+        // Slanted letters can project across a space, even for narrow
+        // endings. Check the actual gap on a shared row. A curved digit
+        // beside a fixed-width letter has extra whitespace even when the
+        // centers are as close as the tightest other pair in the word.
+        let digit = runs[digits - 1]
+        let letter = runs[digits]
+        let tight = runs.count > 2 && advance(digits) == loStep
+        let maxGap = tight ? digitHeight / 3 : min(digitHeight / 3, (digitHeight + 3) / 4)
+        let close = (top..<bottom).contains { y in
+            let row = y * w
+            guard let last = digit.last(where: { Int(gray[row + $0]) >= threshold }),
+                let first = letter.first(where: { Int(gray[row + $0]) >= threshold })
+            else { return false }
+            return first - last - 1 <= maxGap
+        }
+        guard close else { return 0 }
+
+        let scale = 2 / Float(bottom - top)
+
+        for i in runs.indices {
+            let run = runs[i]
+            let extent = vertical[i]
             appendGlyph(run, extent, gray: gray, width: w, span: span, bounds: top..<bottom, to: &output)
+            output.append(Float(loStep) * scale)
+            output.append(Float(hiStep) * scale)
+            output.append(i > 0 ? Float(advance(i)) * scale : 0)
+            output.append(i + 1 < runs.count ? Float(advance(i + 1)) * scale : 0)
         }
         return runs.count
     }
 
     /// Bilinear half-pixel sampling followed by four normalized shape features.
     private static func appendGlyph(
-        _ run: Range<Int>, _ extent: Range<Int>, gray: [UInt8], width w: Int, span: Int, bounds: Range<Int>,
+        _ run: Range<Int>, _ extent: Range<Int>, gray: [UInt8], width w: Int, span: Int,
+        bounds: Range<Int>,
         to output: inout [Float]
     ) {
-        let height = Float(bounds.count)
-        let top = bounds.lowerBound, bottom = bounds.upperBound
-        let first = extent.lowerBound, end = extent.upperBound
+        let geometryScale = 4 / Float(bounds.count)
+        let top = bounds.lowerBound
+        let bottom = bounds.upperBound
+        let first = extent.lowerBound
+        let end = extent.upperBound
         let scale = 1 / Float(span)
         // The same eight horizontal coordinates apply to all twelve rows.
         func axis(_ index: Int, _ count: Int, _ source: Range<Int>) -> (Int, Int, Float) {
             let offset = (Float(index) + 0.5) * Float(source.count) / Float(count) - 0.5
             let position = min(
-                Float(source.upperBound - 1), max(Float(source.lowerBound), Float(source.lowerBound) + offset))
+                Float(source.upperBound - 1),
+                max(Float(source.lowerBound), Float(source.lowerBound) + offset))
             let first = Int(position)
             return (first, min(first + 1, source.upperBound - 1), position - Float(first))
         }
@@ -340,29 +514,32 @@ struct LiveDigitReader: Sendable {
             let (y0, y1, fy) = axis(row, 12, extent)
             for col in 0..<8 {
                 let (x0, x1, fx) = columns[col]
-                let a = Float(gray[y0 * w + x0]), b = Float(gray[y0 * w + x1])
-                let c = Float(gray[y1 * w + x0]), d = Float(gray[y1 * w + x1])
+                let a = Float(gray[y0 * w + x0])
+                let b = Float(gray[y0 * w + x1])
+                let c = Float(gray[y1 * w + x0])
+                let d = Float(gray[y1 * w + x1])
                 let above = a + fx * (b - a)
                 let below = c + fx * (d - c)
                 output.append((above + fy * (below - above)) * scale)
             }
         }
-        output.append(Float(end - first) / height)
-        output.append(Float(run.count) / height)
-        output.append(Float(bottom - end) / height)
-        output.append(Float(first - top) / height)
+        output.append(Float(end - first) * geometryScale)
+        output.append(Float(run.count) * geometryScale)
+        output.append(Float(bottom - end) * geometryScale)
+        output.append(Float(first - top) * geometryScale)
     }
 
     private func classify(_ features: [Float]) -> [Float] {
         let rows = features.count / Self.inputs
         func layer(_ x: [Float], from k: Int, to n: Int, offset: Int, relu: Bool) -> [Float] {
             var result = [Float](repeating: 0, count: rows * n)
-            let cols = Int32(n), inner = Int32(k)
+            let cols = Int32(n)
+            let inner = Int32(k)
             weights.withUnsafeBufferPointer { weights in
                 let matrix = weights.baseAddress! + offset
-                // On M3 Max, matrix-vector wins for the smallest batches.
-                // The two shapes cross over at different row counts.
-                if rows < (relu ? 4 : 10) {
+                // For 104 × 128 and 128 × 40 on M3 Max, matrix-matrix
+                // overtakes per-glyph matrix-vector at 4 and 5 rows.
+                if rows < (relu ? 4 : 5) {
                     x.withUnsafeBufferPointer { input in
                         result.withUnsafeMutableBufferPointer { output in
                             for row in 0..<rows {
@@ -388,6 +565,8 @@ struct LiveDigitReader: Sendable {
             return result
         }
         let hidden = layer(features, from: Self.inputs, to: Self.hidden, offset: 0, relu: true)
-        return layer(hidden, from: Self.hidden, to: Self.classes, offset: (Self.inputs + 1) * Self.hidden, relu: false)
+        return layer(
+            hidden, from: Self.hidden, to: Self.classes, offset: (Self.inputs + 1) * Self.hidden,
+            relu: false)
     }
 }

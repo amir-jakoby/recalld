@@ -65,14 +65,7 @@ if [[ -n "${RECALLD_LIVE_CTC_MODEL:-}" ]]; then
 else
     echo "Live OCR will prepare its accelerator on device when Rivok is installed" >&2
 fi
-if [[ "${RECALLD_INCLUDE_LIVE_DIGITS:-0}" == 1 ]]; then
-    digits="$contents/Resources/hebrew-digits.f16"
-    install -m 644 assets/hebrew-digits.f16 "$digits"
-    if [[ "$(shasum -a 256 "$digits" | awk '{print $1}')" != 1120939745dea3981566b37f491208d6603d259e724fc35ee79e18752140d561 ]]; then
-        echo "Unexpected Hebrew digit model" >&2
-        exit 1
-    fi
-fi
+install -m 644 assets/hebrew-digits.f16 "$contents/Resources/hebrew-digits.f16"
 companions="$contents/Resources/meeting-followup"
 mkdir -p "$companions"
 for file in recalld-followup.py recalld-recap.py recalld_speakers.py; do

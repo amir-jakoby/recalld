@@ -9,7 +9,10 @@ See THIRD_PARTY_LICENSES.md for applicable copyright and license notices:
 - Argmax OSS Swift / WhisperKit & SpeakerKit (MIT License) — https://github.com/argmaxinc/argmax-oss-swift
 - ONNX Runtime (MIT License) — https://github.com/microsoft/onnxruntime
 
-Optional on-device model weights downloaded separately out-of-process via `scripts/fetch-models.sh`
+The bundled Hebrew digit model (assets/hebrew-digits.f16) is part of Recalld.
+Its training data consists of synthetic words rendered locally with system fonts.
+
+Optional third-party model weights downloaded separately out-of-process via `scripts/fetch-models.sh`
 (not bundled in this repository or release binaries; subject to each upstream model card):
 - Rivok/paddleocr-hebrew (Apache-2.0) — https://huggingface.co/Rivok/paddleocr-hebrew
 - ivrit-ai/whisper-large-v3-turbo CoreML conversion (MIT / Apache-2.0; see upstream model card) — https://huggingface.co/eranshir/ivrit-ai-whisper-large-v3-turbo-coreml

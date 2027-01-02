@@ -53,8 +53,15 @@ find Sources Tests -type f -name '*.swift' -print0 | xargs -0 perl -e '
 # Shift-left validation for release automation: ensure CHANGELOG.md headings match
 # the extractor in .github/workflows/release.yml and .github/release.yml keeps its catch-all.
 /usr/bin/python3 - <<'PY'
+import hashlib
 import re
 from pathlib import Path
+
+digits = Path("assets/hebrew-digits.f16")
+reader = Path("Sources/RecalldMedia/LiveDigitReader.swift").read_text(encoding="utf-8")
+assert digits.is_file() and not digits.is_symlink(), "Missing Hebrew digit model or unexpected symlink"
+digest = hashlib.sha256(digits.read_bytes()).hexdigest()
+assert f'let digest = "{digest}"' in reader, "Hebrew digit model differs from the runtime pin"
 
 changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
 assert "## [Unreleased]" in changelog, "CHANGELOG.md missing ## [Unreleased]"

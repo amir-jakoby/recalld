@@ -29,7 +29,7 @@ if [[ $mode == sanitizers || $mode == full ]]; then
     # exit tests. Otherwise the child aborts before it reaches the test body.
     RECALLD_HOME=$(mktemp -d "$scratch/asan.XXXXXX")
     ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}strip_env=0:halt_on_error=1" \
-        swift test --sanitize=address --filter 'RecalldCoreTests|RecalldSearchTests|RecalldMCPContractTests|OrderedLayerNormTests'
+        swift test --sanitize=address --filter 'RecalldCoreTests|RecalldSearchTests|RecalldMCPContractTests|OrderedLayerNormTests|LiveDigitReaderTests'
     RECALLD_HOME=$(mktemp -d "$scratch/tsan.XXXXXX")
     TSAN_OPTIONS="${TSAN_OPTIONS:+$TSAN_OPTIONS:}strip_env=0:halt_on_error=1" \
         swift test --sanitize=thread --filter 'RecalldCoreTests|RecalldSearchTests|RecalldMediaTests|RecalldCaptureTests|RecalldMCPContractTests'

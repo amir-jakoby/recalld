@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproduce the optional live digit model on an Apple Silicon Mac.
+"""Reproduce the live digit model on an Apple Silicon Mac.
 
 Only generated words and system fonts enter the training set. All intermediates
 stay in a temporary directory. The destination must be a new file. See
@@ -30,8 +30,14 @@ HELD_OUT = """עד עוד מי אם גם פה לך לי אל כך כל בו אז
 רשימה קהילה תיקייה כניסה תקלה פעולה הצעה הסבר מזכרת קבוצה""".split()
 FONTS = (
     "ArialHebrew ArialHebrew-Bold Menlo-Regular Menlo-Bold HelveticaNeue HelveticaNeue-Bold "
-    "TimesNewRomanPSMT Verdana CourierNewPSMT LucidaGrande AvenirNext-Regular NewPeninimMT "
+    "TimesNewRomanPSMT Verdana CourierNewPSMT LucidaGrande AvenirNext-Regular NewPeninimMT Monaco ArialHebrew-Light "
     "Raanana ArialMT Tahoma-Bold"
+).split()
+# Include slanted and serif digits, plus the letters that look like them.
+ADDITIONAL = (
+    "Arial-ItalicMT Arial-BoldMT HelveticaNeue-Italic Menlo-Italic Tahoma "
+    "CourierNewPS-BoldMT TimesNewRomanPS-ItalicMT Baskerville-Bold Verdana-Italic "
+    "Georgia-Italic HelveticaNeue-Light AvenirNext-Medium"
 ).split()
 SIZES = (11, 12, 14, 15, 16, 18, 20, 22, 24, 26, 28, 32, 36, 42)
 ALPHABET = "_0123456789" + "".join(map(chr, range(0x5D0, 0x5EB))) + "~ "
@@ -45,7 +51,9 @@ def examples():
     def sample(chars, lo, hi):
         return "".join(rng.choices(chars, k=rng.randint(lo, hi)))
 
-    for i in range(24000):
+    # Include printable ASCII letters, punctuation and Latin-1 symbols.
+    marks = string.ascii_letters + string.punctuation + "".join(map(chr, range(0xA1, 0x100))) + "׳״•₪€–—…"
+    for i in range(192000):
         stem = sample(alphabet, 2, 7)
         if rng.random() < 0.17:
             stem = stem[:-1] + rng.choice("ךםןףץ")
@@ -55,34 +63,39 @@ def examples():
         digits = sample(string.digits, 1, 5)
         if i % 13 == 0:
             digits = digits[0] * rng.randint(2, 4)
-        latin = sample(string.ascii_letters, 2, 6)
-        mark = rng.choice("-:.,%/₪+ @_()'")
-        # Half attached numbers, half visually similar controls. Generate every
-        # alternative even when unused to preserve the random sequence.
-        controls = [
-            stem,
-            digits + stem,
-            stem + "-" + digits,
-            stem + mark + digits,
-            stem + digits + mark,
-            latin + digits,
-            stem + latin,
-            stem + sample("וילןסךםז", 1, 3),
-        ]
+        regular = i < 144000
+        font = rng.choice(FONTS + ["system"] if regular else ADDITIONAL)
         kind = i % 16
-        word = stem + digits if kind < 8 else controls[kind - 8]
+        if kind < 7:
+            word = stem + digits
+        elif kind == 7:
+            word = rng.choice([stem, digits + stem, sample(string.ascii_letters, 2, 6) + digits])
+        else:
+            # Letters, punctuation and UI affordances that resemble a digit.
+            # Randomize both adjacency and order to avoid position shortcuts.
+            if kind < 12:
+                mark = rng.choice(marks)
+            else:
+                mark = rng.choice("OolIiBSZg?,;./:!|+-וילןסךםז")
+                if regular and rng.random() < 0.4:
+                    font = rng.choice(["Menlo-Regular", "Menlo-Bold", "Monaco"])
+            word = stem + rng.choice(
+                [mark, mark, mark + digits[:1], digits[-1:] + mark, digits[:1] + mark + digits[-1:]]
+            )
         bg, fg = rng.choice(
             [(1, 0.05), (0.07, 0.95), (0.1, 0.8), (0.95, 0.18), (0.36, 0.95), (0.92, 0.39)]
         )
-        size = rng.choice(SIZES)
+        scale = rng.choice((1, 1, 1, 0.75, 0.6, 0.4, 0.3))
+        size = rng.choice(SIZES) if scale == 1 else rng.randrange(20, 61)
         yield dict(
             word=word,
-            font=rng.choice(FONTS),
+            font=font,
             size=size,
             phase=rng.choice([0, 0.25, 0.5, 0.75]),
             bg=bg,
             fg=fg,
-            margin=rng.randint(1, max(3, int(size / 4))),
+            margin=rng.randint(2, max(4, int(size / 4))),
+            scale=scale,
         )
 
 
@@ -115,7 +128,12 @@ def components(image, word, boxes):
     height = bottom - top
     normalized = ink.astype("f") / span
     runs = np.where(np.diff(np.r_[0, normalized.max(0) >= 0.54, 0]))[0].reshape(-1, 2)
-    for left, right in runs:
+    # Match the integer center distances in LiveDigitReader.appendFeatures.
+    centers = runs.sum(axis=1)
+    advances = np.diff(centers)
+    low = advances.min() if len(advances) else 0
+    high = advances.max() if len(advances) else 0
+    for index, (left, right) in enumerate(runs):
         pixels = normalized[:, left:right]
         active = np.flatnonzero(pixels.max(1) >= 0.54)
         start, end = active[0], active[-1] + 1
@@ -125,12 +143,24 @@ def components(image, word, boxes):
             (right - left) / height,
             (bottom - end) / height,
             (start - top) / height,
+            low / (2 * height),
+            high / (2 * height),
+            advances[index - 1] / (2 * height) if index else 0,
+            advances[index] / (2 * height) if index < len(advances) else 0,
         ]
         # Core Text advances are in 1/64 pixels. Allow an eighth of a pixel
         # on either side of the center. Mark ambiguous runs as other.
         matches = [i for x, y, i in boxes if (left - 0.125) * 128 <= x + y <= (right + 0.125) * 128]
-        label = ALPHABET.find(word[matches[0]]) if len(matches) == 1 else -1
-        yield np.r_[block.reshape(-1), np.array(geometry, "f")], label if 0 < label < 38 else 38
+        key = word[matches[0]] if len(matches) == 1 else ""
+        label = ALPHABET.find(key) if key else -1
+        # Give the most common lookalikes their own rejection classes.
+        if key in ("O", "o"):
+            label = 39
+        elif key in ("?", "!"):
+            label = 0
+        elif not 1 <= label <= 37:
+            label = 38
+        yield np.r_[block.reshape(-1), np.array(geometry, "f") * 4], label
 
 
 def dataset(folder):
@@ -151,14 +181,26 @@ def dataset(folder):
             inputs.append(x)
             labels.append(y)
     print(f"{len(samples)} words, {len(labels)} training runs", flush=True)
-    return mx.array(np.stack(inputs)), mx.array(np.array(labels, "i"))
+    inputs = np.stack(inputs)
+    labels = np.array(labels, "i")
+    rng = np.random.default_rng(197)
+    # A trailing caret next to a Hebrew stem resembles the leftmost 1
+    # (class 2, no preceding advance). Placing bars inside the stem would
+    # train the reader to reject narrow letters such as vav.
+    left = np.flatnonzero((labels == 2) & (inputs[:, 102] == 0))
+    bars = inputs[rng.choice(left, size=4096)].copy()
+    bars[:, :96] = rng.uniform(0.55, 1, (len(bars), 1))
+    bars[:, 97] = rng.uniform(0.15, 2.6, len(bars))
+    inputs = np.vstack((inputs, bars))
+    labels = np.concatenate((labels, np.full(len(bars), 38, "i")))
+    return mx.array(inputs), mx.array(labels)
 
 
 class Glyph(nn.Module):
     def __init__(self):
         super().__init__()
-        self.hidden = nn.Linear(100, 64)
-        self.output = nn.Linear(64, 40)
+        self.hidden = nn.Linear(104, 128)
+        self.output = nn.Linear(128, 40)
 
     def __call__(self, features):
         return self.output(nn.relu(self.hidden(features)))
@@ -174,8 +216,8 @@ def train(inputs, labels):
     model = Glyph()
     optimizer = optimizers.AdamW(learning_rate=0.005, weight_decay=0.01)
     differentiate = nn.value_and_grad(model, loss)
-    for epoch in range(32):
-        if epoch in (20, 28):
+    for epoch in range(72):
+        if epoch in (46, 62):
             optimizer.learning_rate *= 0.25
         order = rng.permutation(len(inputs))
         for i in range(0, len(inputs), 1536):
@@ -190,7 +232,7 @@ def train(inputs, labels):
             for value in (layer.weight.T, layer.bias)
         ]
     ).astype("<f2")
-    if len(weights) != 9064 or not np.isfinite(weights).all():
+    if len(weights) != 18600 or not np.isfinite(weights).all():
         raise ValueError("Invalid weights")
     return weights.tobytes()
 
