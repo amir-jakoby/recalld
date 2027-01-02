@@ -56,7 +56,7 @@ if [[ -n "${RECALLD_LIVE_CTC_MODEL:-}" ]]; then
     # Optional local build. Never overwrite a provisioned model or put the graph in the helper.
     live="$contents/Resources/ctc.live.onnx"
     install -m 644 "$RECALLD_LIVE_CTC_MODEL" "$live"
-    expected=c4ee3e94c67d7d1226b20e81c6ccf3c7542ea5c68e2165f240a95511e7178042
+    expected=a8736675cc7b013b66a8c8aa1b177f2a9a829588ac549870a6e9404c67432c25
     if [[ "$(shasum -a 256 "$live" | awk '{print $1}')" != "$expected" ]]; then
         echo "Unexpected live CTC graph" >&2
         exit 1

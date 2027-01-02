@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Live OCR reuses both English and Hebrew results when a verified frame returns unchanged. Workers reading overlapping frames can share identical word recognition work, including during video indexing. Changed screens still get a full read.
+- Live OCR processes new words faster by reading independent rows of the recognition model together. Verified identical frames can reuse both English and Hebrew results. Workers reading overlapping frames can share identical word recognition work, including during video indexing. Changed screens still get a full read.
 
 ## [0.1.16] - 2027-01-01
 

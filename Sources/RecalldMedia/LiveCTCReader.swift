@@ -19,8 +19,8 @@ struct LiveCTCGraph {
         (32...256).contains(width) && width.isMultiple(of: 16)
     }
 
-    static let byteCount = 19_703_641
-    private static let expected = "c4ee3e94c67d7d1226b20e81c6ccf3c7542ea5c68e2165f240a95511e7178042"
+    static let byteCount = 19_702_832
+    private static let expected = "a8736675cc7b013b66a8c8aa1b177f2a9a829588ac549870a6e9404c67432c25"
     static let cacheName = ".recalld-live-" + expected.prefix(16) + ".onnx"
 
     static func digest(_ data: Data) -> String {

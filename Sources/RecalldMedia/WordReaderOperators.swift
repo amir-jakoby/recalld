@@ -13,7 +13,7 @@ private func ascii(_ literal: StaticString) -> UnsafePointer<CChar> {
 
 // The C callback tables live with this process-wide domain. No input, output,
 // allocator or session context is shared between Run calls.
-// SAFETY: Both tables are fully initialized before publication and immutable thereafter.
+// SAFETY: All callback tables are fully initialized before publication and immutable thereafter.
 final class WordReaderOperators: @unchecked Sendable {
     private static let shared: WordReaderOperators? = try? WordReaderOperators()
     private let api: UnsafePointer<OrtApi>
@@ -26,16 +26,17 @@ final class WordReaderOperators: @unchecked Sendable {
         var domain: OpaquePointer?
         try OrtRuntime.check(api, api.pointee.CreateCustomOpDomain(LiveCTCCompiler.domain, &domain))
         guard let domain else { throw InvalidOperand() }
-        let defs = UnsafeMutablePointer<OrtCustomOp>.allocate(capacity: 2)
+        let defs = UnsafeMutablePointer<OrtCustomOp>.allocate(capacity: 3)
         defs.initialize(to: Self.definition(convolution: false))
         defs.advanced(by: 1).initialize(to: Self.definition(convolution: true))
+        defs.advanced(by: 2).initialize(to: Self.layerNorm())
         do {
-            for i in 0..<2 {
+            for i in 0..<3 {
                 try OrtRuntime.check(api, api.pointee.CustomOpDomain_Add(domain, defs.advanced(by: i)))
             }
         } catch {
             api.pointee.ReleaseCustomOpDomain(domain)
-            defs.deinitialize(count: 2)
+            defs.deinitialize(count: 3)
             defs.deallocate()
             throw error
         }
@@ -45,7 +46,7 @@ final class WordReaderOperators: @unchecked Sendable {
 
     deinit {
         api.pointee.ReleaseCustomOpDomain(domain)
-        definitions.deinitialize(count: 2)
+        definitions.deinitialize(count: 3)
         definitions.deallocate()
     }
 
@@ -109,7 +110,7 @@ final class WordReaderOperators: @unchecked Sendable {
         return try body()
     }
 
-    private static func definition(convolution: Bool) -> OrtCustomOp {
+    private static func baseDefinition() -> OrtCustomOp {
         var op = OrtCustomOp()
         op.version = UInt32(ORT_API_VERSION)
         op.GetExecutionProviderType = { _ in ascii("CPUExecutionProvider") }
@@ -123,6 +124,54 @@ final class WordReaderOperators: @unchecked Sendable {
         op.GetOutputTypeCount = { _ in 1 }
         op.GetStartVersion = { _ in 1 }
         op.GetEndVersion = { _ in 1 }
+        return op
+    }
+
+    private static func layerNorm() -> OrtCustomOp {
+        var op = baseDefinition()
+        op.GetName = { _ in ascii("OrderedLayerNorm") }
+        op.GetInputTypeCount = { _ in 4 }
+        op.GetInputCharacteristic = { _, i in i == 3 ? INPUT_OUTPUT_OPTIONAL : INPUT_OUTPUT_REQUIRED }
+        op.GetInputType = { _, _ in ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT }
+        op.GetOutputType = { _, _ in ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT }
+        // Keep the graph's epsilon as an immutable per-node parameter. ORT
+        // destroys it after all concurrent calls to this kernel have returned.
+        op.CreateKernelV2 = { _, api, info, destination in
+            let api = api ?? WordReaderOperators.shared!.api
+            guard let info, let destination else {
+                return api.pointee.CreateStatus(ORT_FAIL, "Missing layer normalization context")
+            }
+            var epsilon: Float = 0
+            if let failure = api.pointee.KernelInfoGetAttribute_float(info, "epsilon", &epsilon) { return failure }
+            guard epsilon == 1e-6 || epsilon == 1e-5 else {
+                return api.pointee.CreateStatus(ORT_FAIL, "Invalid layer normalization attributes")
+            }
+            let parameter = UnsafeMutablePointer<Float>.allocate(capacity: 1)
+            parameter.initialize(to: epsilon)
+            destination.pointee = UnsafeMutableRawPointer(parameter)
+            return nil
+        }
+        op.KernelDestroy = { context in
+            let parameter = context?.assumingMemoryBound(to: Float.self)
+            parameter?.deinitialize(count: 1)
+            parameter?.deallocate()
+        }
+        op.KernelComputeV2 = { parameter, context in
+            let api = WordReaderOperators.shared!.api
+            do {
+                guard let context, let parameter else { throw InvalidOperand() }
+                let job = LocalInference(api: api, context: context)
+                try job.normalize(epsilon: parameter.load(as: Float.self))
+                return nil
+            } catch {
+                return api.pointee.CreateStatus(ORT_FAIL, "Invalid operand in live CTC normalization")
+            }
+        }
+        return op
+    }
+
+    private static func definition(convolution: Bool) -> OrtCustomOp {
+        var op = baseDefinition()
         op.CreateKernelV2 = { descriptor, _, _, destination in
             destination?.pointee = UnsafeMutableRawPointer(mutating: descriptor)
             return nil
@@ -202,6 +251,29 @@ private struct LocalInference {
         try check(api.pointee.GetTensorMutableData(tensor, &p))
         guard let p else { throw InvalidOperand() }
         return p.assumingMemoryBound(to: T.self)
+    }
+
+    func normalize(epsilon: Float) throws {
+        let (x, shape) = try input(0, 3, Float.self)
+        let (scale, gamma) = try input(1, 1, Float.self)
+        let (bias, beta) = try input(2, 1, Float.self)
+        let rows = shape[1], columns = shape[2]
+        guard shape[0] == 1, (1...768).contains(rows), [128, 256, 384].contains(columns),
+            gamma[0] == columns, beta[0] == columns
+        else { throw InvalidOperand() }
+        var count = 0
+        try check(api.pointee.KernelContext_GetInputCount(context, &count))
+        var residual: UnsafePointer<Float>?
+        if count == 4 {
+            let (skip, size) = try input(3, 3, Float.self)
+            guard size == shape else { throw InvalidOperand() }
+            residual = skip
+        } else if count != 3 {
+            throw InvalidOperand()
+        }
+        try OrderedLayerNorm.apply(
+            x, residual: residual, scale: scale, bias: bias, epsilon: epsilon, columns: columns, rows: rows,
+            output: output(shape, Float.self))
     }
 
     private func multiply(

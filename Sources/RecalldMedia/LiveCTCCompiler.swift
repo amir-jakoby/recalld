@@ -174,7 +174,7 @@ enum LiveCTCCompiler {
             if let kernel = try Kernel(fields(field.payload)) { kernels[field.raw.startIndex] = kernel }
         }
         let names = Set(kernels.values.map(\.name))
-        var dense = 0, conv = 0
+        var dense = 0, conv = 0, norm = 0
         var result = Data(capacity: LiveCTCGraph.byteCount)
         // Replace the length after writing directly into the final buffer.
         // This avoids a second graph-sized copy on the first live frame.
@@ -193,7 +193,10 @@ enum LiveCTCCompiler {
             guard let op = node.first(where: { $0.tag == 4 })?.payload else { throw invalid }
             let inputs = node.filter { $0.tag == 1 }.map(\.payload)
             var replacement = Data()
+            let kind: String
+            var epsilon: Data?
             if op.elementsEqual("DynamicQuantizeMatMul".utf8) {
+                kind = "BoundedQuantizedDense"
                 guard inputs.count == 5 else { throw invalid }
                 let prefix = "recalld_live_\(dense)"
                 let q = Data((prefix + "_quant").utf8)
@@ -208,8 +211,22 @@ enum LiveCTCCompiler {
                 for value in [q, inputs[1], scale, zero, inputs[2], inputs[4]] { replacement.ctcBytes(1, value) }
                 dense += 1
             } else if op.elementsEqual("ConvInteger".utf8), inputs.count == 4, names.contains(inputs[1]) {
+                kind = "BoundedQuantizedConv"
                 for value in inputs.prefix(3) { replacement.ctcBytes(1, value) }
                 conv += 1
+            } else if op.elementsEqual("LayerNormalization".utf8) || op.elementsEqual("SkipLayerNormalization".utf8) {
+                // The audited graph uses one output and normalizes only the
+                // last dimension. Move the optional residual to the final slot.
+                let skip = op.elementsEqual("SkipLayerNormalization".utf8)
+                guard inputs.count == (skip ? 4 : 3) else { throw invalid }
+                for i in skip ? [0, 2, 3, 1] : [0, 1, 2] { replacement.ctcBytes(1, inputs[i]) }
+                for attribute in node where attribute.tag == 5 {
+                    let name = try fields(attribute.payload).first { $0.tag == 1 }
+                    if name?.payload.elementsEqual("epsilon".utf8) == true { epsilon = attribute.raw }
+                }
+                guard epsilon != nil else { throw invalid }
+                kind = "OrderedLayerNorm"
+                norm += 1
             } else {
                 result.append(field.raw)
                 continue
@@ -219,12 +236,12 @@ enum LiveCTCCompiler {
             }
             replacement.append(out.raw)
             replacement.append(name.raw)
-            let kind = inputs.count == 5 ? "BoundedQuantizedDense" : "BoundedQuantizedConv"
             replacement.ctcBytes(4, Data(kind.utf8))
+            if let epsilon { replacement.append(epsilon) }
             replacement.ctcBytes(7, Data(domain.utf8))
             result.ctcBytes(1, replacement)
         }
-        guard dense == 65, conv == 10, kernels.count == conv else { throw invalid }
+        guard dense == 65, conv == 10, kernels.count == conv, norm == 43 else { throw invalid }
         var header = Data()
         header.ctcVarint(7 << 3 | 2)
         header.ctcVarint(result.count - body.startIndex)

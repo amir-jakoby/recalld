@@ -63,6 +63,8 @@ Only pixels from the live frame ring qualify, even in a batch that also contains
 
 The app checks the runtime version, original model and alphabet, the optimized graph body and the final graph digest before running new code. It checks cached graphs against the same final digest. The accelerated graph replaces 65 dense operations and ten convolutions with Accelerate kernels. The reference compiler checks that the sum of absolute products is below 2²⁴ for every output. Quantization stays in ORT. Scaling and bias addition use separate operations to preserve rounding. Detection, Vision, language hints, crop selection and decoding stay unchanged.
 
+The live reader also runs 43 normalization operations across independent rows. Each SIMD lane visits a single row in order. It uses the same Welford updates, residual addition, epsilon, division and fused multiply-adds as the pinned arm64 runtime. Short tails use the same scalar recurrence. The reference compiler checks the node type, output count, scale, bias and attributes. A new graph digest keeps older compiled files separate.
+
 Unsupported configurations use stock. A load or inference failure disables acceleration for that pipeline and retries the pass on stock. Cancellation stops the pass. Pausing releases the session. The last overlapping pass releases the scratch mappings.
 
 ### Verify a packaged app
@@ -92,6 +94,8 @@ python3 scripts/pack-live-ctc.py \
   "$RECALLD_LIVE_CTC_MODEL"
 RECALLD_PERF_BENCH=1 swift test --no-parallel --filter 'liveCTC|LiveCTCReader|readerFollowsPixels'
 ```
+
+For fresh-word timing, run `RECALLD_PERF_BENCH=1 RECALLD_PERF_STRESS=1 swift test -c release --no-parallel --filter liveCTCUncachedWords` in that environment. The `FRESH` rows time recognition of 24, 160 and 480 synthetic word crops with both recognition caches disabled. Each run must infer every word and match the stock reader's text, confidence bits, fallback decisions and geometry. Detection and model preparation are outside the measured interval.
 
 Release builds contain no Rivok weights. For a local comparison, `RECALLD_LIVE_CTC_MODEL` also lets `scripts/bundle.sh` include the verified reference graph. To confirm routing, compare `live_ctc_loads`, `live_ctc_batches`, `live_ctc_fallbacks` and `stock_ctc_batches` in the in-process energy counters. Keep the first frame, steady use, overlapping frames and video controls separate.
 

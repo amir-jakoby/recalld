@@ -11,6 +11,7 @@ from collections import Counter
 import hashlib
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 
@@ -19,7 +20,7 @@ if not __debug__:
 
 SOURCE = "c1121cc6470eefe091cfaa72cd72ee5d257f9adde57badb1bbf54297622830d7"
 OPTIMIZED = "81b7cc3839e288ac07b78ceabe5e34623d1451bbfd0d63b8045f229e3ff7a737"
-OUTPUT = "c4ee3e94c67d7d1226b20e81c6ccf3c7542ea5c68e2165f240a95511e7178042"
+OUTPUT = "a8736675cc7b013b66a8c8aa1b177f2a9a829588ac549870a6e9404c67432c25"
 
 
 # Read just the protobuf wire types present in the hash-pinned ONNX file.
@@ -149,6 +150,29 @@ def convert_dense():
     print(file.name, "replacements", changes, "maximum absolute partial sum", bound)
 
 
+def ordered_norm(node, initializers, counts):
+    """Only last-axis float32 normalization with a single output and no pre-add bias."""
+    skip = get(node, 4) == b"SkipLayerNormalization"
+    attrs = {get(a, 1): a for a in (list(read(v)) for v in allof(node, 5))}
+    if skip:
+        assert get(node, 7) == b"com.microsoft" and set(attrs) == {b"epsilon"}
+        x, residual, scale, bias = allof(node, 1)
+        inputs = (x, scale, bias, residual)
+    else:
+        assert not get(node, 7) and set(attrs) == {b"epsilon", b"axis", b"stash_type"}
+        assert get(attrs[b"axis"], 3) == 2 and get(attrs[b"stash_type"], 3) == 1
+        x, scale, bias = inputs = allof(node, 1)
+    assert len(allof(node, 2)) == 1 and get(node, 2)
+    assert get(initializers[scale], 2) == get(initializers[bias], 2) == 1
+    assert allof(initializers[scale], 1) == allof(initializers[bias], 1) in ([128], [256], [384])
+    eps = attrs[b"epsilon"]
+    counts[skip, get(eps, 2)] += 1
+    return pack(
+        [(1, 2, v) for v in inputs]
+        + [(2, 2, get(node, 2)), (3, 2, get(node, 3)), (4, 2, b"OrderedLayerNorm"), (5, 2, pack(eps)), (7, 2, domain)]
+    )
+
+
 def convert_convolutions():
     """Transpose only the eight grouped and two downsampling convolutions."""
     model = list(read(Path("ctc.sgemm.onnx").read_bytes()))
@@ -159,6 +183,7 @@ def convert_convolutions():
     for raw in allof(g, 1):
         use.update(allof(list(read(raw)), 1))
     nchange = 0
+    norms = Counter()
     bound = 0
     out = []
     for t, wire, value in g:
@@ -166,6 +191,9 @@ def convert_convolutions():
             out.append((t, wire, value))
             continue
         op = list(read(value))
+        if get(op, 4) in (b"LayerNormalization", b"SkipLayerNormalization"):
+            out.append((1, 2, ordered_norm(op, initializers, norms)))
+            continue
         if get(op, 4) != b"ConvInteger":
             out.append((t, wire, value))
             continue
@@ -228,6 +256,8 @@ def convert_convolutions():
         out.append((1, 2, node))
         nchange += 1
     assert nchange == 10
+    small, large = struct.pack("<f", 1e-6), struct.pack("<f", 1e-5)
+    assert norms == {(True, small): 29, (False, small): 8, (False, large): 6}
     g2 = [(a, b, new.get(get(list(read(v)), 8), v) if a == 5 else v) for a, b, v in out]
     modelbytes = pack([(i, w, pack(g2) if i == 7 else v) for i, w, v in model])
     path = Path("ctc.live.onnx")
