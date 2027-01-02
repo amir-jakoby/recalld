@@ -31,7 +31,11 @@ struct SearchTests {
             let events = try Fixtures.load(name)
             try replay.ingest(events)
         }
-        #expect(try !find(query).isEmpty)
+        // Keep the short-query budget independent of runner scheduling. shortDeadline exercises expiry.
+        let matching = SearchService(store: service.store, clock: VirtualClock())
+        let page = try matching.call(.search, ["query": .string(query)])
+        #expect(page["coverage"]?.object?["deadline_reached"] == .bool(false))
+        #expect(page["items"]?.array?.first?.object != nil)
         #expect(try find("Podip").isEmpty)
     }
 
@@ -73,28 +77,37 @@ struct SearchTests {
         #expect(try find("hit").count == 4)
     }
 
-    @Test func shortDeadline() throws {
+    @Test(arguments: [20, 40])
+    func shortDeadline(stepMS: Int) throws {
         final class StepClock: RecalldCore.Clock {
             let nowMS: Int64 = 0
             let ticks = Mutex<Int64>(0)
+            let stepNS: Int64
+            init(stepMS: Int) { stepNS = Int64(stepMS) * 1_000_000 }
             var monotonicNS: Int64 {
                 ticks.withLock { instant in
-                    defer { instant += 20_000_000 }
+                    defer { instant += stepNS }
                     return instant
                 }
             }
         }
         try replay.ingest(Fixtures.sample("זה ישן"))
         try replay.ingest(Fixtures.sample("זה חדש"))
-        let timed = SearchService(store: service.store, clock: StepClock())
+        let timed = SearchService(store: service.store, clock: StepClock(stepMS: stepMS))
         let page = try timed.call(.search, ["query": .string("זה")])
         #expect(page["coverage"]?.object?["complete"] == .bool(false))
         #expect(page["coverage"]?.object?["deadline_reached"] == .bool(true))
-        #expect(page["items"]?.array?.first?.object?["frame_id"] == .int(2))
+        #expect(page["truncated"] == .bool(true))
+        let first = try #require(page["items"]?.array)
+        #expect(first.map { $0.object?["frame_id"] } == (stepMS == 20 ? [.int(2)] : []))
         let cursor = try #require(page["next_cursor"]?.string)
-        let next = try service.call(.search, ["query": .string("זה"), "cursor": .string(cursor)])
-        #expect(next["items"]?.array?.first?.object?["frame_id"] == .int(1))
+        let resumed = SearchService(store: service.store, clock: VirtualClock())
+        let next = try resumed.call(.search, ["query": .string("זה"), "cursor": .string(cursor)])
+        let remaining = try #require(next["items"]?.array)
+        #expect((first + remaining).map { $0.object?["frame_id"] } == [.int(2), .int(1)])
         #expect(next["coverage"]?.object?["complete"] == .bool(true))
+        #expect(next["coverage"]?.object?["deadline_reached"] == .bool(false))
+        #expect(next["truncated"] == .bool(false))
         #expect(next["next_cursor"] == .null)
     }
 
